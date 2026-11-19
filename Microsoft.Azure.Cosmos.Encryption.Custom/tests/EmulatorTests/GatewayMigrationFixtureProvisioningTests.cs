@@ -8,6 +8,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
     using System.Net;
     using System.Threading;
     using System.Threading.Tasks;
+    using Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests.Utils;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Moq;
 
@@ -15,6 +16,71 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
     public class GatewayMigrationFixtureProvisioningTests
     {
         private const string ContainerId = "fixture-container";
+
+        public TestContext TestContext { get; set; }
+
+        [TestMethod]
+        public async Task CapacityFailureAfterCreateRecoversSameEmulatorContainer()
+        {
+            using CosmosClient client = TestCommon.CreateCosmosClient(
+                builder => builder.WithConnectionModeGateway().WithLimitToEndpoint(true));
+            Assert.IsTrue(client.Endpoint.IsLoopback, "This test must only write to a loopback emulator.");
+            string databaseId = "gateway-fixture-recovery-" + Guid.NewGuid().ToString("N");
+            Database database = await client.CreateDatabaseAsync(databaseId);
+            try
+            {
+                ContainerResponse created = null;
+                ContainerResponse recovered = null;
+                Mock<Database> provisioner = new (MockBehavior.Strict);
+                provisioner.Setup(db => db.CreateContainerAsync(ContainerId, "/id", 400, null, default))
+                    .Returns(async () =>
+                    {
+                        created = await database.CreateContainerAsync(ContainerId, "/id", 400);
+                        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode);
+                        throw CreateFailure(HttpStatusCode.ServiceUnavailable, 1007);
+                    });
+                provisioner.Setup(db => db.CreateContainerIfNotExistsAsync(
+                        ContainerId, "/id", 400, null, It.IsAny<CancellationToken>()))
+                    .Returns(async (string id, string path, int? throughput, RequestOptions options, CancellationToken token) =>
+                    {
+                        recovered = await database.CreateContainerIfNotExistsAsync(id, path, throughput, options, token);
+                        return recovered;
+                    });
+
+                Container result = await MdeCustomEncryptionTests.CreateGatewayMigrationContainerAsync(
+                    provisioner.Object, ContainerId, "/id", (_, _) => Task.CompletedTask);
+
+                provisioner.Verify(db => db.CreateContainerAsync(ContainerId, "/id", 400, null, default), Times.Once);
+                provisioner.Verify(db => db.CreateContainerIfNotExistsAsync(
+                    ContainerId, "/id", 400, null, It.IsAny<CancellationToken>()), Times.Once);
+                Assert.AreEqual(HttpStatusCode.OK, recovered.StatusCode, "The SDK must read the existing container.");
+                Assert.AreSame(recovered.Container, result);
+                Assert.AreEqual(ContainerId, result.Id);
+                Assert.IsFalse(string.IsNullOrEmpty(created.Resource.SelfLink));
+                Assert.AreEqual(created.Resource.SelfLink, recovered.Resource.SelfLink);
+
+                using FeedIterator<ContainerProperties> containers = database.GetContainerQueryIterator<ContainerProperties>();
+                int count = 0;
+                while (containers.HasMoreResults)
+                {
+                    foreach (ContainerProperties properties in await containers.ReadNextAsync())
+                    {
+                        Assert.AreEqual(created.Resource.SelfLink, properties.SelfLink);
+                        count++;
+                    }
+                }
+
+                Assert.AreEqual(1, count);
+                this.TestContext.WriteLine("Initial create: {0}; recovery: {1}; same resource: true; container count: {2}.",
+                    created.StatusCode, recovered.StatusCode, count);
+            }
+            finally
+            {
+                using ResponseMessage deleted = await database.DeleteStreamAsync();
+                Assert.AreEqual(HttpStatusCode.NoContent, deleted.StatusCode);
+                this.TestContext.WriteLine("Scratch database deletion: {0}.", deleted.StatusCode);
+            }
+        }
 
         [DataTestMethod]
         [DataRow("/id")]
