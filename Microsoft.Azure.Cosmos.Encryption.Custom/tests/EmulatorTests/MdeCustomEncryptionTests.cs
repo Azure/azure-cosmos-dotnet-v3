@@ -114,8 +114,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
         {
             fixture.Client = MdeGatewayMigrationTests.CreateMigrationClient();
             fixture.Database = await fixture.Client.CreateDatabaseAsync(Guid.NewGuid().ToString());
-            fixture.KeyContainer = await fixture.Database.CreateContainerAsync(Guid.NewGuid().ToString(), "/id", 400);
-            fixture.ItemContainer = await fixture.Database.CreateContainerAsync(Guid.NewGuid().ToString(), "/PK", 400);
+            fixture.KeyContainer = await CreateGatewayMigrationContainerAsync(fixture.Database, Guid.NewGuid().ToString(), "/id", Task.Delay);
+            fixture.ItemContainer = await CreateGatewayMigrationContainerAsync(fixture.Database, Guid.NewGuid().ToString(), "/PK", Task.Delay);
             fixture.KeyStoreProvider = new TestEncryptionKeyStoreProvider();
 #pragma warning disable CS0618
             CosmosDataEncryptionKeyProvider migrationDekProvider = new (
@@ -126,6 +126,31 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             fixture.DekProperties = await CreateDekAsync(migrationDekProvider, dekId);
             fixture.Encryptor = new TestEncryptor(migrationDekProvider);
             fixture.EncryptionContainer = fixture.ItemContainer.WithEncryptor(fixture.Encryptor);
+        }
+
+        internal static async Task<Container> CreateGatewayMigrationContainerAsync(
+            Database database,
+            string id,
+            string partitionKeyPath,
+            Func<TimeSpan, CancellationToken, Task> delayAsync)
+        {
+            const int throughput = 400;
+            const int capacitySubstatusCode = 1007;
+            try
+            {
+                return await database.CreateContainerAsync(id, partitionKeyPath, throughput);
+            }
+            catch (CosmosException exception) when (
+                exception.StatusCode == HttpStatusCode.ServiceUnavailable &&
+                exception.SubStatusCode == capacitySubstatusCode)
+            {
+                using CancellationTokenSource recoveryBudget = new (TimeSpan.FromSeconds(30));
+                await delayAsync(TimeSpan.FromMilliseconds(500), recoveryBudget.Token);
+
+                // The first request may have created the container before returning an error.
+                return await database.CreateContainerIfNotExistsAsync(
+                    id, partitionKeyPath, throughput, cancellationToken: recoveryBudget.Token);
+            }
         }
 
         internal static async Task CleanupGatewayMigrationFixtureAsync(
