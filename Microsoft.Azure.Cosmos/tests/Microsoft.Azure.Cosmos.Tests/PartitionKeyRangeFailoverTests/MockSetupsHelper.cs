@@ -349,7 +349,8 @@ namespace Microsoft.Azure.Cosmos.Tests
             string regionEndpoint,
             string regionName,
             ResourceId containerResourceId,
-            out TransportAddressUri primaryReplicaUri)
+            out TransportAddressUri primaryReplicaUri,
+            bool includePrimary = true)
         {
             string basePhysicalUri = $"rntbd://cdb-ms-prod-{regionName}-fd4.documents.azure.com:14382/apps/9dc0394e-d25f-4c98-baa5-72f1c700bf3e/services/060067c7-a4e9-4465-a412-25cb0104cb58/partitions/2cda760c-f81f-4094-85d0-7bcfb2acc4e6/replicas/";
 
@@ -390,7 +391,12 @@ namespace Microsoft.Azure.Cosmos.Tests
                 }
             };
 
-            primaryReplicaUri = new TransportAddressUri(new Uri(addresses.First(x => x.IsPrimary).PhysicalUri));
+            if (!includePrimary)
+            {
+                addresses.RemoveAll(address => address.IsPrimary);
+            }
+
+            primaryReplicaUri = includePrimary ? new TransportAddressUri(new Uri(addresses[0].PhysicalUri)) : null;
 
             string databaseRid = containerResourceId.DatabaseId.ToString();
             string containerRid = containerResourceId.DocumentCollectionId.ToString();
