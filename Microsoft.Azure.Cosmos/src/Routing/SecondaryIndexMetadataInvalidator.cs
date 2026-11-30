@@ -8,9 +8,10 @@ namespace Microsoft.Azure.Cosmos.Common
 
     internal sealed class SecondaryIndexMetadataInvalidator
     {
-        private volatile ISecondaryIndexMetadataInvalidationTarget target;
+        // The GSI metadata cache is created after the collection cache, so use a no-op target until it registers.
+        private ISecondaryIndexMetadataInvalidationTarget target = NoOpImpl.Instance;
 
-        public bool HasTarget => this.target != null;
+        public bool HasTarget => !ReferenceEquals(this.target, NoOpImpl.Instance);
 
         public void Register(ISecondaryIndexMetadataInvalidationTarget target)
         {
@@ -29,7 +30,20 @@ namespace Microsoft.Azure.Cosmos.Common
                 throw new ArgumentNullException(nameof(sourceCollectionRid));
             }
 
-            this.target?.Invalidate(sourceCollectionRid);
+            this.target.Invalidate(sourceCollectionRid);
+        }
+
+        private sealed class NoOpImpl : ISecondaryIndexMetadataInvalidationTarget
+        {
+            public static readonly NoOpImpl Instance = new NoOpImpl();
+
+            private NoOpImpl()
+            {
+            }
+
+            public void Invalidate(string sourceCollectionRid)
+            {
+            }
         }
     }
 }

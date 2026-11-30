@@ -284,7 +284,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             Stopwatch retryDelayStopwatch = null;
             TimeSpan observedRetryDelay = TimeSpan.Zero;
             Mock<IStoreModel> mockStoreModel = new();
-            Mock<CollectionCache> mockCollectionCache = new(false);
+            Mock<CollectionCache> mockCollectionCache = new(false, null);
             Mock<ICosmosAuthorizationTokenProvider> mockTokenProvider = new();
 
             mockStoreModel
@@ -397,7 +397,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             int throttledRequestCount = RetryOptions.DefaultMaxRetryAttemptsOnThrottledRequests + 1;
             List<string> requestContinuations = new();
             Mock<IStoreModel> mockStoreModel = new();
-            Mock<CollectionCache> mockCollectionCache = new(false);
+            Mock<CollectionCache> mockCollectionCache = new(false, null);
             Mock<ICosmosAuthorizationTokenProvider> mockTokenProvider = new();
 
             mockStoreModel
@@ -526,7 +526,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             int firstRequestAfterThrottleExhaustion = 4 + throttledRequestCount + 1;
             List<string> requestContinuations = new();
             Mock<IStoreModel> mockStoreModel = new();
-            Mock<CollectionCache> mockCollectionCache = new(false);
+            Mock<CollectionCache> mockCollectionCache = new(false, null);
             Mock<ICosmosAuthorizationTokenProvider> mockTokenProvider = new();
 
             mockStoreModel

@@ -162,8 +162,13 @@ namespace Microsoft.Azure.Cosmos.Routing
             DocumentServiceRequest request,
             Func<Task<ContainerProperties>> resolveContainerProvider)
         {
-            string previouslyResolvedCollectionRid = request?.RequestContext?.ResolvedCollectionRid;
-            if (request?.ForceNameCacheRefresh == true)
+            if (request == null)
+            {
+                throw new ArgumentNullException(nameof(request));
+            }
+
+            string previouslyResolvedCollectionRid = request.RequestContext?.ResolvedCollectionRid;
+            if (request.ForceNameCacheRefresh)
             {
                 this.InvalidateSecondaryIndexMetadata(previouslyResolvedCollectionRid);
             }
@@ -190,7 +195,7 @@ namespace Microsoft.Azure.Cosmos.Routing
                 //   resource that doesn't exist (not an "owner" resource issue).
                 if (ex.StatusCode == System.Net.HttpStatusCode.NotFound && 
                     ex.GetSubStatus() == SubStatusCodes.Unknown &&
-                    request?.ResourceType != ResourceType.Collection)
+                    request.ResourceType != ResourceType.Collection)
                 {
                     ex.Headers[WFConstants.BackendHeaders.SubStatus] = ((uint)SubStatusCodes.OwnerResourceNotFound).ToString(System.Globalization.CultureInfo.InvariantCulture);
                 }

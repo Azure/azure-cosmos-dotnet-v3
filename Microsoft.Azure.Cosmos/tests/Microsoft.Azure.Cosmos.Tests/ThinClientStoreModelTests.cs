@@ -756,7 +756,7 @@ namespace Microsoft.Azure.Cosmos
                 new UserAgentContainer(0, "TestFeature", "TestRegion", "TestSuffix"));
 
             Mock<ClientCollectionCache> mockCollectionCache = new(
-                Mock.Of<ISessionContainer>(), storeModel, null, null, null, false, null);
+                Mock.Of<ISessionContainer>(), storeModel, null, null, null, false, null, null);
             ContainerProperties containerProperties = new("test", "/pk");
             typeof(ContainerProperties)
                 .GetProperty("ResourceId", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)

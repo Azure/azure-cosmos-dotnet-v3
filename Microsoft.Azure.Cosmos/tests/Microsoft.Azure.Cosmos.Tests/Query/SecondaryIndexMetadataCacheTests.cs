@@ -599,6 +599,16 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             Assert.AreEqual("sourceCollectionRid", exception.ParamName);
         }
 
+        [TestMethod]
+        public void UnregisteredInvalidatorUsesNoOpTarget()
+        {
+            SecondaryIndexMetadataInvalidator invalidator = new SecondaryIndexMetadataInvalidator();
+
+            invalidator.Invalidate("source");
+
+            Assert.IsFalse(invalidator.HasTarget);
+        }
+
         private static int providerCallSequence;
 
         [TestInitialize]
