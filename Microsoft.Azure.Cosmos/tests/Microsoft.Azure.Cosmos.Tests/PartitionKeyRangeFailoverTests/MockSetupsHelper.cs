@@ -24,19 +24,21 @@ namespace Microsoft.Azure.Cosmos.Tests
 
     public static class MockSetupsHelper
     {
-        public static void SetupStrongAccountProperties(
+        public static void SetupAccountProperties(
             Mock<IHttpHandler> mockHttpClientHandler,
             string accountName,
             string endpoint,
             IList<AccountRegion> writeRegions,
             IList<AccountRegion> readRegions,
-            bool? shouldEnablePPAF)
+            bool? shouldEnablePPAF,
+            Cosmos.ConsistencyLevel consistencyLevel)
         {
-            HttpResponseMessage httpResponseMessage = MockSetupsHelper.CreateStrongAccount(
+            HttpResponseMessage httpResponseMessage = MockSetupsHelper.CreateAccount(
                 accountName,
                 writeRegions,
                 readRegions,
-                shouldEnablePPAF: shouldEnablePPAF);
+                shouldEnablePPAF: shouldEnablePPAF,
+                consistencyLevel: consistencyLevel);
 
             Uri endpointUri = new Uri(endpoint);
             mockHttpClientHandler.Setup(x => x.SendAsync(
@@ -105,12 +107,13 @@ namespace Microsoft.Azure.Cosmos.Tests
             return endpointUri;
         }
 
-        public static HttpResponseMessage CreateStrongAccount(
+        public static HttpResponseMessage CreateAccount(
             string accountName,
             IList<AccountRegion> writeRegions,
             IList<AccountRegion> readRegions,
             bool shouldEnableThinClient = false,
-            bool? shouldEnablePPAF = null)
+            bool? shouldEnablePPAF = null,
+            Cosmos.ConsistencyLevel consistencyLevel = Cosmos.ConsistencyLevel.Strong)
         {
             AccountProperties accountProperties = new AccountProperties()
             {
@@ -121,7 +124,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 EnablePartitionLevelFailover = shouldEnablePPAF,
                 Consistency = new AccountConsistency()
                 {
-                    DefaultConsistencyLevel = Cosmos.ConsistencyLevel.Strong
+                    DefaultConsistencyLevel = consistencyLevel
                 },
                 SystemReplicationPolicy = new ReplicationPolicy()
                 {

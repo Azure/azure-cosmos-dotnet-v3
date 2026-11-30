@@ -200,19 +200,20 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [DataTestMethod]
-        [DataRow(true, DisplayName = "Missing primary after refresh: write once in West US when partition failover is enabled")]
-        [DataRow(false, DisplayName = "Missing primary after refresh: return 503 without retrying in West US when partition failover is disabled")]
+        [DataRow(true, false, DisplayName = "Missing primary after refresh: write once in West US when partition failover is enabled")]
+        [DataRow(false, false, DisplayName = "Missing primary after refresh: return 503 without retrying in West US when partition failover is disabled")]
+        [DataRow(false, true, DisplayName = "Multi-master without PPAF: fail over the write to West US after one East US refresh")]
         [Timeout(10000)]
-        public async Task NoPrimaryAfterRefresh_RespectsPartitionFailoverAsync(bool enablePartitionFailover)
+        public async Task NoPrimaryAfterRefresh_RespectsPartitionFailoverAsync(bool enablePartitionFailover, bool multiMaster)
         {
             SetupAccountAndCacheOperations(
                 enablePartitionFailover,
                 out string alternateRegion, out string globalEndpoint, out string alternateEndpoint,
                 out string databaseName, out string containerName, out ResourceId containerRid,
                 out Mock<IHttpHandler> http, out IReadOnlyList<string> ranges, out _,
-                includePrimaryInFirstRegion: false);
+                includePrimaryInFirstRegion: false, multiMaster: multiMaster);
 
-            // Make the same healthy alternate available in both cases. Only the retry policy differs.
+            // West has a healthy replica set in every case; the account topology determines eligibility.
             MockSetupsHelper.SetupAddresses(http, ranges.First(), alternateEndpoint, alternateRegion, containerRid, out TransportAddressUri alternatePrimary);
             Mock<TransportClient> transport = new Mock<TransportClient>(MockBehavior.Strict);
             MockSetupsHelper.SetupCreateItemResponse(transport, alternatePrimary);
@@ -223,6 +224,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 ConnectionMode = ConnectionMode.Direct,
                 ApplicationPreferredRegions = new List<string> { Regions.EastUS, Regions.WestUS },
                 AvailabilityStrategy = AvailabilityStrategy.DisabledStrategy(),
+                EnablePartitionLevelCircuitBreaker = false,
                 HttpClientFactory = () => new HttpClient(new HttpHandlerHelper(http.Object)),
                 TransportClientHandlerFactory = _ => transport.Object,
             });
@@ -230,10 +232,21 @@ namespace Microsoft.Azure.Cosmos.Tests
             ToDoActivity item = new ToDoActivity { Id = "TestItem", Pk = "TestPk" };
             Task<ItemResponse<ToDoActivity>> write = container.CreateItemAsync(item, new Cosmos.PartitionKey(item.Pk));
 
-            if (enablePartitionFailover)
+            bool expectRegionalRetry = enablePartitionFailover || multiMaster;
+            if (expectRegionalRetry)
             {
-                Assert.AreEqual(HttpStatusCode.Created, (await write).StatusCode);
+                ItemResponse<ToDoActivity> response = await write;
+                Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
                 transport.Verify(t => t.InvokeResourceOperationAsync(alternatePrimary, It.IsAny<DocumentServiceRequest>()), Times.Once());
+                if (multiMaster)
+                {
+                    // A successful Direct in-backoff fallback alone is not an outer 503 retry.
+                    CollectionAssert.AreEqual(new[]
+                    {
+                        new RequestedRegion(Regions.EastUS, RequestedRegionReason.Initial),
+                        new RequestedRegion(Regions.WestUS, RequestedRegionReason.RegionFailover),
+                    }, response.Diagnostics.GetRequestedRegions().ToArray());
+                }
             }
             else
             {
@@ -243,7 +256,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             }
 
             transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), It.IsAny<DocumentServiceRequest>()),
-                Times.Exactly(enablePartitionFailover ? 1 : 0));
+                Times.Exactly(expectRegionalRetry ? 1 : 0));
             http.Verify(h => h.SendAsync(
                 It.Is<HttpRequestMessage>(r => IsAddressLookup(r, "eastus") && !r.Headers.Contains(HttpConstants.HttpHeaders.ForceRefresh)),
                 It.IsAny<CancellationToken>()), Times.Once());
@@ -252,7 +265,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 It.IsAny<CancellationToken>()), Times.Once());
             http.Verify(h => h.SendAsync(
                 It.Is<HttpRequestMessage>(r => IsAddressLookup(r, alternateRegion)),
-                It.IsAny<CancellationToken>()), Times.Exactly(enablePartitionFailover ? 1 : 0));
+                It.IsAny<CancellationToken>()), Times.Exactly(expectRegionalRetry ? 1 : 0));
         }
 
         private static bool IsAddressLookup(HttpRequestMessage request, string region)
@@ -570,6 +583,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             out IReadOnlyList<string> primaryRegionPartitionKeyRangeIds,
             out TransportAddressUri primaryRegionprimaryReplicaUri,
             bool includePrimaryInFirstRegion = true,
+            bool multiMaster = false,
             [CallerMemberName] string accountName = nameof(GlobalPartitionEndpointManagerTests))
         {
             string primaryRegionNameForUri = "eastus";
@@ -609,13 +623,14 @@ namespace Microsoft.Azure.Cosmos.Tests
             // Create a mock http handler to inject gateway responses.
             // MockBehavior.Strict ensures that only the mocked APIs get called
             mockHttpHandler = new Mock<IHttpHandler>(MockBehavior.Strict);
-            MockSetupsHelper.SetupStrongAccountProperties(
+            MockSetupsHelper.SetupAccountProperties(
                 mockHttpClientHandler: mockHttpHandler,
                 endpoint: globalEndpointUri.ToString(),
                 accountName: accountName,
-                writeRegions: writeRegion,
+                writeRegions: multiMaster ? readRegions : writeRegion,
                 readRegions: readRegions,
-                shouldEnablePPAF: shouldEnablePPAF);
+                shouldEnablePPAF: shouldEnablePPAF,
+                consistencyLevel: multiMaster ? Cosmos.ConsistencyLevel.Session : Cosmos.ConsistencyLevel.Strong);
 
             MockSetupsHelper.SetupContainerProperties(
                 mockHttpHandler: mockHttpHandler,
