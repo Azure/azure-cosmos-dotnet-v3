@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Other Changes
 
+- [6081](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6081) Distributed Transactions (preview): Fixes per-operation session tokens being captured from erroneous sub-operations with error codes scoped to 409s, 412s and 404s which don't map to read/write session not available errors.
 - Direct: Builds and bundles the managed transport implementation from SDK source instead of the separate Direct package, and obtains Windows native query planning from Microsoft.Azure.Cosmos.ServiceInterop 1.0.6. Existing Linux query-planning support is unchanged.
 - Direct: Aligns the bundled transport library's file and informational versions with its existing assembly version, 3.44.4.0, independent of SDK release versions.
 
@@ -66,7 +67,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [6159](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6159) Direct: Completes the managed source import with transport, store, retry, addressing, and diagnostics implementations and their unit tests. The SDK continues to use the existing Direct package and native query-planning library; runtime behavior and public APIs are unchanged.
 - [6174](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6174) Direct: Updated the dependency to version 3.44.4, which records contacted replicas, failed replicas, and contacted regions through thread-safe diagnostics methods.
-- [6081](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6081) Distributed Transactions (preview): Fixes per-operation session tokens being captured from erroneous sub-operations with error codes scoped to 409s, 412s and 404s which don't map to read/write session not available errors.
 - [6154](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6154) Direct: Expands the available managed source with resource models, serialization, partition-key routing, session tokens, and their supporting types and unit tests. The SDK still uses the existing Direct package and native query-planning library; runtime behavior and public APIs are unchanged.
 - [6137](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6137) Direct: Begins making the managed Direct implementation available as source in this repository with a buildable foundation of 53 unchanged source files. The SDK continues to use the existing Direct package; runtime behavior and public APIs are unchanged.
 
