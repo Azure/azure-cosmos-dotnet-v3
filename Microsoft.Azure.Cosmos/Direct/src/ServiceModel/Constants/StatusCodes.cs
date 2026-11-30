@@ -499,6 +499,7 @@ namespace Microsoft.Azure.Documents
         Server_NRegionCommitWriteBarrierNotMet = 21012,
         Server_WriteBarrierThrottled = 21013,
         Server_ReadBarrierFailed = 21014,
+        Server_PrimaryNotFound = 21015, // A forced address refresh found no primary replica for the write.
 
         // Data Transfer Application related
         MissingPartitionKeyInDataTransfer = 22001,

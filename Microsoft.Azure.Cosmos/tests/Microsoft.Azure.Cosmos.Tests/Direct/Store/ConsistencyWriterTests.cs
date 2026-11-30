@@ -61,7 +61,7 @@ namespace Microsoft.Azure.Cosmos.Test
             {
                 ServiceUnavailableException exception = await Assert.ThrowsExceptionAsync<ServiceUnavailableException>(() => client.InvokeAsync(setup.Entity));
                 Assert.AreEqual(HttpStatusCode.ServiceUnavailable, exception.StatusCode);
-                Assert.AreEqual(SubStatusCodes.ServerGenerated410, exception.GetSubStatus());
+                Assert.AreEqual(SubStatusCodes.Server_PrimaryNotFound, exception.GetSubStatus());
                 StringAssert.Contains(exception.Message, "partition 7");
             }
 

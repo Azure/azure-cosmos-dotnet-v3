@@ -226,7 +226,7 @@ Sequence of steps:
                             RMResources.PrimaryNotFound,
                             request.RequestContext.ResolvedPartitionKeyRange?.Id ?? request.PartitionKeyRangeIdentity?.PartitionKeyRangeId,
                             request.RequestContext.TargetIdentity?.ServiceName ?? request.RequestContext.LocationEndpointToRoute),
-                        SubStatusCodes.ServerGenerated410);
+                        SubStatusCodes.Server_PrimaryNotFound);
                 }
 
                 TransportAddressUri primaryUri = partitionPerProtocolAddress.GetPrimaryAddressUri(request);

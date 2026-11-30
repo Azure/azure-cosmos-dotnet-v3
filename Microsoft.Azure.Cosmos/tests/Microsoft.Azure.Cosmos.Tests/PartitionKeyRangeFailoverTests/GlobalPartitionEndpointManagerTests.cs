@@ -252,7 +252,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             {
                 CosmosException error = await Assert.ThrowsExceptionAsync<CosmosException>(() => write);
                 Assert.AreEqual(HttpStatusCode.ServiceUnavailable, error.StatusCode);
-                Assert.AreEqual((int)SubStatusCodes.ServerGenerated410, error.SubStatusCode);
+                Assert.AreEqual(21015, error.SubStatusCode, "Customers must be able to identify a missing primary after address refresh.");
             }
 
             transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), It.IsAny<DocumentServiceRequest>()),
