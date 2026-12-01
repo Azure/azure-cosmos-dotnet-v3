@@ -34,12 +34,12 @@ namespace Microsoft.Azure.Cosmos
                 return DefaultSupportedSerializationFormats;
             }
 
-            return FormatSupportedSerializationFormatsAndFeatures(
+            return BuildSupportedSerializationFormatsHeader(
                 formats ?? DefaultFormats,
                 features ?? DefaultFeatures);
         }
 
-        private static string FormatSupportedSerializationFormatsAndFeatures(
+        private static string BuildSupportedSerializationFormatsHeader(
             SupportedSerializationFormats formats,
             SupportedSerializationFeatures features)
         {
