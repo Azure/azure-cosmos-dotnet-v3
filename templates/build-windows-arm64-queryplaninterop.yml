@@ -1,4 +1,4 @@
-# Requires native Windows ARM64 agents in PoolName (OneES by default).
+# Requires native Windows ARM64 agents in PoolName (OneES-Windows-ARM64 by default).
 # No x64/emulation fallback or emulator. Non-fork runs also use the existing live account.
 parameters:
 - name: BuildConfiguration
@@ -6,7 +6,7 @@ parameters:
   default: 'Release'
 - name: PoolName
   type: string
-  default: 'OneES'
+  default: 'OneES-Windows-ARM64'
 - name: LiveConnectionString
   type: string
   default: ''
