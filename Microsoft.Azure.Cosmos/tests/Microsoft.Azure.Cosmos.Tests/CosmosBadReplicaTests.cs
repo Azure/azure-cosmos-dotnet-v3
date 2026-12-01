@@ -93,20 +93,14 @@ namespace Microsoft.Azure.Cosmos.Tests
                     "eastus",
                     cRid);
 
-                bool delayCacheRefresh = true;
-                bool delayRefreshUnblocked = false;
+                TaskCompletionSource<bool> releaseCacheRefresh = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
                 mockHttpHandler.SetupSequence(x => x.SendAsync(
                     It.Is<HttpRequestMessage>(r => r.RequestUri.ToString().Contains("addresses")), It.IsAny<CancellationToken>()))
                     .Returns(Task.FromResult(replicaSet1))
                     .Returns(async () =>
                     {
-                        //block cache refresh to verify bad replica is not visited during refresh
-                        while (delayCacheRefresh)
-                        {
-                            await Task.Delay(TimeSpan.FromMilliseconds(20));
-                        }
-
-                        delayRefreshUnblocked = true;
+                        await releaseCacheRefresh.Task;
                         return replicaSet2;
                     });
 
@@ -194,16 +188,17 @@ namespace Microsoft.Azure.Cosmos.Tests
                                 : urisVisited.Count(x => x.Equals(failedReplica)) == 1);
 
                         urisVisited.Clear();
-                        delayCacheRefresh = false;
-                        do
+                        releaseCacheRefresh.TrySetResult(true);
+                        using CancellationTokenSource replicaVisitsDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                        // Replica selection is random, and refresh/health validation finishes in the background.
+                        while (urisVisited.ToHashSet().Count < 4 && !replicaVisitsDeadline.IsCancellationRequested)
                         {
-                            await Task.Delay(TimeSpan.FromMilliseconds(100));
-                        } while (!delayRefreshUnblocked);
-
-                        for (int i = 0; i < 30; i++)
-                        {
-                            ResponseMessage response = await container.ReadItemStreamAsync(Guid.NewGuid().ToString(), new Cosmos.PartitionKey(Guid.NewGuid().ToString()));
+                            using ResponseMessage response = await container.ReadItemStreamAsync(
+                                Guid.NewGuid().ToString(),
+                                new Cosmos.PartitionKey(Guid.NewGuid().ToString()),
+                                cancellationToken: replicaVisitsDeadline.Token);
                             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+                            await Task.Yield();
                         }
 
                         Assert.AreEqual(4, urisVisited.ToHashSet().Count(), "All 4 replicas should be visited after refresh.");
@@ -214,6 +209,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                     }
                     finally
                     {
+                        releaseCacheRefresh.TrySetResult(true);
                         mockTransportClient.Setup(x => x.Dispose());
                     }
                 }
