@@ -27,6 +27,13 @@ Purpose: quick, actionable context so an AI coding assistant can be immediately 
   - On Windows, Schannel requires the fixture certificate to use a temporary user key container. The fixture imports PKCS12 only from zeroed-after-use memory, writes no PFX or trust-store entry, and omits `PersistKeySet` so certificate disposal deletes the native key. Abnormal process termination can leave that temporary key.
   - These tests use synthetic loopback traffic, not the Cosmos public-path pair. Retain the TRX and test output showing the actual runtime, negotiated protocol and cleanup results; requested HTTP/2 or test discovery alone is not an execution pass.
 
+- **Focused retry-disposal unit tests**: These use in-memory handlers, not an emulator or live account. Use a matching .NET 6 testhost for the `net6.0` target; do not retarget the project or substitute a newer runtime when reporting .NET 6 results. From the repository root, run the focused cases in GA Debug and preview Release:
+
+  ```sh
+  dotnet test Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Microsoft.Azure.Cosmos.Tests.csproj --framework net6.0 --configuration Debug --filter "(FullyQualifiedName~CosmosHttpClientCoreTests.ThinClientRetriableResponsesAreDisposedBeforeRetryAsync|FullyQualifiedName~CosmosHttpClientCoreTests.RetryDisposal_)&TestCategory!=Quarantine&TestCategory!=Ignore"
+  dotnet test Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Microsoft.Azure.Cosmos.Tests.csproj --framework net6.0 --configuration Release /p:IsPreview=true --filter "(FullyQualifiedName~CosmosHttpClientCoreTests.ThinClientRetriableResponsesAreDisposedBeforeRetryAsync|FullyQualifiedName~CosmosHttpClientCoreTests.RetryDisposal_)&TestCategory!=Quarantine&TestCategory!=Ignore"
+  ```
+
 - **Local emulator and integration testing**:
   - The codebase expects the Windows Cosmos DB Emulator in many integration tests. CI installs/starts it via `templates/emulator-setup.yml` (PowerShell scripts that download and launch the MSI and call `Start-Process CosmosDB.Emulator.exe`).
   - If running tests locally on Windows, install the emulator and ensure exclusions and local state paths match what's in `templates/emulator-setup.yml`.
