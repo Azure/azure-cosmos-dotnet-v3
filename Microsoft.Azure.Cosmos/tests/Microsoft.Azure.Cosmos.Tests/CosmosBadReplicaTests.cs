@@ -191,7 +191,10 @@ namespace Microsoft.Azure.Cosmos.Tests
                         releaseCacheRefresh.TrySetResult(true);
                         using CancellationTokenSource replicaVisitsDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                         // Replica selection is random, and refresh/health validation finishes in the background.
-                        while (urisVisited.ToHashSet().Count < 4 && !replicaVisitsDeadline.IsCancellationRequested)
+                        // Old and refreshed addresses can both be visited before the refresh is published, so wait for
+                        // every refreshed replica identity, including the replacement, rather than for a distinct count.
+                        while (!replicaIds2.All(id => GetVisitedReplicaIds(urisVisited).Contains(id))
+                            && !replicaVisitsDeadline.IsCancellationRequested)
                         {
                             using ResponseMessage response = await container.ReadItemStreamAsync(
                                 Guid.NewGuid().ToString(),
@@ -201,7 +204,11 @@ namespace Microsoft.Azure.Cosmos.Tests
                             await Task.Yield();
                         }
 
-                        Assert.AreEqual(4, urisVisited.ToHashSet().Count(), "All 4 replicas should be visited after refresh.");
+                        HashSet<string> visitedReplicaIds = GetVisitedReplicaIds(urisVisited);
+                        CollectionAssert.IsSubsetOf(
+                            replicaIds2,
+                            visitedReplicaIds.ToList(),
+                            $"All 4 refreshed replicas should be visited after refresh. Visited: {string.Join(", ", visitedReplicaIds)}");
 
                         // Clears all the setups. No network calls should be done on the next operation.
                         mockHttpHandler.Reset();
@@ -223,6 +230,15 @@ namespace Microsoft.Azure.Cosmos.Tests
                         value: null);
                 }
             }
+        }
+
+        private static HashSet<string> GetVisitedReplicaIds(IEnumerable<Documents.TransportAddressUri> uris)
+        {
+            // Mock physical URIs end with "/replicas/{replicaId}{p|s}/".
+            return uris
+                .Select(uri => uri.Uri.AbsolutePath.TrimEnd('/'))
+                .Select(path => path.Substring(path.LastIndexOf('/') + 1).TrimEnd('p', 's'))
+                .ToHashSet();
         }
     }
 }
