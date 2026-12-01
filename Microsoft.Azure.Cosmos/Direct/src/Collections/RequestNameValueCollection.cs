@@ -300,6 +300,13 @@ namespace Microsoft.Azure.Documents.Collections
             {
                 foreach (string key in nameValueCollection)
                 {
+                    // A concurrent Remove/Add can expose a cleared Dictionary entry whose key is null without
+                    // invalidating the enumerator. A null key can never map to a known header, so skip it.
+                    if (key == null)
+                    {
+                        continue;
+                    }
+
                     requestNameValueCollection.UpdateHelper(key, value: nameValueCollection.Get(key), throwIfAlreadyExists: false, ignoreNotCommonHeaders: true);
                 }
             }
