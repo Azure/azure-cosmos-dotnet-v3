@@ -316,7 +316,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 ["id"] = Guid.NewGuid().ToString(),
                 ["PK"] = Guid.NewGuid().ToString(),
                 ["NonSensitive"] = "legacy-plain",
-                ["SensitiveStr"] = nullSensitive ? null : "legacy-secret",
+                ["SensitiveStr"] = nullSensitive ? JValue.CreateNull() : new JValue("legacy-secret"),
                 ["SensitiveInt"] = -37,
                 ["SensitiveArr"] = new JArray("one", "two"),
                 ["SensitiveDict"] = new JObject { ["key"] = "value" }
