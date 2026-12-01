@@ -171,13 +171,6 @@ jobs:
       failTaskOnFailedTests: true
       failTaskOnMissingResultsFile: true
 
-  - task: PublishPipelineArtifact@1
-    displayName: Publish Windows ARM64 query-planning diagnostics
-    condition: succeededOrFailed()
-    inputs:
-      targetPath: '$(QpiWorkDirectory)\results'
-      artifact: WindowsArm64QueryPlanInterop
-
   # Only the audited fixtures below may run against the shared account.
   # Query/LegacyQueryTests setup deletes all databases.
   - powershell: |
@@ -319,9 +312,18 @@ jobs:
       failTaskOnFailedTests: true
       failTaskOnMissingResultsFile: true
 
-  - task: PublishPipelineArtifact@1
+  - task: PublishBuildArtifacts@1
+    displayName: Publish Windows ARM64 query-planning diagnostics
+    condition: succeededOrFailed()
+    inputs:
+      PathtoPublish: '$(QpiWorkDirectory)\results'
+      ArtifactName: WindowsArm64QueryPlanInterop
+      publishLocation: Container
+
+  - task: PublishBuildArtifacts@1
     displayName: Publish Windows ARM64 live diagnostics
     condition: and(succeededOrFailed(), ne(variables['System.PullRequest.IsFork'], 'True'), eq(variables['QpiLiveArtifactsSafe'], 'true'))
     inputs:
-      targetPath: '$(QpiWorkDirectory)\live-results'
-      artifact: WindowsArm64QueryPlanInteropLive
+      PathtoPublish: '$(QpiWorkDirectory)\live-results'
+      ArtifactName: WindowsArm64QueryPlanInteropLive
+      publishLocation: Container
