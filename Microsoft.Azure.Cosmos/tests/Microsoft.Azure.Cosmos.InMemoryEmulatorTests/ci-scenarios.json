@@ -13,6 +13,7 @@
         "DuplicateAndStaleEtagReturnServiceErrors": 1,
         "PartitionScopedReadFeedPaginates": 1,
         "PatchPersistsUpdatedValue": 1,
+        "PatchWithStaleIfMatchReturns412": 1,
         "InvalidConfigurationReportsStartupFailure": 1,
         "HostsHaveIsolatedStateAndStopOnDisposal": 1
       },
@@ -23,7 +24,11 @@
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ThrottlingRetryTests": {
         "RateLimitedWriteSurfacesWhenRetriesAreDisabled": 2,
-        "RateLimitedWritesAreRetriedAfterHostDelay": 1
+        "RateLimitedWritesAreRetriedAfterHostDelay": 1,
+        "RateLimitedExceptionCarriesDiagnosticFields": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.DiagnosticsTests": {
+        "GatewayCreateDiagnosticsJsonContainsGatewayStatistics": 1
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedSplitTests": {
         "SplitDuringPullDrainFansOutWithParentContinuation": 1,
@@ -36,7 +41,8 @@
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedProcessorTests": {
         "ProcessorHandlesRealSplitWithChildLeases": 1,
-        "ExpiredLeaseIsTakenOverBySecondInstance": 1
+        "ExpiredLeaseIsTakenOverBySecondInstance": 1,
+        "ExpiredLeasesOnBothRangesAreAllTakenOverBySecondInstance": 1
       }
     },
     "shared": {

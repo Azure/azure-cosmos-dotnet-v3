@@ -162,6 +162,73 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             }
         }
 
+        // G-CF-008L-1 (two-range / all-leases). With two leases and two live instances the equal-partition target is one each,
+        // so balancing alone moves at most one lease (and a non-expired instance steals exactly one). B owning every lease
+        // therefore requires both of A's leases to have expired by B's 3s interval. A acquires only at start (10 min
+        // acquire interval); a short A acquire interval would make A legitimately steal one lease back from B.
+        [TestMethod]
+        [Timeout(120000)]
+        public async Task ExpiredLeasesOnBothRangesAreAllTakenOverBySecondInstance()
+        {
+            (CosmosClient client, ObservingHttpHandler observer) = this.fixture.CreateClient();
+            Container items = client.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId);
+            Container leases = client.GetContainer(EmulatorControlFixture.DatabaseId, LeaseContainerId);
+            (_, string[] children) = await this.fixture.SplitAsync();
+            Assert.AreEqual(2, children.Length);
+            string[] ranges = children.OrderBy(id => id).ToArray();
+
+            ConcurrentQueue<string> deliveredByA = new ConcurrentQueue<string>();
+            ChangeFeedProcessor a = Build(items, leases, "A", deliveredByA,
+                acquire: TimeSpan.FromMinutes(10), expiration: TimeSpan.FromSeconds(60), renew: TimeSpan.FromMinutes(10));
+            List<ChangeFeedProcessor> running = new List<ChangeFeedProcessor> { a };
+            await a.StartAsync();
+            try
+            {
+                foreach (string range in ranges)
+                {
+                    await this.WaitForNotModifiedAsync(observer, range, baseline: true);
+                }
+
+                JObject[] initial = await ReadLeasesAsync(leases);
+                CollectionAssert.AreEqual(ranges, initial.Select(lease => (string)lease["LeaseToken"]).ToArray());
+                Assert.IsTrue(initial.All(lease => (string)lease["Owner"] == "A"), string.Join(", ", initial.Select(l => l["Owner"])));
+                await this.CreateAsync(items, 0, 10);
+                await this.WaitUntilAsync(() => Task.FromResult(Covers(deliveredByA, 0, 10)), "A to deliver the first 10 items");
+                await this.WaitUntilAsync(async () => (await ReadLeasesAsync(leases)).All(lease =>
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds() - (long)lease["_ts"] > 3),
+                    "both of A's leases to be older than B's 3s expiration interval");
+                JObject[] aged = await ReadLeasesAsync(leases);
+                Assert.IsTrue(aged.All(lease => (string)lease["Owner"] == "A"), "A must still own both leases before B starts.");
+
+                ConcurrentQueue<string> deliveredByB = new ConcurrentQueue<string>();
+                ChangeFeedProcessor b = Build(items, leases, "B", deliveredByB,
+                    acquire: TimeSpan.FromSeconds(1), expiration: TimeSpan.FromSeconds(3), renew: TimeSpan.FromSeconds(1));
+                running.Add(b);
+                Stopwatch takeover = Stopwatch.StartNew();
+                await b.StartAsync();
+                await this.WaitUntilAsync(async () => (await ReadLeasesAsync(leases)).All(lease => (string)lease["Owner"] == "B"),
+                    "B to own every lease");
+                Assert.IsTrue(takeover.Elapsed < TimeSpan.FromSeconds(15), $"Takeover took {takeover.Elapsed}.");
+
+                await this.CreateAsync(items, 10, 20);
+                await this.WaitUntilAsync(() => Task.FromResult(!ChangeFeedSplitTests.Ids(10, 20)
+                    .Except(deliveredByA.Concat(deliveredByB)).Any()), "A and B together to deliver all 20 new items");
+                Assert.IsTrue(ChangeFeedSplitTests.Ids(10, 20).Intersect(deliveredByB).Any(), "B must process post-takeover items.");
+                JObject[] final = await ReadLeasesAsync(leases);
+                CollectionAssert.AreEqual(ranges, final.Select(lease => (string)lease["LeaseToken"]).ToArray());
+                Assert.IsTrue(final.All(lease => (string)lease["Owner"] == "B"), "A must not reclaim either lease.");
+                this.TestContext.WriteLine($"B took leases [{string.Join(",", ranges)}] after {takeover.Elapsed}; " +
+                    $"A delivered {deliveredByA.Count}, B delivered {deliveredByB.Count}.");
+            }
+            finally
+            {
+                foreach (ChangeFeedProcessor processor in running)
+                {
+                    await processor.StopAsync();
+                }
+            }
+        }
+
         private static ChangeFeedProcessor Build(Container items, Container leases, string instance, ConcurrentQueue<string> delivered,
             TimeSpan acquire, TimeSpan expiration, TimeSpan renew)
         {

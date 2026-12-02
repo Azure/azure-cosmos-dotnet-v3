@@ -76,6 +76,48 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             this.TestContext.WriteLine($"{mode}: first 429/3200 at call {calls}; retryAfter={throttled.RetryAfter}; wire POSTs={posts.Length}.");
         }
 
+        // G-DIAG-005-1
+        [TestMethod]
+        [Timeout(60000)]
+        public async Task RateLimitedExceptionCarriesDiagnosticFields()
+        {
+            (CosmosClient client, ObservingHttpHandler observer) = this.fixture.CreateClient(
+                options: new CosmosClientOptions { MaxRetryAttemptsOnRateLimitedRequests = 0 });
+            Container container = client.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId);
+            CosmosException throttled = null;
+            int calls = 0;
+            while (throttled == null && calls < MaxWrites)
+            {
+                calls++;
+                try
+                {
+                    await container.CreateItemAsync(new JObject { ["id"] = "fields-" + calls, ["pk"] = "fields" },
+                        new PartitionKey("fields"), cancellationToken: this.fixture.CancellationToken);
+                }
+                catch (CosmosException error)
+                {
+                    throttled = error;
+                }
+            }
+
+            Assert.IsNotNull(throttled, $"The 400 RU/s budget must throttle within {MaxWrites} serial creates.");
+            Assert.AreEqual((HttpStatusCode)429, throttled.StatusCode);
+            Assert.AreEqual(3200, throttled.SubStatusCode);
+            Assert.IsTrue(throttled.RetryAfter > TimeSpan.Zero, "The host retry-after must be surfaced.");
+            Assert.IsTrue(throttled.RequestCharge >= 0);
+            Assert.IsFalse(string.IsNullOrEmpty(throttled.ActivityId));
+            ObservedRequest rejected = observer.Documents(EmulatorControlFixture.ContainerId)
+                .Single(request => request.Method == HttpMethod.Post && (int)request.Status == 429);
+            Assert.AreEqual(rejected.Header("x-ms-activity-id"), throttled.ActivityId,
+                "The exception must carry the activity id of the throttled exchange.");
+            Assert.IsNotNull(throttled.Diagnostics);
+            string diagnostics = throttled.Diagnostics.ToString();
+            Assert.IsFalse(string.IsNullOrEmpty(diagnostics));
+            StringAssert.Contains(throttled.ToString(), diagnostics);
+            this.TestContext.WriteLine($"429/3200 at call {calls}; retryAfter={throttled.RetryAfter}; " +
+                $"activityId={throttled.ActivityId}; charge={throttled.RequestCharge}.");
+        }
+
         [TestMethod]
         [Timeout(60000)]
         public async Task RateLimitedWritesAreRetriedAfterHostDelay()
