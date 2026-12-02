@@ -43,18 +43,34 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [TestMethod]
-        public void DecryptUsingBufferDecryptsSuccessfully()
+        public void DecryptUsingBufferWithOffsets_VerifiesTagBeforeWritingOutput()
         {
+            const int cipherTextOffset = 3;
+            const int outputOffset = 2;
+            const byte sentinel = 0xA5;
             byte[] plainTextBytes = new byte[4] { 0, 1, 2, 3 };
             byte[] encrypted = algorithm.EncryptData(plainTextBytes);
+            byte[] input = Enumerable.Repeat(sentinel, cipherTextOffset + encrypted.Length + 1).ToArray();
+            encrypted.CopyTo(input, cipherTextOffset);
 
             int plainTextMaxLength = algorithm.GetDecryptByteCount(encrypted.Length);
-            byte[] decrypted = new byte[plainTextMaxLength];
+            byte[] untouchedOutput = Enumerable.Repeat(sentinel, outputOffset + plainTextMaxLength + 1).ToArray();
+            byte[] decrypted = (byte[])untouchedOutput.Clone();
 
-            int decryptedBytes = algorithm.DecryptData(encrypted, 0, encrypted.Length, decrypted, 0);
+            int decryptedBytes = algorithm.DecryptData(input, cipherTextOffset, encrypted.Length, decrypted, outputOffset);
 
             Assert.AreEqual(plainTextBytes.Length, decryptedBytes);
-            Assert.IsTrue(plainTextBytes.SequenceEqual(decrypted.AsSpan(0, decryptedBytes).ToArray()));
+            byte[] expected = (byte[])untouchedOutput.Clone();
+            plainTextBytes.CopyTo(expected, outputOffset);
+            CollectionAssert.AreEqual(expected, decrypted);
+
+            input[cipherTextOffset + 1] ^= 0xFF; // The authentication tag follows the version byte.
+            Array.Fill(decrypted, sentinel);
+
+            ArgumentException exception = Assert.ThrowsException<ArgumentException>(
+                () => algorithm.DecryptData(input, cipherTextOffset, encrypted.Length, decrypted, outputOffset));
+            StringAssert.Contains(exception.Message, "authentication tag");
+            CollectionAssert.AreEqual(untouchedOutput, decrypted);
         }
 
         [TestMethod]

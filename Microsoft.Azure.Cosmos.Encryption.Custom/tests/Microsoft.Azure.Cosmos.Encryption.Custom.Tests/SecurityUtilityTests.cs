@@ -58,8 +58,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [TestMethod]
         public void CompareBytes_WithOffset_ComparesCorrectSlice()
         {
-            byte[] a = new byte[] { 10, 20, 30, 40 };
-            byte[] b = new byte[] { 99, 10, 20, 30, 40, 99 };
+            byte[] a = new byte[] { 10, 20, 30, 40, 50 };
+            byte[] b = new byte[] { 99, 10, 20, 30, 40, 60 };
 
             Assert.IsTrue(SecurityUtility.CompareBytes(a, b, 1, 4));
             Assert.IsFalse(SecurityUtility.CompareBytes(a, b, 0, 4));
