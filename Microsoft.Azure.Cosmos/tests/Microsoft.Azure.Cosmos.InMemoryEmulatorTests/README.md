@@ -8,12 +8,17 @@ These tests build this checkout's .NET SDK and run it against owned Rust
 Use macOS/arm64 or Linux/amd64 with Git, rustup, a C compiler/linker, Python 3, the
 .NET 8 SDK and .NET 6 runtime. Keep host source and build output outside this checkout.
 
+The host is temporarily pinned to a commit on the `kushagraThapar/azure-sdk-for-rust`
+fork that fixes RID-addressed metadata routing and Gateway session scoping. Move the
+pin (here and in `templates/build-inmemory-emulator.yml`) back to
+`Azure/azure-sdk-for-rust` once that fix lands upstream.
+
 ```sh
 source_dir=/absolute/path/cosmos-emulator-source
 target_dir=/absolute/path/cosmos-emulator-target
 git init "$source_dir"
-git -C "$source_dir" fetch --depth=1 https://github.com/Azure/azure-sdk-for-rust.git \
-  13b9707cf9a73d274c6e2309321d4b0e92b52375
+git -C "$source_dir" fetch --depth=1 https://github.com/kushagraThapar/azure-sdk-for-rust.git \
+  74ce3c8484018401986c89f0a4d2d2c08a0662b4
 git -C "$source_dir" checkout --detach FETCH_HEAD
 rustup toolchain install 1.95.0 --profile minimal
 ```
@@ -33,7 +38,7 @@ cp "$source_dir/eng/templates/config.toml.template" "$CARGO_HOME/config.toml"
 cargo +1.95.0 build --locked --release -p azure_data_cosmos_emulator \
   --manifest-path "$source_dir/Cargo.toml" --target-dir "$target_dir"
 export COSMOS_IN_MEMORY_EMULATOR_PATH="$target_dir/release/azure_data_cosmos_emulator"
-export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=13b9707cf9a73d274c6e2309321d4b0e92b52375
+export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=74ce3c8484018401986c89f0a4d2d2c08a0662b4
 ```
 
 ## Run from the .NET repository root
@@ -86,12 +91,9 @@ dotnet test Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.InMemoryEmulator
 ```
 
 Before targeting SDK behavior, confirm that the pinned host serves the requests
-the SDK sends. This pin returns 404 for RID-addressed `pkranges`. As a result, the
-SDK cannot resolve Gateway session tokens or EPK-scoped (change feed) ranges, so
-session-token and change feed assertions are not faithful here. The host also
-stamps the serving region's id into session tokens on single-write accounts. The
-SDK rejects merging a write-region token with a read-region token at the same
-version, so read from a second region with a separate client.
+the SDK sends. On single-write accounts the pinned host issues `pk:ver#globalLSN`
+session tokens with no serving-region entry, so one client can write in East US and
+read from West US.
 
 ## Safety and limitations
 

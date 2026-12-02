@@ -152,16 +152,47 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             return this.SendAsync(HttpMethod.Post, "regions/West%20US/replication/resume");
         }
 
-        internal async Task<JArray> ReadTopologyAsync()
+        internal async Task<JArray> ReadTopologyAsync(string containerId = ContainerId)
         {
             using HttpClient http = new HttpClient(new HttpClientHandler { UseProxy = false });
             using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get,
-                new Uri(this.host.AccountEndpoint, $"dbs/{DatabaseId}/colls/{ContainerId}/pkranges"));
+                new Uri(this.host.AccountEndpoint, $"dbs/{DatabaseId}/colls/{containerId}/pkranges"));
             request.Headers.Add("x-ms-version", "2018-12-31");
             using HttpResponseMessage response = await http.SendAsync(request, this.CancellationToken);
             response.EnsureSuccessStatusCode();
             JObject body = JObject.Parse(await response.Content.ReadAsStringAsync());
             return (JArray)body["PartitionKeyRanges"];
+        }
+
+        // Splits the container's only range with a manual midpoint split. The callback runs while the split is
+        // in its Preparing and Swapping phases, before the new topology is published.
+        internal async Task<(string Parent, string[] Children)> SplitAsync(Func<string, Task> duringPhase = null)
+        {
+            JArray topology = await this.ReadTopologyAsync();
+            Assert.AreEqual(1, topology.Count, "The split helper expects a single-range container.");
+            string parent = (string)topology[0]["id"];
+            JObject operation = await this.SendAsync(HttpMethod.Post,
+                $"databases/{DatabaseId}/containers/{ContainerId}/partitions/{parent}/split",
+                new JObject { ["mode"] = "midpoint", ["progressionMode"] = "manual" }, HttpStatusCode.Accepted);
+            string operationId = (string)operation["operationId"];
+            Assert.AreEqual("Preparing", (string)operation["phase"]);
+            if (duringPhase != null)
+            {
+                await duringPhase("Preparing");
+            }
+
+            Assert.AreEqual("Swapping", (string)(await this.AdvanceAsync(operationId))["phase"]);
+            if (duringPhase != null)
+            {
+                await duringPhase("Swapping");
+            }
+
+            await this.AdvanceAsync(operationId);
+            JObject split = await this.WaitForSuccessAsync(operationId);
+            string[] children = split["children"].Select(value => value.ToString()).ToArray();
+            Assert.AreEqual(2, children.Distinct().Count());
+            CollectionAssert.AreEquivalent(children, (await this.ReadTopologyAsync()).Select(range => (string)range["id"]).ToArray());
+            return (parent, children);
         }
 
         public async ValueTask DisposeAsync()
@@ -221,6 +252,13 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
         internal IReadOnlyList<ObservedRequest> Documents(string containerId)
         {
             return this.requests.Where(request => request.Endpoint.AbsolutePath.Contains("/colls/" + containerId + "/docs")).ToArray();
+        }
+
+        // Incremental change feed reads (A-IM set) against a container's document feed.
+        internal IReadOnlyList<ObservedRequest> ChangeFeedReads(string containerId)
+        {
+            return this.Documents(containerId)
+                .Where(request => request.Method == HttpMethod.Get && request.Header("A-IM") != null).ToArray();
         }
 
         // Requests handed to the transport, including ones a hedging winner cancels before they complete.

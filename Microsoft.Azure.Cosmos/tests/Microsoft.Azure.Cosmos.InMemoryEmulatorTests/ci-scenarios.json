@@ -22,6 +22,15 @@
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ThrottlingRetryTests": {
         "RateLimitedWriteSurfacesWhenRetriesAreDisabled": 2,
         "RateLimitedWritesAreRetriedAfterHostDelay": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedSplitTests": {
+        "SplitDuringPullDrainFansOutWithParentContinuation": 1,
+        "TokenTakenBeforeSplitResumesAfterSplitWithoutLossOrDuplicates": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedContinuationTests": {
+        "NotModifiedCarriesResumableContinuation": 1,
+        "BeginningDrainOverSplitContainerEndsInNotModifiedCoveringEveryRange": 1,
+        "ResumeFromNotModifiedOverSplitContainerReturnsExactlyNewIds": 1
       }
     },
     "shared": {
@@ -91,6 +100,9 @@
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ReadConsistencyStrategyWireTests": {
         "RequestReadConsistencyStrategyOverridesClientOnGatewayWire": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.SessionIsolationTests": {
+        "TokenFromContainerANotSentToContainerB": 1
       }
     },
     "shared": {

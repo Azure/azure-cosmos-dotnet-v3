@@ -55,12 +55,6 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             Assert.AreEqual(this.fixture.Regions["East US"].Authority, write.Endpoint.Authority,
                 "A single-write account must route writes to the write region even when it is excluded.");
 
-            // A separate reader: this pin stamps West's own region id into single-write session tokens, which the
-            // SDK correctly refuses to merge with the East token captured above.
-            (CosmosClient readerClient, ObservingHttpHandler readerObserver) = this.fixture.CreateClient(
-                options: new CosmosClientOptions { ApplicationPreferredRegions = new[] { "East US", "West US" } },
-                limitToEndpoint: false);
-            Container reader = readerClient.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId);
             ItemRequestOptions readExcludingEast = new ItemRequestOptions
             {
                 ExcludeRegions = new List<string> { "East US" },
@@ -74,13 +68,13 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
                     await Task.Delay(20, this.fixture.CancellationToken);
                 }
 
-                using ResponseMessage read = await reader.ReadItemStreamAsync("excluded", new PartitionKey("excluded"),
+                using ResponseMessage read = await container.ReadItemStreamAsync("excluded", new PartitionKey("excluded"),
                     readExcludingEast, this.fixture.CancellationToken);
                 readStatus = read.StatusCode;
             }
 
             Assert.AreEqual(HttpStatusCode.OK, readStatus, "The replicated item must become readable in West.");
-            string[] readRegions = readerObserver.ItemReads("excluded").Select(request => request.Endpoint.Authority).Distinct().ToArray();
+            string[] readRegions = observer.ItemReads("excluded").Select(request => request.Endpoint.Authority).Distinct().ToArray();
             CollectionAssert.AreEqual(new[] { this.fixture.Regions["West US"].Authority }, readRegions,
                 "Control: reads must honor the same exclusion.");
             this.TestContext.WriteLine($"Write with East excluded -> {write.Endpoint.Authority} {(int)write.Status}; " +
