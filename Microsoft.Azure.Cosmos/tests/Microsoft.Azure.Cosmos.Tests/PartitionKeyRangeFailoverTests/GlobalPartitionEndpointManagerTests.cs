@@ -200,18 +200,22 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [DataTestMethod]
-        [DataRow(true, false, DisplayName = "Missing primary after refresh: write once in West US when partition failover is enabled")]
-        [DataRow(false, false, DisplayName = "Missing primary after refresh: return 503 without retrying in West US when partition failover is disabled")]
-        [DataRow(false, true, DisplayName = "Multi-master without PPAF: fail over the write to West US after one East US refresh")]
+        [DataRow(true, false, false, DisplayName = "Missing primary after refresh: write once in West US when partition failover is enabled")]
+        [DataRow(false, false, false, DisplayName = "Missing primary after refresh: return 503 without retrying in West US when partition failover is disabled")]
+        [DataRow(false, true, false, DisplayName = "Multi-master without PPAF: fail over the write to West US after one East US refresh")]
+        [DataRow(true, false, true, DisplayName = "PPAF: cancellation during the East US address refresh prevents a retry in West US")]
+        [DataRow(false, true, true, DisplayName = "Multi-master: cancellation during the East US address refresh prevents a retry in West US")]
         [Timeout(10000)]
-        public async Task NoPrimaryAfterRefresh_RespectsPartitionFailoverAsync(bool enablePartitionFailover, bool multiMaster)
+        public async Task NoPrimaryAfterRefresh_RespectsPartitionFailoverAsync(bool enablePartitionFailover, bool multiMaster, bool cancelOnRefresh)
         {
+            using CancellationTokenSource caller = new CancellationTokenSource();
             SetupAccountAndCacheOperations(
                 enablePartitionFailover,
                 out string alternateRegion, out string globalEndpoint, out string alternateEndpoint,
                 out string databaseName, out string containerName, out ResourceId containerRid,
                 out Mock<IHttpHandler> http, out IReadOnlyList<string> ranges, out _,
-                includePrimaryInFirstRegion: false, multiMaster: multiMaster);
+                includePrimaryInFirstRegion: false, multiMaster: multiMaster,
+                onFirstRegionForcedRefresh: cancelOnRefresh ? caller.Cancel : null);
 
             // West has a healthy replica set in every case; the account topology determines eligibility.
             MockSetupsHelper.SetupAddresses(http, ranges.First(), alternateEndpoint, alternateRegion, containerRid, out TransportAddressUri alternatePrimary);
@@ -230,10 +234,16 @@ namespace Microsoft.Azure.Cosmos.Tests
             });
             Container container = client.GetContainer(databaseName, containerName);
             ToDoActivity item = new ToDoActivity { Id = "TestItem", Pk = "TestPk" };
-            Task<ItemResponse<ToDoActivity>> write = container.CreateItemAsync(item, new Cosmos.PartitionKey(item.Pk));
+            Task<ItemResponse<ToDoActivity>> write = container.CreateItemAsync(item, new Cosmos.PartitionKey(item.Pk), cancellationToken: caller.Token);
 
-            bool expectRegionalRetry = enablePartitionFailover || multiMaster;
-            if (expectRegionalRetry)
+            bool expectRegionalRetry = !cancelOnRefresh && (enablePartitionFailover || multiMaster);
+            if (cancelOnRefresh)
+            {
+                CosmosOperationCanceledException error = await Assert.ThrowsExceptionAsync<CosmosOperationCanceledException>(() => write);
+                Assert.IsTrue(caller.IsCancellationRequested);
+                Assert.AreEqual(caller.Token, error.CancellationToken);
+            }
+            else if (expectRegionalRetry)
             {
                 ItemResponse<ToDoActivity> response = await write;
                 Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
@@ -584,6 +594,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             out TransportAddressUri primaryRegionprimaryReplicaUri,
             bool includePrimaryInFirstRegion = true,
             bool multiMaster = false,
+            Action onFirstRegionForcedRefresh = null,
             [CallerMemberName] string accountName = nameof(GlobalPartitionEndpointManagerTests))
         {
             string primaryRegionNameForUri = "eastus";
@@ -652,7 +663,8 @@ namespace Microsoft.Azure.Cosmos.Tests
                 regionName: primaryRegionNameForUri,
                 containerResourceId: containerResourceId,
                 primaryReplicaUri: out primaryRegionprimaryReplicaUri,
-                includePrimary: includePrimaryInFirstRegion);
+                includePrimary: includePrimaryInFirstRegion,
+                onForcedRefresh: onFirstRegionForcedRefresh);
         }
     }
 }
