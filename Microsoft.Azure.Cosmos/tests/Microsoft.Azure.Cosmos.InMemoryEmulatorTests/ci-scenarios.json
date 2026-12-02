@@ -31,6 +31,10 @@
         "NotModifiedCarriesResumableContinuation": 1,
         "BeginningDrainOverSplitContainerEndsInNotModifiedCoveringEveryRange": 1,
         "ResumeFromNotModifiedOverSplitContainerReturnsExactlyNewIds": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedProcessorTests": {
+        "ProcessorHandlesRealSplitWithChildLeases": 1,
+        "ExpiredLeaseIsTakenOverBySecondInstance": 1
       }
     },
     "shared": {

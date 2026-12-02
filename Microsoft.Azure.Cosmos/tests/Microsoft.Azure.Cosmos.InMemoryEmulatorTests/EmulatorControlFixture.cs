@@ -26,11 +26,12 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
         private readonly InMemoryEmulator host;
         private readonly HttpClient management;
         private readonly List<IDisposable> clients = new List<IDisposable>();
-        private readonly CancellationTokenSource cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        private readonly CancellationTokenSource cancellation;
 
-        private EmulatorControlFixture(InMemoryEmulator host)
+        private EmulatorControlFixture(InMemoryEmulator host, TimeSpan timeout)
         {
             this.host = host;
+            this.cancellation = new CancellationTokenSource(timeout);
             this.management = new HttpClient(new HttpClientHandler { UseProxy = false })
             {
                 BaseAddress = host.ManagementEndpoint,
@@ -41,7 +42,8 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
         internal CancellationToken CancellationToken => this.cancellation.Token;
         internal IReadOnlyDictionary<string, Uri> Regions { get; private set; }
 
-        internal static async Task<EmulatorControlFixture> StartAsync(string configFile = "emulator-complex-config.json")
+        internal static async Task<EmulatorControlFixture> StartAsync(
+            string configFile = "emulator-complex-config.json", TimeSpan? timeout = null)
         {
             string executable = Environment.GetEnvironmentVariable(InMemoryEmulator.ExecutableVariable);
             if (string.IsNullOrEmpty(executable))
@@ -51,7 +53,7 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
 
             InMemoryEmulator host = await InMemoryEmulator.StartAsync(
                 executable, Path.Combine(AppContext.BaseDirectory, configFile));
-            EmulatorControlFixture fixture = new EmulatorControlFixture(host);
+            EmulatorControlFixture fixture = new EmulatorControlFixture(host, timeout ?? TimeSpan.FromSeconds(30));
             try
             {
                 JObject capabilities = await fixture.SendAsync(HttpMethod.Get, "capabilities");
