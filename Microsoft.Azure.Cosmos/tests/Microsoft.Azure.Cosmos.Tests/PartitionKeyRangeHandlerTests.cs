@@ -714,9 +714,11 @@ namespace Microsoft.Azure.Cosmos.Tests
             Assert.AreEqual(TimeSpan.FromDays(1), exceptionResult.BackoffTime);
 
             ShouldRetryResult messageResult = await retryPolicyMock.ShouldRetryAsync(new ResponseMessage(), CancellationToken.None);
-            Assert.IsNotNull(exceptionResult);
-            Assert.IsTrue(exceptionResult.ShouldRetry);
-            Assert.AreEqual(TimeSpan.FromDays(1), exceptionResult.BackoffTime);
+            Assert.IsNotNull(messageResult);
+            Assert.IsTrue(messageResult.ShouldRetry);
+            Assert.AreEqual(TimeSpan.FromDays(1), messageResult.BackoffTime);
+            nextRetryPolicyMock.Verify(m => m.ShouldRetryAsync(It.IsAny<ResponseMessage>(), It.IsAny<CancellationToken>()), Times.Once);
+            nextRetryPolicyMock.Verify(m => m.ShouldRetryAsync(It.IsAny<Exception>(), It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [TestMethod]

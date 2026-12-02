@@ -8,6 +8,7 @@ namespace Microsoft.Azure.Cosmos.Tests
     using System.Collections.Generic;
     using System.IO;
     using System.Net;
+    using System.Reflection;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Telemetry;
@@ -180,6 +181,83 @@ namespace Microsoft.Azure.Cosmos.Tests
             }
 
             Assert.IsTrue(newLimiter.CurrentCount >= 2, $"Count of threads that can enter into semaphore should increase atleast by 1. Actual: {newLimiter.CurrentCount}");
+        }
+
+        [TestMethod]
+        [DataRow(10, 1, 5, DisplayName = "Throttle at 10 decreases by the factor of 5")]
+        [DataRow(20, 3, 15, DisplayName = "Throttle at 20 decreases by 5 regardless of throttle count")]
+        [DataRow(6, 1, 3, DisplayName = "Throttle at 6 decreases by half (min(5, 6/2))")]
+        [DataRow(1, 1, 1, DisplayName = "Throttle at 1 never drops below 1")]
+        public async Task CongestionControlDecreasesOnThrottle(int startingConcurrency, int throttles, int expectedConcurrency)
+        {
+            SemaphoreSlim newLimiter = new SemaphoreSlim(startingConcurrency, 50);
+            using BatchAsyncStreamer streamer = this.CreateStreamerWithManualCongestionControl(newLimiter, startingConcurrency, 50);
+
+            GetPartitionMetric(streamer).Add(numberOfDocumentsOperatedOn: 100, timeTakenInMilliseconds: 1000, numberOfThrottles: throttles);
+            await RunCongestionControlOnceAsync(streamer);
+
+            Assert.AreEqual(expectedConcurrency, GetField<int>(streamer, "congestionDegreeOfConcurrency"));
+            Assert.AreEqual(expectedConcurrency, newLimiter.CurrentCount, "Limiter slots must be acquired to match the reduced concurrency");
+            Assert.AreEqual(2000L, GetField<long>(streamer, "congestionWaitTimeInMilliseconds"), "A throttled interval extends the congestion wait time by 1 s");
+
+            // A second interval shorter than the extended wait time does not adjust concurrency again.
+            GetPartitionMetric(streamer).Add(numberOfDocumentsOperatedOn: 100, timeTakenInMilliseconds: 1500, numberOfThrottles: 1);
+            await RunCongestionControlOnceAsync(streamer);
+            Assert.AreEqual(expectedConcurrency, newLimiter.CurrentCount);
+        }
+
+        [TestMethod]
+        public async Task CongestionControlIncreasesByOneWithoutThrottleUpToMax()
+        {
+            const int maxConcurrency = 11;
+            SemaphoreSlim newLimiter = new SemaphoreSlim(10, 50);
+            using BatchAsyncStreamer streamer = this.CreateStreamerWithManualCongestionControl(newLimiter, 10, maxConcurrency);
+
+            // Negative control for the decrease: an un-throttled interval with progress increases by exactly 1.
+            GetPartitionMetric(streamer).Add(numberOfDocumentsOperatedOn: 100, timeTakenInMilliseconds: 1000, numberOfThrottles: 0);
+            await RunCongestionControlOnceAsync(streamer);
+            Assert.AreEqual(11, newLimiter.CurrentCount);
+            Assert.AreEqual(1000L, GetField<long>(streamer, "congestionWaitTimeInMilliseconds"));
+
+            // Already at max: no further increase.
+            GetPartitionMetric(streamer).Add(numberOfDocumentsOperatedOn: 100, timeTakenInMilliseconds: 1000, numberOfThrottles: 0);
+            await RunCongestionControlOnceAsync(streamer);
+            Assert.AreEqual(11, newLimiter.CurrentCount);
+
+            // No items operated on and no throttles: unchanged.
+            SemaphoreSlim idleLimiter = new SemaphoreSlim(5, defaultMaxDegreeOfConcurrency);
+            using BatchAsyncStreamer idle = this.CreateStreamerWithManualCongestionControl(idleLimiter, 5);
+            GetPartitionMetric(idle).Add(numberOfDocumentsOperatedOn: 0, timeTakenInMilliseconds: 1000, numberOfThrottles: 0);
+            await RunCongestionControlOnceAsync(idle);
+            Assert.AreEqual(5, idleLimiter.CurrentCount);
+        }
+
+        private BatchAsyncStreamer CreateStreamerWithManualCongestionControl(SemaphoreSlim limiter, int startingConcurrency, int maxConcurrency = defaultMaxDegreeOfConcurrency)
+        {
+            // Timers never fire, so congestion control only runs when the test invokes it.
+            Mock<TimerWheelTimer> neverFires = new Mock<TimerWheelTimer>();
+            neverFires.Setup(t => t.StartTimerAsync()).Returns(new TaskCompletionSource<bool>().Task);
+            Mock<TimerWheel> timerWheel = new Mock<TimerWheel>();
+            timerWheel.Setup(t => t.CreateTimer(It.IsAny<TimeSpan>())).Returns(neverFires.Object);
+
+            BatchAsyncStreamer streamer = new BatchAsyncStreamer(2, MaxBatchByteSize, timerWheel.Object, limiter, maxConcurrency, MockCosmosUtil.Serializer, this.Executor, this.Retrier, this.GetMockClientContext());
+            typeof(BatchAsyncStreamer).GetField("congestionDegreeOfConcurrency", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(streamer, startingConcurrency);
+            return streamer;
+        }
+
+        private static BatchPartitionMetric GetPartitionMetric(BatchAsyncStreamer streamer)
+        {
+            return GetField<BatchPartitionMetric>(streamer, "partitionMetric");
+        }
+
+        private static T GetField<T>(BatchAsyncStreamer streamer, string name)
+        {
+            return (T)typeof(BatchAsyncStreamer).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance).GetValue(streamer);
+        }
+
+        private static Task RunCongestionControlOnceAsync(BatchAsyncStreamer streamer)
+        {
+            return (Task)typeof(BatchAsyncStreamer).GetMethod("RunCongestionControlAsync", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(streamer, null);
         }
 
         [TestMethod]

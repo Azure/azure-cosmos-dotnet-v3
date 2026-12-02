@@ -641,24 +641,20 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [TestMethod]
-        public async Task InvalidPartitionExceptionRetryHandlerDoesNotRetryOn410()
+        public async Task InvalidPartitionExceptionRetryHandlerRetriesOnceOn410NameCacheStaleThenSucceeds()
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
 
             NamedCacheRetryHandler retryHandler = new NamedCacheRetryHandler();
-            int handlerCalls = 0;
-            int expectedHandlerCalls = 2;
+            List<bool> forceNameCacheRefreshPerCall = new List<bool>();
             TestHandler testHandler = new TestHandler((request, cancellationToken) =>
             {
-                request.OnBeforeSendRequestActions(request.ToDocumentServiceRequest());
-                if (handlerCalls == 0)
-                {
-                    handlerCalls++;
-                    return TestHandler.ReturnStatusCode((HttpStatusCode)StatusCodes.Gone, SubStatusCodes.NameCacheIsStale);
-                }
-
-                handlerCalls++;
-                return TestHandler.ReturnSuccess();
+                DocumentServiceRequest dsr = request.ToDocumentServiceRequest();
+                forceNameCacheRefreshPerCall.Add(dsr.ForceNameCacheRefresh);
+                request.OnBeforeSendRequestActions(dsr);
+                return forceNameCacheRefreshPerCall.Count == 1
+                    ? TestHandler.ReturnStatusCode((HttpStatusCode)StatusCodes.Gone, SubStatusCodes.NameCacheIsStale)
+                    : TestHandler.ReturnSuccess();
             });
 
             retryHandler.InnerHandler = testHandler;
@@ -673,8 +669,41 @@ namespace Microsoft.Azure.Cosmos.Tests
             };
             RequestMessage requestMessage = new RequestMessage(HttpMethod.Get, new Uri("https://dummy.documents.azure.com:443/dbs"));
 
-            await invoker.SendAsync(requestMessage, new CancellationToken());
-            Assert.AreEqual(expectedHandlerCalls, handlerCalls);
+            ResponseMessage response = await invoker.SendAsync(requestMessage, new CancellationToken());
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            CollectionAssert.AreEqual(new[] { false, true }, forceNameCacheRefreshPerCall, "Retry must force a name-cache refresh");
+        }
+
+        [TestMethod]
+        public async Task InvalidPartitionExceptionRetryHandlerDoesNotRetrySecond410NameCacheStale()
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+
+            NamedCacheRetryHandler retryHandler = new NamedCacheRetryHandler();
+            int handlerCalls = 0;
+            TestHandler testHandler = new TestHandler((request, cancellationToken) =>
+            {
+                handlerCalls++;
+                request.OnBeforeSendRequestActions(request.ToDocumentServiceRequest());
+                return TestHandler.ReturnStatusCode((HttpStatusCode)StatusCodes.Gone, SubStatusCodes.NameCacheIsStale);
+            });
+
+            retryHandler.InnerHandler = testHandler;
+            RequestInvokerHandler invoker = new RequestInvokerHandler(
+                client,
+                requestedClientConsistencyLevel: null,
+                requestedClientReadConsistencyStrategy: null,
+                requestedClientPriorityLevel: null,
+                requestedClientThroughputBucket: null)
+            {
+                InnerHandler = retryHandler
+            };
+            RequestMessage requestMessage = new RequestMessage(HttpMethod.Get, new Uri("https://dummy.documents.azure.com:443/dbs"));
+
+            ResponseMessage response = await invoker.SendAsync(requestMessage, new CancellationToken());
+            Assert.AreEqual(2, handlerCalls, "410/1000 is retried exactly once");
+            Assert.AreEqual(HttpStatusCode.Gone, response.StatusCode);
+            Assert.AreEqual(SubStatusCodes.NameCacheIsStale, response.Headers.SubStatusCode);
         }
 
         private static RequestMessage CreateDtxRequestMessage(
