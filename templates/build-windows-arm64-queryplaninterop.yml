@@ -48,6 +48,7 @@ jobs:
       $dotnetRoot = "$work\dotnet"
       & $installer -Channel 8.0 -Architecture arm64 -InstallDir $dotnetRoot -NoPath
       & $installer -Channel 6.0 -Runtime dotnet -Architecture arm64 -InstallDir $dotnetRoot -NoPath -SkipNonVersionedFiles
+      & $installer -Channel 6.0 -Runtime aspnetcore -Architecture arm64 -InstallDir $dotnetRoot -NoPath -SkipNonVersionedFiles
 
       $env:DOTNET_ROOT = $dotnetRoot
       $info = & "$dotnetRoot\dotnet.exe" --info
@@ -65,10 +66,13 @@ jobs:
       if (-not ($runtimes -match '^Microsoft.NETCore.App 6\.0\.')) {
         throw 'The net6.0 testhost requires the ARM64 .NET 6 runtime.'
       }
+      if (-not ($runtimes -match '^Microsoft.AspNetCore.App 6\.0\.')) {
+        throw 'The net6.0 testhost requires the ARM64 ASP.NET Core 6 runtime.'
+      }
       Write-Host "##vso[task.prependpath]$dotnetRoot"
       Write-Host "##vso[task.setvariable variable=DOTNET_ROOT]$dotnetRoot"
       Write-Host "##vso[task.setvariable variable=DOTNET_ROOT_ARM64]$dotnetRoot"
-    displayName: Install and verify ARM64 .NET 8 SDK and .NET 6 runtime
+    displayName: Install and verify ARM64 .NET 8 SDK and .NET 6 runtimes
 
   - powershell: |
       & "$env:DOTNET_ROOT\dotnet.exe" build `
