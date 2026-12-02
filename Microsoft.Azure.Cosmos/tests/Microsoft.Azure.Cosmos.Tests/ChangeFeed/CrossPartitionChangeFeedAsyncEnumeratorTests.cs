@@ -24,6 +24,49 @@ namespace Microsoft.Azure.Cosmos.Tests.ChangeFeed
     public sealed class CrossPartitionChangeFeedAsyncEnumeratorTests
     {
         [TestMethod]
+        public async Task ShouldReturnAccumulatedChargeThenBufferedException()
+        {
+            FeedRangeState<ChangeFeedState>[] ranges =
+            {
+                new FeedRangeState<ChangeFeedState>(new FeedRangeEpk(new Documents.Routing.Range<string>("", "AA", true, false)), ChangeFeedState.Now()),
+                new FeedRangeState<ChangeFeedState>(new FeedRangeEpk(new Documents.Routing.Range<string>("AA", "FF", true, false)), ChangeFeedState.Now()),
+            };
+            CosmosException failure = new CosmosException("throttled", System.Net.HttpStatusCode.TooManyRequests, 0, string.Empty, 0);
+            Mock<IDocumentContainer> container = new Mock<IDocumentContainer>(MockBehavior.Strict);
+            int reads = 0;
+            container.Setup(c => c.MonadicChangeFeedAsync(
+                It.IsAny<FeedRangeState<ChangeFeedState>>(),
+                It.IsAny<ChangeFeedExecutionOptions>(),
+                It.IsAny<ITrace>(),
+                It.IsAny<CancellationToken>()))
+                .ReturnsAsync((FeedRangeState<ChangeFeedState> state, ChangeFeedExecutionOptions options, ITrace trace, CancellationToken token) =>
+                {
+                    reads++;
+                    return state.FeedRange.Equals(ranges[0].FeedRange)
+                        ? TryCatch<ChangeFeedPage>.FromResult(new ChangeFeedNotModifiedPage(3, string.Empty, default, state.State))
+                        : TryCatch<ChangeFeedPage>.FromException(failure);
+                });
+            await using CrossPartitionChangeFeedAsyncEnumerator enumerator = CrossPartitionChangeFeedAsyncEnumerator.Create(
+                container.Object, new CrossFeedRangeState<ChangeFeedState>(ranges), ChangeFeedExecutionOptions.Default);
+
+            Assert.IsTrue(await enumerator.MoveNextAsync(NoOpTrace.Singleton, default));
+            Assert.IsTrue(enumerator.Current.Succeeded);
+            Assert.IsInstanceOfType(enumerator.Current.Result.Page, typeof(ChangeFeedNotModifiedPage));
+            Assert.AreEqual(3, enumerator.Current.Result.Page.RequestCharge);
+            Assert.AreEqual(2, reads);
+
+            Assert.IsTrue(await enumerator.MoveNextAsync(NoOpTrace.Singleton, default));
+            Assert.IsTrue(enumerator.Current.Failed);
+            Assert.AreSame(failure, enumerator.Current.Exception.GetBaseException());
+            Assert.AreEqual(2, reads, "The buffered error must not trigger another backend read.");
+
+            Assert.IsTrue(await enumerator.MoveNextAsync(NoOpTrace.Singleton, default));
+            Assert.IsTrue(enumerator.Current.Succeeded);
+            Assert.AreEqual(3, enumerator.Current.Result.Page.RequestCharge);
+            Assert.AreEqual(4, reads, "Enumeration must continue cycling after the buffered failure.");
+        }
+
+        [TestMethod]
         public async Task NoChangesAsync()
         {
             IDocumentContainer documentContainer = await CreateDocumentContainerAsync(numItems: 0);

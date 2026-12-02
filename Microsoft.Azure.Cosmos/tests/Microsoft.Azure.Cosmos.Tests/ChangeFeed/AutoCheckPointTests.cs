@@ -70,6 +70,21 @@ namespace Microsoft.Azure.Cosmos.ChangeFeed.Tests
         }
 
         [TestMethod]
+        public async Task ProcessChanges_WhenObserverThrows_ShouldNotCheckpoint()
+        {
+            InvalidOperationException original = new InvalidOperationException("Observer failed");
+            Mock.Get(this.changeFeedObserver)
+                .Setup(observer => observer.ProcessChangesAsync(this.observerContext, this.stream, CancellationToken.None))
+                .ThrowsAsync(original);
+
+            InvalidOperationException caught = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => this.sut.ProcessChangesAsync(this.observerContext, this.stream, CancellationToken.None));
+
+            Assert.AreSame(original, caught);
+            this.partitionCheckpointer.Verify(c => c.CheckpointPartitionAsync(It.IsAny<string>()), Times.Never);
+        }
+
+        [TestMethod]
         public async Task ProcessChanges_WhenCheckpointThrows_ShouldThrow()
         {
             CosmosException original = CosmosExceptionFactory.CreateThrottledException("throttled", new Headers());
