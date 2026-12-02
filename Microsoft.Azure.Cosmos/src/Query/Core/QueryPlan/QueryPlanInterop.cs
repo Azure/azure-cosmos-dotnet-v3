@@ -21,7 +21,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryPlan
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                 && RuntimeInformation.ProcessArchitecture == Architecture.Arm64
-                && ConfigurationManager.IsWindowsArm64QueryInteropEnabled())
+                && ConfigurationManager.IsQueryPlanInteropEnabled())
             {
                 return WindowsArm64QueryPlanInterop.Instance;
             }

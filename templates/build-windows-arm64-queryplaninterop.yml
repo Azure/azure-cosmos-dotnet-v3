@@ -24,7 +24,7 @@ jobs:
     - Agent.OS -equals Windows_NT
     - Agent.OSArchitecture -equals ARM64
   variables:
-    AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_WINDOWS_ARM64: 'true'
+    AZURE_COSMOS_USE_QUERY_PLAN_INTEROP: 'true'
     AZURE_COSMOS_BYPASS_QUERY_PARSING: 'false'
     DOTNET_MULTILEVEL_LOOKUP: '0'
     DOTNET_CLI_UI_LANGUAGE: 'en-US'
@@ -88,7 +88,7 @@ jobs:
       $results = '$(QpiWorkDirectory)\results'
       $assembly = Join-Path '$(Build.SourcesDirectory)' `
         'Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.Tests\bin\${{ parameters.BuildConfiguration }}\net6.0\Microsoft.Azure.Cosmos.Tests.dll'
-      if ($env:AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_WINDOWS_ARM64 -ne 'true' -or
+      if ($env:AZURE_COSMOS_USE_QUERY_PLAN_INTEROP -ne 'true' -or
           $env:AZURE_COSMOS_BYPASS_QUERY_PARSING -ne 'false') {
         throw 'Native planning requires the Windows ARM64 opt-in and no global bypass.'
       }
@@ -180,7 +180,7 @@ jobs:
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       if (($info -join "`n") -notmatch '(?m)^\s*Architecture:\s+arm64\s*$' -or
           ($info -join "`n") -notmatch '(?m)^\s*RID:\s+win-arm64\s*$' -or
-          $env:AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_WINDOWS_ARM64 -ne 'true' -or
+          $env:AZURE_COSMOS_USE_QUERY_PLAN_INTEROP -ne 'true' -or
           $env:AZURE_COSMOS_BYPASS_QUERY_PARSING -ne 'false') {
         throw 'Live tests require native Windows ARM64, the ARM64 opt-in, and no global bypass.'
       }

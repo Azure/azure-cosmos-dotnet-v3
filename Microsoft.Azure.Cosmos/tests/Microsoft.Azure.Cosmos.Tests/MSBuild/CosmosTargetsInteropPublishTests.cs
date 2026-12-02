@@ -486,7 +486,9 @@ if (args.Length > 1)
     throw new System.ArgumentException(""Expected a single verification mode."");
 }
 
-const string windowsArm64OptIn = ""AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_WINDOWS_ARM64"";
+const string queryPlanInteropOptIn = ""AZURE_COSMOS_USE_QUERY_PLAN_INTEROP"";
+const string legacyLinuxOptIn = ""AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX"";
+System.Environment.SetEnvironmentVariable(legacyLinuxOptIn, null);
 string mode = args.Length == 0 ? string.Empty : args[0];
 string expectedAdapter;
 switch (mode)
@@ -495,30 +497,35 @@ switch (mode)
         System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"");
         return;
     case ""--verify-windows-query-planning"":
-        System.Environment.SetEnvironmentVariable(windowsArm64OptIn, ""true"");
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""true"");
         expectedAdapter = ""WindowsX64QueryPlanInterop"";
         break;
     case ""--verify-linux-query-planning"":
     case ""--verify-linux-query-planning-fallback"":
-        System.Environment.SetEnvironmentVariable(""AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX"", ""true"");
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""true"");
+        expectedAdapter = ""LinuxQueryPlanInterop"";
+        break;
+    case ""--verify-linux-legacy-query-planning"":
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, null);
+        System.Environment.SetEnvironmentVariable(legacyLinuxOptIn, ""true"");
         expectedAdapter = ""LinuxQueryPlanInterop"";
         break;
     case ""--verify-windows-arm64-default"":
-        System.Environment.SetEnvironmentVariable(windowsArm64OptIn, null);
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, null);
         expectedAdapter = ""WindowsX64QueryPlanInterop"";
         break;
     case ""--verify-windows-arm64-disabled"":
-        System.Environment.SetEnvironmentVariable(windowsArm64OptIn, ""false"");
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""false"");
         expectedAdapter = ""WindowsX64QueryPlanInterop"";
         break;
     case ""--verify-windows-arm64-invalid"":
-        System.Environment.SetEnvironmentVariable(windowsArm64OptIn, ""1"");
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""1"");
         expectedAdapter = ""WindowsX64QueryPlanInterop"";
         break;
     case ""--verify-windows-arm64-query-planning"":
     case ""--verify-windows-arm64-fallback"":
     case ""--verify-windows-arm64-force-bypass"":
-        System.Environment.SetEnvironmentVariable(windowsArm64OptIn, ""TrUe"");
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""TrUe"");
         expectedAdapter = ""WindowsArm64QueryPlanInterop"";
         break;
     default:
@@ -527,6 +534,7 @@ switch (mode)
 
 bool expectGateway = mode is not (""--verify-windows-query-planning""
     or ""--verify-linux-query-planning""
+    or ""--verify-linux-legacy-query-planning""
     or ""--verify-windows-arm64-query-planning"");
 System.Environment.SetEnvironmentVariable(""AZURE_COSMOS_BYPASS_QUERY_PARSING"",
     mode == ""--verify-windows-arm64-force-bypass"" ? ""true"" : ""false"");
@@ -613,7 +621,7 @@ if (mode.StartsWith(""--verify-windows-arm64-"", System.StringComparison.Ordinal
             throw new System.InvalidOperationException(""Unexpected native library path: "" + native.FileName);
         }
     }
-    System.Environment.SetEnvironmentVariable(windowsArm64OptIn,
+    System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn,
         expectedAdapter == ""WindowsArm64QueryPlanInterop"" ? ""false"" : ""true"");
     if (!System.Object.ReferenceEquals(instance, factory.GetProperty(""Instance"")!.GetValue(null))
         || (bool)bypass.Invoke(null, null)! != expectGateway)
@@ -641,6 +649,7 @@ System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"")
                     || (runtimeIdentifier == "linux-arm64" && RuntimeInformation.ProcessArchitecture == Architecture.Arm64)))
             {
                 await RunDotnetCommandAsync($"\"{Path.Combine(publishDir, projectName + ".dll")}\" --verify-linux-query-planning");
+                await RunDotnetCommandAsync($"\"{Path.Combine(publishDir, projectName + ".dll")}\" --verify-linux-legacy-query-planning");
                 string libraryPath = runtimeIdentifier != null
                     ? Path.Combine(publishDir, LinuxLibraryName)
                     : Path.Combine(

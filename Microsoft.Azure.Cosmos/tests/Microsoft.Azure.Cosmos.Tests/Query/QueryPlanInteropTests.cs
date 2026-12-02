@@ -40,22 +40,28 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         // Routing: local library versus gateway
 
         [DataTestMethod]
-        [DataRow(null, false)]
-        [DataRow("false", false)]
-        [DataRow("true", true)]
-        [DataRow("TrUe", true)]
-        public void LinuxQueryPlanOptInReadsEnvironmentVariable(string value, bool expected)
+        [DataRow(null, null, false)]
+        [DataRow(null, "false", false)]
+        [DataRow(null, "true", true)]
+        [DataRow(null, "TrUe", true)]
+        [DataRow("true", null, true)]
+        [DataRow("true", "false", true)]
+        [DataRow("false", "true", false)]
+        [DataRow("1", "true", false)]
+        public void LinuxQueryPlanOptInReadsEnvironmentVariables(string queryPlanInterop, string legacy, bool expected)
         {
-            const string variable = "AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX";
-            string original = Environment.GetEnvironmentVariable(variable);
+            string originalQueryPlanInterop = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
+            string originalLegacy = Environment.GetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop);
             try
             {
-                Environment.SetEnvironmentVariable(variable, value);
-                Assert.AreEqual(expected, ConfigurationManager.IsQueryInteropEnabled());
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, queryPlanInterop);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, legacy);
+                Assert.AreEqual(expected, ConfigurationManager.IsLinuxQueryPlanInteropEnabled());
             }
             finally
             {
-                Environment.SetEnvironmentVariable(variable, original);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, originalQueryPlanInterop);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, originalLegacy);
             }
         }
 
@@ -64,21 +70,20 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         [DataRow("false", false)]
         [DataRow("true", true)]
         [DataRow("1", false)]
-        public void WindowsArm64QueryPlanOptInReadsEnvironmentVariable(string value, bool expected)
+        public void QueryPlanOptInReadsEnvironmentVariable(string value, bool expected)
         {
-            string original = Environment.GetEnvironmentVariable(ConfigurationManager.UseWindowsArm64QueryInterop);
-            string originalLinux = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryInterop);
+            string original = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
+            string originalLinux = Environment.GetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop);
             try
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, "true");
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseWindowsArm64QueryInterop, value);
-                Assert.AreEqual(expected, ConfigurationManager.IsWindowsArm64QueryInteropEnabled());
-                Assert.IsTrue(ConfigurationManager.IsQueryInteropEnabled(), "The Windows opt-in must not alter the Linux opt-in.");
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, "true");
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, value);
+                Assert.AreEqual(expected, ConfigurationManager.IsQueryPlanInteropEnabled(), "The legacy Linux flag must not enable Windows ARM64.");
             }
             finally
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseWindowsArm64QueryInterop, original);
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, originalLinux);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, original);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, originalLinux);
             }
         }
 
@@ -103,11 +108,16 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         [TestMethod]
         public void QueryPlanRoutingPreservesDefaultsAndForceBypass()
         {
-            string originalOptIn = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryInterop);
+            string originalOptIn = Environment.GetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop);
+            string originalQueryPlanInterop = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
             string originalBypass = Environment.GetEnvironmentVariable(ConfigurationManager.BypassQueryParsing);
             try
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, null);
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                {
+                    Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, null);
+                }
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, null);
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, null);
                 bool defaultBypass = QueryPlanRetriever.BypassQueryParsing();
                 if (QueryPlanInterop.Instance == WindowsArm64QueryPlanInterop.Instance)
@@ -119,10 +129,10 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                     Assert.AreEqual(CustomTypeExtensions.ByPassQueryParsing(), defaultBypass);
                 }
 
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, "false");
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, "false");
                 Assert.AreEqual(defaultBypass, QueryPlanRetriever.BypassQueryParsing());
 
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, "TrUe");
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, "TrUe");
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, "true");
                 Assert.IsTrue(QueryPlanRetriever.BypassQueryParsing());
 
@@ -130,7 +140,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
                 {
                     IQueryPlanInterop expected = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
-                        && ConfigurationManager.IsWindowsArm64QueryInteropEnabled()
+                        && ConfigurationManager.IsQueryPlanInteropEnabled()
                         && RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                         ? WindowsArm64QueryPlanInterop.Instance
                         : WindowsX64QueryPlanInterop.Instance;
@@ -140,7 +150,8 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             }
             finally
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, originalOptIn);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, originalOptIn);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, originalQueryPlanInterop);
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, originalBypass);
             }
         }
@@ -189,9 +200,9 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             // Check inherited flags without changing the process environment.
             if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
-                || !ConfigurationManager.IsQueryInteropEnabled())
+                || !ConfigurationManager.IsLinuxQueryPlanInteropEnabled())
             {
-                Assert.Inconclusive($"Requires a Linux process started with {ConfigurationManager.UseQueryInterop}=true.");
+                Assert.Inconclusive($"Requires a Linux process started with {ConfigurationManager.UseQueryPlanInterop}=true or {ConfigurationManager.UseLinuxQueryPlanInterop}=true.");
             }
 
             Assert.IsFalse(ConfigurationManager.ForceBypassQueryParsing(), $"{ConfigurationManager.BypassQueryParsing} must not force the gateway.");
@@ -324,11 +335,11 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         {
             EnsureNativePlatform();
 
-            string originalOptIn = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryInterop);
+            string originalOptIn = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
             string originalBypass = Environment.GetEnvironmentVariable(ConfigurationManager.BypassQueryParsing);
             try
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, "true");
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, "true");
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, "false");
                 Assert.IsFalse(QueryPlanRetriever.BypassQueryParsing(), "A supported, opted-in process must use native query planning.");
 
@@ -381,7 +392,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             }
             finally
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, originalOptIn);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, originalOptIn);
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, originalBypass);
             }
         }
@@ -956,9 +967,9 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         {
             if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                 || RuntimeInformation.ProcessArchitecture != Architecture.Arm64
-                || !ConfigurationManager.IsWindowsArm64QueryInteropEnabled())
+                || !ConfigurationManager.IsQueryPlanInteropEnabled())
             {
-                Assert.Inconclusive($"Requires a native Windows ARM64 process started with {ConfigurationManager.UseWindowsArm64QueryInterop}=true.");
+                Assert.Inconclusive($"Requires a native Windows ARM64 process started with {ConfigurationManager.UseQueryPlanInterop}=true.");
             }
 
             Assert.AreSame(WindowsArm64QueryPlanInterop.Instance, QueryPlanInterop.Instance);

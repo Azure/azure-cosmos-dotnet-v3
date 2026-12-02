@@ -37,9 +37,9 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                 && RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
             {
-                if (!ConfigurationManager.IsWindowsArm64QueryInteropEnabled())
+                if (!ConfigurationManager.IsQueryPlanInteropEnabled())
                 {
-                    Assert.Inconclusive($"Requires {ConfigurationManager.UseWindowsArm64QueryInterop}=true at process startup.");
+                    Assert.Inconclusive($"Requires {ConfigurationManager.UseQueryPlanInterop}=true at process startup.");
                 }
 
                 Assert.AreSame(WindowsArm64QueryPlanInterop.Instance, QueryPlanInterop.Instance);
@@ -75,9 +75,9 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
         public async Task CityCaseFoldingMatchesGatewayAsync()
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
-                && !ConfigurationManager.IsQueryInteropEnabled())
+                && !ConfigurationManager.IsLinuxQueryPlanInteropEnabled())
             {
-                Assert.Inconclusive("Requires Linux with AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX=true.");
+                Assert.Inconclusive($"Requires Linux with {ConfigurationManager.UseQueryPlanInterop}=true or {ConfigurationManager.UseLinuxQueryPlanInterop}=true.");
             }
 
             Assert.IsFalse(QueryPlanRetriever.BypassQueryParsing(), "Native planning must be available and enabled.");

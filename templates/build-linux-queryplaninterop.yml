@@ -60,7 +60,7 @@ jobs:
           QpiArch: arm64
           QpiBlocking: ${{ parameters.Arm64Blocking }}
   variables:
-    AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX: 'true'
+    AZURE_COSMOS_USE_QUERY_PLAN_INTEROP: 'true'
     AZURE_COSMOS_BYPASS_QUERY_PARSING: 'false'
   steps:
   - task: UseDotNet@2
@@ -121,7 +121,7 @@ jobs:
           -e QPIARCH
           -e COSMOS_TEST_DOTNET_OUTPUT_LOG
           -e "NUGET_PACKAGES=$nuget_packages" -v "$nuget_packages:$nuget_packages"
-          -e AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX -e AZURE_COSMOS_BYPASS_QUERY_PARSING
+          -e AZURE_COSMOS_USE_QUERY_PLAN_INTEROP -e AZURE_COSMOS_BYPASS_QUERY_PARSING
           -v "$BUILD_SOURCESDIRECTORY:$BUILD_SOURCESDIRECTORY" -v "$results:$results" -w "$out"           qpi-arm64-test)
                 else
                   runner=()
@@ -129,8 +129,8 @@ jobs:
                 library=runtimes/linux-$QPIARCH/native/libQueryPlanInterop.so
 
       # Validate flags inside the test process environment.
-      "${runner[@]}" bash -c 'echo "Test process flags: AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX=${AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX:-<unset>} AZURE_COSMOS_BYPASS_QUERY_PARSING=${AZURE_COSMOS_BYPASS_QUERY_PARSING:-<unset>}"; [ "${AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX:-}" = "true" ] && [ "${AZURE_COSMOS_BYPASS_QUERY_PARSING:-}" = "false" ]' \
-        || { echo "##vso[task.logissue type=error]The $QPIARCH test process does not have AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX=true."; exit 1; }
+      "${runner[@]}" bash -c 'echo "Test process flags: AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=${AZURE_COSMOS_USE_QUERY_PLAN_INTEROP:-<unset>} AZURE_COSMOS_BYPASS_QUERY_PARSING=${AZURE_COSMOS_BYPASS_QUERY_PARSING:-<unset>}"; [ "${AZURE_COSMOS_USE_QUERY_PLAN_INTEROP:-}" = "true" ] && [ "${AZURE_COSMOS_BYPASS_QUERY_PARSING:-}" = "false" ]' \
+        || { echo "##vso[task.logissue type=error]The $QPIARCH test process does not have AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=true."; exit 1; }
 
       # Report unresolved native dependencies before running the tests.
       if ! "${runner[@]}" bash -c '. /etc/os-release; echo "Test process: $PRETTY_NAME $(uname -m), $(ldd --version | head -n 1)"; ldd "$1"; ! ldd "$1" | grep -q "not found"' _ "$out/$library"; then
@@ -280,7 +280,7 @@ jobs:
           docker run --rm "$QEMU_IMAGE" --version
         fi
         docker pull --quiet --platform "linux/$QPIDOCKERARCH" "$QPIIMAGE"
-        docker run --rm --platform "linux/$QPIDOCKERARCH" -e AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX=true \
+        docker run --rm --platform "linux/$QPIDOCKERARCH" -e AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=true \
           -v "$AGENT_TEMPDIRECTORY/qpi-runtime-probe/out:/app:ro" -w /app --entrypoint /usr/bin/dotnet \
           "$QPIIMAGE" /app/QpiRuntimeProbe.dll
       displayName: Load QueryPlanInterop in $(QpiImage) ($(QpiArch))
@@ -295,7 +295,7 @@ jobs:
   pool:
     vmImage: ${{ parameters.VmImage }}
   variables:
-    AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX: 'true'
+    AZURE_COSMOS_USE_QUERY_PLAN_INTEROP: 'true'
     AZURE_COSMOS_BYPASS_QUERY_PARSING: 'false'
     AZURE_COSMOS_OPTIMISTIC_DIRECT_EXECUTION_ENABLED: 'false'
   steps:

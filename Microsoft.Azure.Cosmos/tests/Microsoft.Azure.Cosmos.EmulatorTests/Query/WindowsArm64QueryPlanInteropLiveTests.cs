@@ -50,7 +50,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 Assert.Inconclusive("Requires native Windows ARM64.");
             }
 
-            Assert.IsTrue(ConfigurationManager.IsWindowsArm64QueryInteropEnabled(), "Windows ARM64 opt-in must be enabled.");
+            Assert.IsTrue(ConfigurationManager.IsQueryPlanInteropEnabled(), "Windows ARM64 opt-in must be enabled.");
             Assert.AreSame(WindowsArm64QueryPlanInterop.Instance, QueryPlanInterop.Instance);
             Assert.IsFalse(QueryPlanRetriever.BypassQueryParsing(), "Native planning must be available and enabled.");
 

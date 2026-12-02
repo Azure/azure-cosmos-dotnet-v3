@@ -145,14 +145,14 @@ namespace Microsoft.Azure.Cosmos
         public static readonly string BypassQueryParsing = "AZURE_COSMOS_BYPASS_QUERY_PARSING";
 
         /// <summary>
-        /// Opts Linux clients into local native query planning. Default: false.
+        /// Legacy Linux-only opt-in for local native query planning.
         /// </summary>
-        public static readonly string UseQueryInterop = "AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX";
+        public static readonly string UseLinuxQueryPlanInterop = "AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX";
 
         /// <summary>
-        /// Opts Windows ARM64 clients into local native query planning at process startup. Default: false.
+        /// Opts supported clients into local native query planning. Default: false.
         /// </summary>
-        public static readonly string UseWindowsArm64QueryInterop = "AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_WINDOWS_ARM64";
+        public static readonly string UseQueryPlanInterop = "AZURE_COSMOS_USE_QUERY_PLAN_INTEROP";
 
         /// <summary>
         /// A read-only string containing the environment variable name for disabling length aware range comparator.
@@ -583,26 +583,36 @@ namespace Microsoft.Azure.Cosmos
         }
 
         /// <summary>
-        /// Gets the boolean value indicating whether Linux clients opted into local native query planning.
-        /// Default: false
+        /// Gets the Linux native query planning opt-in, falling back to the legacy Linux flag.
         /// </summary>
         /// <returns>A boolean flag indicating if local native query planning is enabled on Linux.</returns>
-        public static bool IsQueryInteropEnabled()
+        public static bool IsLinuxQueryPlanInteropEnabled()
         {
+            string value = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
+            if (!string.IsNullOrEmpty(value))
+            {
+                return ConfigurationManager.ParseQueryPlanInteropOptIn(value);
+            }
+
             return ConfigurationManager
                     .GetEnvironmentVariable(
-                        variable: ConfigurationManager.UseQueryInterop,
+                        variable: ConfigurationManager.UseLinuxQueryPlanInterop,
                         defaultValue: false);
         }
 
         /// <summary>
-        /// Gets the boolean value indicating whether Windows ARM64 clients opted into local native query planning.
+        /// Gets the opt-in for local native query planning.
         /// Default: false
         /// </summary>
-        /// <returns>A boolean flag indicating if local native query planning is enabled on Windows ARM64.</returns>
-        public static bool IsWindowsArm64QueryInteropEnabled()
+        /// <returns>A boolean flag indicating if local native query planning is enabled.</returns>
+        public static bool IsQueryPlanInteropEnabled()
         {
-            string value = Environment.GetEnvironmentVariable(ConfigurationManager.UseWindowsArm64QueryInterop);
+            return ConfigurationManager.ParseQueryPlanInteropOptIn(
+                Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop));
+        }
+
+        private static bool ParseQueryPlanInteropOptIn(string value)
+        {
             if (string.IsNullOrEmpty(value))
             {
                 return false;
@@ -614,8 +624,8 @@ namespace Microsoft.Azure.Cosmos
             }
 
             DefaultTrace.TraceWarning(
-                "Invalid Boolean value for {0}. Windows ARM64 native query planning remains disabled.",
-                ConfigurationManager.UseWindowsArm64QueryInterop);
+                "Invalid Boolean value for {0}. Native query planning remains disabled.",
+                ConfigurationManager.UseQueryPlanInterop);
             return false;
         }
 
