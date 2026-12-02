@@ -225,6 +225,105 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             }
         }
 
+        // G-PART-007-1 (cache level): Gateway reads resolve the target range from the cached routing map without a
+        // refresh and, lacking a token for that range, send one built from the cached range's Parents. Each child
+        // client holds a token for only one split child, so its read of the merged range can carry that token only
+        // if the cached merged range lists that child as a parent. The control client holds only a pre-split token.
+        [TestMethod]
+        [Timeout(60000)]
+        public async Task IncrementalRefresh_AfterMerge_CachedRangeKeepsBothChildParents()
+        {
+            (CosmosClient seeder, _) = this.fixture.CreateClient();
+            Container seed = seeder.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId);
+            await seed.CreateItemAsync(new JObject { ["id"] = "control", ["pk"] = "control" },
+                new PartitionKey("control"), cancellationToken: this.fixture.CancellationToken);
+            RangeClient control = await this.CreateRangeClientAsync("control", "0");
+
+            (_, string[] children) = await this.fixture.SplitAsync();
+            Dictionary<string, string> itemByChild = new Dictionary<string, string>();
+            for (int index = 0; index < 64 && itemByChild.Count < children.Length; index++)
+            {
+                string id = "probe-" + index;
+                ItemResponse<JObject> created = await seed.CreateItemAsync(new JObject { ["id"] = id, ["pk"] = id },
+                    new PartitionKey(id), cancellationToken: this.fixture.CancellationToken);
+                itemByChild.TryAdd(created.Headers.Session.Split(':')[0], id);
+            }
+
+            CollectionAssert.AreEquivalent(children, itemByChild.Keys.ToArray());
+            Assert.AreEqual(2, (await control.Container.GetFeedRangesAsync(this.fixture.CancellationToken)).Count);
+            control.WarmETag = LastNotModifiedETag(control.Observer.PartitionKeyRangeReads());
+            RangeClient[] childClients = new RangeClient[children.Length];
+            for (int index = 0; index < children.Length; index++)
+            {
+                childClients[index] = await this.CreateRangeClientAsync(itemByChild[children[index]], children[index]);
+            }
+
+            string mergedId = await this.MergeAsync(children);
+            foreach (RangeClient client in childClients.Append(control))
+            {
+                client.Observer.Clear();
+                IReadOnlyList<FeedRange> ranges = await client.Container.GetFeedRangesAsync(this.fixture.CancellationToken);
+                ItemResponse<JObject> read = await client.Container.ReadItemAsync<JObject>(
+                    client.ItemId, new PartitionKey(client.ItemId), cancellationToken: this.fixture.CancellationToken);
+                ObservedRequest firstRead = client.Observer.ItemReads(client.ItemId).First();
+                string expected = client.TokenRange == "0" ? null : mergedId + ":" + client.Token;
+                Assert.AreEqual(expected, firstRead.SessionToken,
+                    $"Client holding only a range {client.TokenRange} token must derive the merged range token from cached Parents.");
+                Assert.AreEqual(HttpStatusCode.OK, read.StatusCode);
+                Assert.AreEqual(mergedId, read.Headers.Session.Split(':')[0]);
+                Assert.AreEqual(1, ranges.Count);
+                ObservedRequest[] refresh = client.Observer.PartitionKeyRangeReads().ToArray();
+                Assert.IsTrue(refresh.Length >= 2, "The refresh must drain the feed to a 304.");
+                Assert.AreEqual(client.WarmETag, refresh[0].Header("If-None-Match"),
+                    "The post-merge refresh must resume from the client's cached feed etag.");
+                Assert.AreEqual(HttpStatusCode.NotModified, refresh[refresh.Length - 1].Status);
+                this.TestContext.WriteLine(
+                    $"Range {client.TokenRange} token {client.Token} -> merged {mergedId} read token {firstRead.SessionToken ?? "(none)"}.");
+            }
+        }
+
+        private async Task<RangeClient> CreateRangeClientAsync(string itemId, string expectedRange)
+        {
+            (CosmosClient client, ObservingHttpHandler observer) = this.fixture.CreateClient();
+            Container container = client.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId);
+            await container.GetFeedRangesAsync(this.fixture.CancellationToken);
+            string warmETag = LastNotModifiedETag(observer.PartitionKeyRangeReads());
+            ItemResponse<JObject> read = await container.ReadItemAsync<JObject>(
+                itemId, new PartitionKey(itemId), cancellationToken: this.fixture.CancellationToken);
+            string[] session = read.Headers.Session.Split(new[] { ':' }, 2);
+            Assert.AreEqual(expectedRange, session[0]);
+            return new RangeClient(container, observer, itemId, session[0], session[1]) { WarmETag = warmETag };
+        }
+
+        private async Task<string> MergeAsync(string[] children)
+        {
+            JObject merge = await this.fixture.SendAsync(HttpMethod.Post,
+                "databases/complexdb/containers/items/partitions/merge",
+                new JObject { ["partitionIds"] = new JArray(children.Select(int.Parse)), ["progressionMode"] = "manual" },
+                HttpStatusCode.Accepted);
+            string mergeId = (string)merge["operationId"];
+            await this.fixture.AdvanceAsync(mergeId);
+            await this.fixture.AdvanceAsync(mergeId);
+            string mergedId = (await this.fixture.WaitForSuccessAsync(mergeId))["into"].ToString();
+            CollectionAssert.AreEquivalent(new[] { mergedId }, Ids(await this.fixture.ReadTopologyAsync()));
+            return mergedId;
+        }
+
+        private static string LastNotModifiedETag(IReadOnlyList<ObservedRequest> reads)
+        {
+            Assert.IsTrue(reads.Count > 0, "The client must read the pkranges feed.");
+            ObservedRequest last = reads[reads.Count - 1];
+            Assert.AreEqual(HttpStatusCode.NotModified, last.Status);
+            Assert.IsFalse(string.IsNullOrEmpty(last.ResponseETag));
+            return last.ResponseETag;
+        }
+
+        private sealed record RangeClient(
+            Container Container, ObservingHttpHandler Observer, string ItemId, string TokenRange, string Token)
+        {
+            internal string WarmETag { get; set; }
+        }
+
         private static string[] Ids(JArray ranges) => ranges.Select(range => (string)range["id"]).ToArray();
 
         private static FeedIterator<JObject> ReadShared(Container container, string continuation = null)
