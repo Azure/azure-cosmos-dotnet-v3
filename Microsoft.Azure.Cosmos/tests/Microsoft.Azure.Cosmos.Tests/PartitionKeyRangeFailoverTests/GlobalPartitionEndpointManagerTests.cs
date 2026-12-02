@@ -11,7 +11,11 @@ namespace Microsoft.Azure.Cosmos.Tests
     using System.Net.Http;
     using System.Runtime.CompilerServices;
     using System.Text;
+    using System.Threading;
     using System.Threading.Tasks;
+    using Microsoft.Azure.Cosmos.Query.Core;
+    using Microsoft.Azure.Cosmos.Query.Core.QueryClient;
+    using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Moq;
@@ -19,6 +23,49 @@ namespace Microsoft.Azure.Cosmos.Tests
     [TestClass]
     public class GlobalPartitionEndpointManagerTests
     {
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task GatewayQueryPlanWithPpafUsesWarmContainerCache(bool hasPartitionKey)
+        {
+            SetupAccountAndCacheOperations(
+                shouldEnablePPAF: true, out _, out string endpoint, out _, out string databaseName,
+                out string containerName, out _, out Mock<IHttpHandler> http, out _, out _);
+            http.Setup(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Post &&
+                    r.Headers.Contains(HttpConstants.HttpHeaders.IsQueryPlanRequest)), It.IsAny<CancellationToken>()))
+                .Returns(() => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"queryInfo\":{},\"queryRanges\":[]}")
+                }));
+
+            using CosmosClient client = new CosmosClient(endpoint, MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey, new CosmosClientOptions
+            {
+                ApplicationRegion = Regions.EastUS,
+                HttpClientFactory = () => new HttpClient(new HttpHandlerHelper(http.Object)),
+                AvailabilityStrategy = AvailabilityStrategy.DisabledStrategy()
+            });
+            ContainerInternal container = (ContainerInternal)client.GetContainer(databaseName, containerName);
+            CosmosQueryClientCore queryClient = new CosmosQueryClientCore(client.ClientContext, container);
+
+            // Warm the same name cache that query pipeline creation consults before asking for a plan.
+            await queryClient.GetCachedContainerQueryPropertiesAsync(container.LinkUri, null, NoOpTrace.Singleton, CancellationToken.None);
+            Assert.IsTrue(client.DocumentClient.PartitionKeyRangeLocation.IsPartitionLevelAutomaticFailoverEnabled());
+
+            await queryClient.ExecuteQueryPlanRequestAsync(container.LinkUri, ResourceType.Document, OperationType.QueryPlan,
+                new SqlQuerySpec("SELECT * FROM c"), hasPartitionKey ? new Cosmos.PartitionKey("pk") : null,
+                "NonValueAggregate", excludeRegions: null, Guid.NewGuid(), NoOpTrace.Singleton, CancellationToken.None);
+
+            http.Verify(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Post &&
+                r.Headers.Contains(HttpConstants.HttpHeaders.IsQueryPlanRequest)), It.IsAny<CancellationToken>()), Times.Once);
+            string containerPath = $"/dbs/{databaseName}/colls/{containerName}";
+            http.Verify(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Get &&
+                r.RequestUri.AbsolutePath == containerPath), It.IsAny<CancellationToken>()), Times.Once,
+                "Only the initial cache warm-up should read the container.");
+            http.Verify(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Get &&
+                r.RequestUri.AbsolutePath.EndsWith("/pkranges")), It.IsAny<CancellationToken>()),
+                hasPartitionKey ? Times.AtLeastOnce() : Times.Never());
+        }
+
         [TestMethod]
         [Timeout(10000)]
         public async Task TestWriteForbiddenScenarioAsync()
