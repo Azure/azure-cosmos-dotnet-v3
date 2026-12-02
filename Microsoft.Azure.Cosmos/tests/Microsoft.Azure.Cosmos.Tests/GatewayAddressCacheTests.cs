@@ -1577,8 +1577,9 @@ namespace Microsoft.Azure.Cosmos
                 Assert.AreEqual(500 * iterationIndex, numberOfTasksCreated);
 
                 // Waits until a completion signal from the background task is received.
-                GatewayAddressCacheTests.WaitForManualResetEventSignal(
+                await GatewayAddressCacheTests.WaitForManualResetEventSignalAsync(
                     manualResetEvent: manualResetEvent,
+                    timeout: TimeSpan.FromSeconds(30),
                     shouldReset: true);
 
                 GatewayAddressCacheTests.AssertOpenConnectionHandlerAttributes(
@@ -1901,6 +1902,40 @@ namespace Microsoft.Azure.Cosmos
         {
             manualResetEvent.WaitOne(
                 millisecondsTimeout: 5000);
+
+            if (shouldReset)
+            {
+                manualResetEvent.Reset();
+            }
+        }
+
+        /// <summary>
+        /// Awaits the signal without blocking a thread-pool thread that the background
+        /// refresh may need, and fails explicitly if the signal is not received in time.
+        /// </summary>
+        private static async Task WaitForManualResetEventSignalAsync(
+            ManualResetEvent manualResetEvent,
+            TimeSpan timeout,
+            bool shouldReset)
+        {
+            TaskCompletionSource<bool> signaled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            RegisteredWaitHandle registeredWait = ThreadPool.RegisterWaitForSingleObject(
+                waitObject: manualResetEvent,
+                callBack: (state, timedOut) => signaled.TrySetResult(!timedOut),
+                state: null,
+                timeout: timeout,
+                executeOnlyOnce: true);
+
+            try
+            {
+                Assert.IsTrue(
+                    await signaled.Task,
+                    $"The background open connection handler did not signal completion within {timeout}.");
+            }
+            finally
+            {
+                registeredWait.Unregister(null);
+            }
 
             if (shouldReset)
             {
