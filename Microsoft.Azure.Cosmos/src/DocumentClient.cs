@@ -22,6 +22,7 @@ namespace Microsoft.Azure.Cosmos
     using Microsoft.Azure.Cosmos.Common;
     using Microsoft.Azure.Cosmos.Core.Trace;
     using Microsoft.Azure.Cosmos.Query;
+    using Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting;
     using Microsoft.Azure.Cosmos.Query.Core.QueryPlan;
     using Microsoft.Azure.Cosmos.Routing;
     using Microsoft.Azure.Cosmos.Telemetry;
@@ -213,8 +214,11 @@ namespace Microsoft.Azure.Cosmos
         internal TelemetryToServiceHelper telemetryToServiceHelper { get; set; }
 
         private ClientCollectionCache collectionCache;
-        internal SecondaryIndexMetadataInvalidator SecondaryIndexMetadataInvalidator { get; } =
-            new SecondaryIndexMetadataInvalidator();
+
+        internal ISecondaryIndexMetadataCache SecondaryIndexMetadataCache { get; }
+
+        internal ISecondaryIndexMetadataInvalidationTarget SecondaryIndexMetadataInvalidationTarget { get; } =
+            NoOpSecondaryIndexMetadataInvalidationTarget.Instance;
 
         private PartitionKeyRangeCache partitionKeyRangeCache;
 
@@ -326,6 +330,7 @@ namespace Microsoft.Azure.Cosmos
                 this.cosmosAuthorization = new AuthorizationTokenProviderMasterKey(authKey);
             }
 
+            this.SecondaryIndexMetadataCache = new SecondaryIndexMetadataCache(new SecondaryIndexMetadataProvider(this));
             this.Initialize(serviceEndpoint, connectionPolicy, desiredConsistencyLevel);
             this.initTaskCache = new AsyncCacheNonBlocking<string, bool>(
                 cancellationToken: this.cancellationTokenSource.Token,
@@ -533,6 +538,7 @@ namespace Microsoft.Azure.Cosmos
         /// <param name="enableAsyncCacheExceptionNoSharing">A boolean flag indicating if stack trace optimization is enabled.</param>
         /// <param name="useLengthAwareRangeComparer">A boolean flag indicating if length-aware range comparators should be used for EPK range comparisons.</param>
         /// <param name="enableMetadataHedging">Tri-state opt-in for cross-region metadata cache hedging (Collection Read and PartitionKeyRange ReadFeed). Null follows the account's PPAF state. See <c>docs/metadata-hedging-simple-design.md</c>.</param>
+        /// <param name="enableSecondaryIndexRouting">A boolean flag indicating if forced collection refreshes should invalidate secondary index metadata.</param>
         /// <remarks>
         /// The service endpoint can be obtained from the Azure Management Portal.
         /// If you are connecting using one of the Master Keys, these can be obtained along with the endpoint from the Azure Management Portal
@@ -564,7 +570,8 @@ namespace Microsoft.Azure.Cosmos
                               IChaosInterceptorFactory chaosInterceptorFactory = null,
                               bool enableAsyncCacheExceptionNoSharing = true,
                               bool useLengthAwareRangeComparer = false,
-                              bool? enableMetadataHedging = null)
+                              bool? enableMetadataHedging = null,
+                              bool enableSecondaryIndexRouting = false)
         {
             if (sendingRequestEventArgs != null)
             {
@@ -594,6 +601,11 @@ namespace Microsoft.Azure.Cosmos
             this.chaosInterceptor = chaosInterceptorFactory?.CreateInterceptor(this);
             this.UseLengthAwareRangeComparer = useLengthAwareRangeComparer;
             this.enableMetadataHedging = enableMetadataHedging;
+            this.SecondaryIndexMetadataCache = new SecondaryIndexMetadataCache(new SecondaryIndexMetadataProvider(this));
+            if (enableSecondaryIndexRouting)
+            {
+                this.SecondaryIndexMetadataInvalidationTarget = this.SecondaryIndexMetadataCache;
+            }
 
             this.Initialize(
                 serviceEndpoint: serviceEndpoint,
@@ -681,6 +693,7 @@ namespace Microsoft.Azure.Cosmos
             // do nothing 
             this.ServiceEndpoint = serviceEndpoint;
             this.ConnectionPolicy = connectionPolicy ?? new ConnectionPolicy();
+            this.SecondaryIndexMetadataCache = new SecondaryIndexMetadataCache(new SecondaryIndexMetadataProvider(this));
         }
 
         internal virtual async Task<ClientCollectionCache> GetCollectionCacheAsync(ITrace trace)
@@ -775,7 +788,7 @@ namespace Microsoft.Azure.Cosmos
                     telemetryToServiceHelper: this.telemetryToServiceHelper,
                     enableAsyncCacheExceptionNoSharing: this.enableAsyncCacheExceptionNoSharing,
                     metadataHedgingStrategy: this.metadataHedgingStrategy,
-                    secondaryIndexMetadataInvalidator: this.SecondaryIndexMetadataInvalidator);
+                    secondaryIndexMetadataInvalidationTarget: this.SecondaryIndexMetadataInvalidationTarget);
                 this.partitionKeyRangeCache = new PartitionKeyRangeCache(this, this.GatewayStoreModel, this.collectionCache, this.GlobalEndpointManager, this.UseLengthAwareRangeComparer, this.enableAsyncCacheExceptionNoSharing, this.metadataHedgingStrategy);
 
                 DefaultTrace.TraceWarning("Exception occurred while OpenAsync. Exception Message: {0}", ex.Message);
@@ -1262,7 +1275,7 @@ namespace Microsoft.Azure.Cosmos
                     telemetryToServiceHelper: this.telemetryToServiceHelper,
                     enableAsyncCacheExceptionNoSharing: this.enableAsyncCacheExceptionNoSharing,
                     metadataHedgingStrategy: this.metadataHedgingStrategy,
-                    secondaryIndexMetadataInvalidator: this.SecondaryIndexMetadataInvalidator);
+                    secondaryIndexMetadataInvalidationTarget: this.SecondaryIndexMetadataInvalidationTarget);
             this.partitionKeyRangeCache = new PartitionKeyRangeCache(this, this.GatewayStoreModel, this.collectionCache, this.GlobalEndpointManager, this.UseLengthAwareRangeComparer, this.enableAsyncCacheExceptionNoSharing, this.metadataHedgingStrategy);
             this.ResetSessionTokenRetryPolicy = new ResetSessionTokenRetryPolicyFactory(this.sessionContainer, this.collectionCache, this.retryPolicy);
 

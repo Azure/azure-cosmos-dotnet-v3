@@ -484,9 +484,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             TestProvider provider = new TestProvider((_, _, _) =>
                 Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(new[] { CreateMetadata($"gsi{providerCallSequence++}") }));
             SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
-            SecondaryIndexMetadataInvalidator invalidator = new SecondaryIndexMetadataInvalidator();
-            TestClientCollectionCache collectionCache = new TestClientCollectionCache(source, invalidator);
-            invalidator.Register(cache);
+            TestClientCollectionCache collectionCache = new TestClientCollectionCache(source, cache);
 
             IEnumerable<ISecondaryIndexMetadata> initial = await cache.GetSecondaryIndexMetadataAsync(
                 source,
@@ -589,24 +587,23 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             Assert.AreEqual(2, provider.CallCount);
         }
 
-        [TestMethod]
-        public void InvalidatorRejectsNullResourceId()
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public void ClientUsesCacheAsInvalidationTargetOnlyWhenRoutingIsEnabled(bool enableSecondaryIndexRouting)
         {
-            SecondaryIndexMetadataInvalidator invalidator = new SecondaryIndexMetadataInvalidator();
+            using CosmosClient client = new CosmosClient(
+                "https://localhost:8081",
+                MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey,
+                new CosmosClientOptions { EnableSecondaryIndexRouting = enableSecondaryIndexRouting });
+            DocumentClient documentClient = client.ClientContext.DocumentClient;
 
-            ArgumentNullException exception = Assert.ThrowsException<ArgumentNullException>(() => invalidator.Invalidate(null));
-
-            Assert.AreEqual("sourceCollectionRid", exception.ParamName);
-        }
-
-        [TestMethod]
-        public void UnregisteredInvalidatorUsesNoOpTarget()
-        {
-            SecondaryIndexMetadataInvalidator invalidator = new SecondaryIndexMetadataInvalidator();
-
-            invalidator.Invalidate("source");
-
-            Assert.IsFalse(invalidator.HasTarget);
+            Assert.AreSame(documentClient.SecondaryIndexMetadataCache, client.ClientContext.SecondaryIndexMetadataCache);
+            Assert.AreSame(
+                enableSecondaryIndexRouting
+                    ? documentClient.SecondaryIndexMetadataCache
+                    : NoOpSecondaryIndexMetadataInvalidationTarget.Instance,
+                documentClient.SecondaryIndexMetadataInvalidationTarget);
         }
 
         private static int providerCallSequence;
@@ -690,7 +687,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             public TestClientCollectionCache(
                 ContainerProperties source,
-                SecondaryIndexMetadataInvalidator secondaryIndexMetadataInvalidator)
+                ISecondaryIndexMetadataInvalidationTarget secondaryIndexMetadataInvalidationTarget)
                 : base(
                     new SessionContainer("testhost"),
                     new ServerStoreModel(null),
@@ -699,7 +696,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                     telemetryToServiceHelper: null,
                     enableAsyncCacheExceptionNoSharing: true,
                     metadataHedgingStrategy: null,
-                    secondaryIndexMetadataInvalidator: secondaryIndexMetadataInvalidator)
+                    secondaryIndexMetadataInvalidationTarget: secondaryIndexMetadataInvalidationTarget)
             {
                 this.source = source;
             }

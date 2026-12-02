@@ -37,8 +37,8 @@ namespace Microsoft.Azure.Cosmos.Routing
             TelemetryToServiceHelper telemetryToServiceHelper,
             bool enableAsyncCacheExceptionNoSharing = true,
             MetadataHedgingStrategy metadataHedgingStrategy = null,
-            SecondaryIndexMetadataInvalidator secondaryIndexMetadataInvalidator = null)
-            : base(enableAsyncCacheExceptionNoSharing, secondaryIndexMetadataInvalidator)
+            ISecondaryIndexMetadataInvalidationTarget secondaryIndexMetadataInvalidationTarget = null)
+            : base(enableAsyncCacheExceptionNoSharing, secondaryIndexMetadataInvalidationTarget)
         {
             this.storeModel = storeModel ?? throw new ArgumentNullException("storeModel");
             this.tokenProvider = tokenProvider;
@@ -92,7 +92,7 @@ namespace Microsoft.Azure.Cosmos.Routing
             IClientSideRequestStatistics clientSideRequestStatistics,
             CancellationToken cancellationToken)
         {
-            if (forceRefesh && (this.sessionContainer != null || this.HasSecondaryIndexMetadataInvalidationTarget))
+            if (forceRefesh && this.sessionContainer != null)
             {
                 return TaskHelper.InlineIfPossible(
                     async () =>
@@ -115,9 +115,7 @@ namespace Microsoft.Azure.Cosmos.Routing
                             clientSideRequestStatistics,
                             cancellationToken);
 
-                        if (this.sessionContainer != null
-                            && oldRid != null
-                            && oldRid != propertiesAfterRefresh?.ResourceId)
+                        if (oldRid != null && oldRid != propertiesAfterRefresh?.ResourceId)
                         {
                             string resourceFullName = PathsHelper.GetCollectionPath(resourceAddress);
                             this.sessionContainer.ClearTokenByCollectionFullname(resourceFullName);
