@@ -48,6 +48,113 @@ namespace Microsoft.Azure.Cosmos.Client.Tests
         private GlobalPartitionEndpointManager partitionKeyRangeLocationCache;
         private Mock<IDocumentClientInternal> mockedClient;
 
+        [DataTestMethod]
+        [DataRow(500, 0, true, false, false, true)]
+        [DataRow(500, 0, true, true, false, true)]
+        [DataRow(500, 0, false, false, false, false)]
+        [DataRow(500, 0, false, true, false, false)]
+        [DataRow(410, 1022, true, false, false, true)]
+        [DataRow(410, 1022, true, true, false, true)]
+        [DataRow(410, 1022, false, true, false, true)]
+        [DataRow(410, 1022, false, false, false, false)]
+        [DataRow(410, 1022, false, false, true, true)]
+        public async Task UnavailableStatus_RetriesOnceOnSecondPreferredRegion(
+            int statusCode,
+            int subStatusCode,
+            bool isReadRequest,
+            bool isMultiMasterAccount,
+            bool enablePartitionLevelFailover,
+            bool shouldRetry)
+        {
+            ReadOnlyCollection<string> preferred = new List<string> { "location2", "location1" }.AsReadOnly();
+            using GlobalEndpointManager endpointManager = this.Initialize(
+                useMultipleWriteLocations: isMultiMasterAccount,
+                enableEndpointDiscovery: true,
+                isPreferredLocationsListEmpty: false,
+                enforceSingleMasterSingleWriteLocation: true,
+                preferedRegionListOverride: preferred,
+                enablePartitionLevelFailover: enablePartitionLevelFailover);
+            endpointManager.InitializeAccountPropertiesAndStartBackgroundRefresh(this.databaseAccount);
+            ClientRetryPolicy policy = this.CreateClientRetryPolicy(true, endpointManager);
+            using DocumentServiceRequest request = this.CreateRequest(isReadRequest, isMasterResourceType: false);
+            policy.OnBeforeSendRequest(request);
+            DocumentClientException failure = new(
+                message: "Unavailable region",
+                innerException: null,
+                statusCode: (System.Net.HttpStatusCode)statusCode,
+                substatusCode: (SubStatusCodes)subStatusCode,
+                requestUri: request.RequestContext.LocationEndpointToRoute,
+                responseHeaders: new DictionaryNameValueCollection());
+
+            ShouldRetryResult first = await policy.ShouldRetryAsync(failure, CancellationToken.None);
+            Assert.AreEqual(shouldRetry, first.ShouldRetry);
+            if (shouldRetry)
+            {
+                Assert.AreEqual(TimeSpan.Zero, first.BackoffTime);
+                policy.OnBeforeSendRequest(request);
+                Assert.AreEqual(EndpointByLocation[preferred[1]], request.RequestContext.LocationEndpointToRoute);
+                Assert.IsFalse((await policy.ShouldRetryAsync(failure, CancellationToken.None)).ShouldRetry,
+                    "A second unavailable response must be surfaced, not retried again.");
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        [DoNotParallelize]
+        [Timeout(10000)]
+        public async Task UnavailableEndpoint_MovedLast_ThenRestoredAfterExpiry(bool forRead)
+        {
+            const string setting = "UnavailableLocationsExpirationTimeInSeconds";
+            string previous = System.Configuration.ConfigurationManager.AppSettings[setting];
+            System.Configuration.ConfigurationManager.AppSettings[setting] = "1";
+            try
+            {
+                AccountProperties account = CreateDatabaseAccount(useMultipleWriteLocations: true, enforceSingleMasterSingleWriteLocation: false);
+                LocationCache locationCache = new(
+                    new List<string> { "location1", "location2", "location3" }.AsReadOnly(),
+                    DefaultEndpoint,
+                    enableEndpointDiscovery: true,
+                    connectionLimit: 10,
+                    useMultipleWriteLocations: true);
+                locationCache.OnDatabaseAccountRead(account);
+                Uri[] preferredOrder = { Location1Endpoint, Location2Endpoint, Location3Endpoint };
+                CollectionAssert.AreEqual(preferredOrder, locationCache.ReadEndpoints.ToArray());
+                CollectionAssert.AreEqual(preferredOrder, locationCache.WriteEndpoints.ToArray());
+
+                if (forRead)
+                {
+                    locationCache.MarkEndpointUnavailableForRead(Location1Endpoint);
+                }
+                else
+                {
+                    locationCache.MarkEndpointUnavailableForWrite(Location1Endpoint);
+                }
+
+                CollectionAssert.AreEqual(
+                    new[] { Location2Endpoint, Location3Endpoint, Location1Endpoint },
+                    (forRead ? locationCache.ReadEndpoints : locationCache.WriteEndpoints).ToArray());
+                CollectionAssert.AreEqual(
+                    preferredOrder,
+                    (forRead ? locationCache.WriteEndpoints : locationCache.ReadEndpoints).ToArray(),
+                    "An operation-specific mark must not reorder the other operation's endpoints.");
+
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
+                while ((forRead ? locationCache.ReadEndpoints : locationCache.WriteEndpoints)[0] != Location1Endpoint)
+                {
+                    await Task.Delay(25, timeout.Token);
+                    locationCache.OnDatabaseAccountRead(account);
+                }
+
+                CollectionAssert.AreEqual(preferredOrder, locationCache.ReadEndpoints.ToArray());
+                CollectionAssert.AreEqual(preferredOrder, locationCache.WriteEndpoints.ToArray());
+            }
+            finally
+            {
+                System.Configuration.ConfigurationManager.AppSettings[setting] = previous;
+            }
+        }
+
         [TestMethod]
         [DataRow(true, false, DisplayName = "Validate write endpoint order with preferred locations as empty and multi-write usage disabled and default endpoint is global endpoint.")]
         [DataRow(false, false, DisplayName = "Validate write endpoint order with preferred locations as non-empty and multi-write usage disabled and default endpoint is global endpoint.")]
