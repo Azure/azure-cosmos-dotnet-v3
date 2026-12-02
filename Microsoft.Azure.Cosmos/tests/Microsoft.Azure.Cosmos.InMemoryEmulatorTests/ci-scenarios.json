@@ -18,6 +18,10 @@
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.PartitionTopologyTests": {
         "ManualSplitMergePreservesPartitionScopedContinuation": 3
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ThrottlingRetryTests": {
+        "RateLimitedWriteSurfacesWhenRetriesAreDisabled": 2,
+        "RateLimitedWritesAreRetriedAfterHostDelay": 1
       }
     },
     "shared": {
@@ -77,6 +81,16 @@
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ReplicationRoutingTests": {
         "PausedReplicaHonorsEventualReadRouting": 3,
         "ExplicitSessionTokenRecoversFromReplicaLagAndResume": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ConsistencyOverrideTests": {
+        "ConsistencyOverrideIsValidatedAgainstAccount": 7
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.RegionalWriteRoutingTests": {
+        "SingleMasterWriteIgnoresExcludeRegions": 1,
+        "SingleMasterWritesAreNotHedged": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ReadConsistencyStrategyWireTests": {
+        "RequestReadConsistencyStrategyOverridesClientOnGatewayWire": 1
       }
     },
     "shared": {

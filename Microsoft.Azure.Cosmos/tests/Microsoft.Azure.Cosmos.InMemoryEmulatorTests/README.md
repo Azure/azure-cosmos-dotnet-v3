@@ -69,6 +69,30 @@ cleanup and is not equivalent to CI. Do not set `COSMOS_EMULATOR_BACKEND=InMemor
 for the entire normal emulator suite: only the selected methods are host-eligible.
 Leave that variable unset (or `Emulator`) for existing Windows/full-emulator tests.
 
+## Adding host tests
+
+Host tests start their own fixture (`EmulatorControlFixture.StartAsync`, optionally
+with another copied config such as `emulator-throttling-config.json`) and assert
+wire behavior through `ObservingHttpHandler`; `ObservedRequest.Header(name)` returns
+any request header that reached the wire. Its `Sent` list includes requests a
+hedging winner cancels. Use `BeforeSend` to hold a request deterministically
+instead of relying on timing. Register every new method's leaf count in
+`ci-scenarios.json` and the totals in `test_run_ci.py`. Then run the focused tests
+repeatedly in Debug and in Release with `/p:IsPreview=true`, for example:
+
+```sh
+dotnet test Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.InMemoryEmulatorTests \
+  --configuration Release /p:IsPreview=true --filter "FullyQualifiedName~ThrottlingRetryTests"
+```
+
+Before targeting SDK behavior, confirm that the pinned host serves the requests
+the SDK sends. This pin returns 404 for RID-addressed `pkranges`. As a result, the
+SDK cannot resolve Gateway session tokens or EPK-scoped (change feed) ranges, so
+session-token and change feed assertions are not faithful here. The host also
+stamps the serving region's id into session tokens on single-write accounts. The
+SDK rejects merging a write-region token with a read-region token at the same
+version, so read from a second region with a separate client.
+
 ## Safety and limitations
 
 Fixtures own volatile stores and processes on dynamic loopback HTTP ports; cleanup

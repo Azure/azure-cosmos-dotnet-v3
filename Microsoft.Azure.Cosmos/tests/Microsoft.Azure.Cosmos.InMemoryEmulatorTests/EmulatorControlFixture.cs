@@ -41,7 +41,7 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
         internal CancellationToken CancellationToken => this.cancellation.Token;
         internal IReadOnlyDictionary<string, Uri> Regions { get; private set; }
 
-        internal static async Task<EmulatorControlFixture> StartAsync()
+        internal static async Task<EmulatorControlFixture> StartAsync(string configFile = "emulator-complex-config.json")
         {
             string executable = Environment.GetEnvironmentVariable(InMemoryEmulator.ExecutableVariable);
             if (string.IsNullOrEmpty(executable))
@@ -50,7 +50,7 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             }
 
             InMemoryEmulator host = await InMemoryEmulator.StartAsync(
-                executable, Path.Combine(AppContext.BaseDirectory, "emulator-complex-config.json"));
+                executable, Path.Combine(AppContext.BaseDirectory, configFile));
             EmulatorControlFixture fixture = new EmulatorControlFixture(host);
             try
             {
@@ -189,11 +189,20 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
         }
     }
 
-    internal sealed record ObservedRequest(Uri Endpoint, HttpStatusCode Status, int SubStatus, string SessionToken);
+    internal sealed record ObservedRequest(
+        HttpMethod Method, Uri Endpoint, HttpStatusCode Status, int SubStatus, string SessionToken, string ConsistencyLevel,
+        IReadOnlyDictionary<string, string> Headers)
+    {
+        internal string Header(string name)
+        {
+            return this.Headers.TryGetValue(name, out string value) ? value : null;
+        }
+    }
 
     internal sealed class ObservingHttpHandler : DelegatingHandler
     {
         private readonly ConcurrentQueue<ObservedRequest> requests = new ConcurrentQueue<ObservedRequest>();
+        private readonly ConcurrentQueue<(HttpMethod Method, Uri Endpoint)> sent = new ConcurrentQueue<(HttpMethod, Uri)>();
 
         internal ObservingHttpHandler() : base(new HttpClientHandler { UseProxy = false })
         {
@@ -201,23 +210,59 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
 
         internal IReadOnlyList<ObservedRequest> ItemReads(string id)
         {
+            return this.Items(id).Where(request => request.Method == HttpMethod.Get).ToArray();
+        }
+
+        internal IReadOnlyList<ObservedRequest> Items(string id)
+        {
             return this.requests.Where(request => request.Endpoint.AbsolutePath.EndsWith("/docs/" + id)).ToArray();
+        }
+
+        internal IReadOnlyList<ObservedRequest> Documents(string containerId)
+        {
+            return this.requests.Where(request => request.Endpoint.AbsolutePath.Contains("/colls/" + containerId + "/docs")).ToArray();
+        }
+
+        // Requests handed to the transport, including ones a hedging winner cancels before they complete.
+        internal IReadOnlyList<(HttpMethod Method, Uri Endpoint)> Sent => this.sent.ToArray();
+
+        // Optional test-side gate awaited after a request is recorded as sent and before it reaches the host.
+        internal Func<HttpRequestMessage, CancellationToken, Task> BeforeSend { get; set; }
+
+        internal void Clear()
+        {
+            while (this.requests.TryDequeue(out _))
+            {
+            }
+
+            while (this.sent.TryDequeue(out _))
+            {
+            }
         }
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            string session = request.Headers.TryGetValues("x-ms-session-token", out IEnumerable<string> values)
-                ? values.Single() : null;
-            HttpResponseMessage response = await base.SendAsync(request, cancellationToken);
-            if (request.Method == HttpMethod.Get)
+            string session = Header("x-ms-session-token");
+            string consistency = Header("x-ms-consistency-level");
+            Dictionary<string, string> headers = request.Headers.ToDictionary(
+                header => header.Key, header => string.Join(",", header.Value), StringComparer.OrdinalIgnoreCase);
+            this.sent.Enqueue((request.Method, request.RequestUri));
+            Func<HttpRequestMessage, CancellationToken, Task> gate = this.BeforeSend;
+            if (gate != null)
             {
-                int subStatus = response.Headers.TryGetValues("x-ms-substatus", out IEnumerable<string> statuses)
-                    ? int.Parse(statuses.Single(), System.Globalization.CultureInfo.InvariantCulture) : 0;
-                this.requests.Enqueue(new ObservedRequest(request.RequestUri, response.StatusCode, subStatus, session));
+                await gate(request, cancellationToken);
             }
 
+            HttpResponseMessage response = await base.SendAsync(request, cancellationToken);
+            int subStatus = response.Headers.TryGetValues("x-ms-substatus", out IEnumerable<string> statuses)
+                ? int.Parse(statuses.Single(), System.Globalization.CultureInfo.InvariantCulture) : 0;
+            this.requests.Enqueue(new ObservedRequest(
+                request.Method, request.RequestUri, response.StatusCode, subStatus, session, consistency, headers));
             return response;
+
+            string Header(string name) => request.Headers.TryGetValues(name, out IEnumerable<string> values)
+                ? values.Single() : null;
         }
     }
 }

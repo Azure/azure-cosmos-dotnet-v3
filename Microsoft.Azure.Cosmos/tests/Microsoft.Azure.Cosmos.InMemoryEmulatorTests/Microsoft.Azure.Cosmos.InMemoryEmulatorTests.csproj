@@ -19,5 +19,6 @@
   <ItemGroup>
     <None Update="emulator-config.json" CopyToOutputDirectory="PreserveNewest" />
     <None Update="emulator-complex-config.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="emulator-throttling-config.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
