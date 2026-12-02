@@ -40,6 +40,9 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
             int throwOnPkRefreshCount = 3;
             int pkRangeCalls = 0;
+            // The SDK retries the failed refresh on another thread, so record which call signaled the refresh
+            // instead of reading the live counter after the wait.
+            int refreshSignaledOnCall = 0;
             bool causeSplitExceptionInRntbdCall = false;
             HttpClientHandlerHelper httpHandlerHelper = new();
             List<string> ifNoneMatchValues = new();
@@ -51,15 +54,19 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                     return null;
                 }
 
-                ifNoneMatchValues.Add(request.Headers.IfNoneMatch.ToString());
+                lock (ifNoneMatchValues)
+                {
+                    ifNoneMatchValues.Add(request.Headers.IfNoneMatch.ToString());
+                }
 
-                pkRangeCalls++;
+                int callNumber = Interlocked.Increment(ref pkRangeCalls);
                 //account for metadata retry
-                if (pkRangeCalls == throwOnPkRefreshCount || pkRangeCalls == throwOnPkRefreshCount + 1)
+                if (callNumber == throwOnPkRefreshCount || callNumber == throwOnPkRefreshCount + 1)
                 {
                     failedIfNoneMatchValue = request.Headers.IfNoneMatch.ToString();
                     if (signalSplitException.IsSet)
                     {
+                        Interlocked.CompareExchange(ref refreshSignaledOnCall, callNumber, 0);
                         pkRangesRefreshed.Set();
                     }
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
@@ -67,6 +74,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
                 if (signalSplitException.IsSet)
                 {
+                    Interlocked.CompareExchange(ref refreshSignaledOnCall, callNumber, 0);
                     pkRangesRefreshed.Set();
                 }
 
@@ -121,10 +129,11 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             signalSplitException.Wait();
             pkRangesRefreshed.Wait();
             Assert.IsFalse(causeSplitExceptionInRntbdCall);
-            Assert.AreEqual(3, pkRangeCalls);
+            Assert.AreEqual(3, Volatile.Read(ref refreshSignaledOnCall), $"The split should trigger the third pk range call. {string.Join(';', ifNoneMatchValues)}");
 
             signalSplitException.Reset();
             pkRangesRefreshed.Reset();
+            Volatile.Write(ref refreshSignaledOnCall, 0);
 
             // Cause another direct call split exception
             causeSplitExceptionInRntbdCall = true;
@@ -132,7 +141,8 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             pkRangesRefreshed.Wait();
             Assert.IsFalse(causeSplitExceptionInRntbdCall);
 
-            Assert.AreEqual(5, pkRangeCalls);
+            Assert.AreEqual(5, Volatile.Read(ref refreshSignaledOnCall), $"The second split should trigger the fifth pk range call. {string.Join(';', ifNoneMatchValues)}");
+            Assert.AreEqual(5, Volatile.Read(ref pkRangeCalls));
 
             Assert.AreEqual(1, ifNoneMatchValues.Count(x => string.IsNullOrEmpty(x)));
             Assert.AreEqual(4, ifNoneMatchValues.Count(x => x == failedIfNoneMatchValue), $"4 request with same if none value. 1 initial, 2 from the split errors, 1 retry. split exception count: {countSplitExceptions}; {string.Join(';', ifNoneMatchValues)}");
@@ -238,7 +248,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
             ToDoActivity toDoActivity = ToDoActivity.CreateRandomToDoActivity();
             await container.CreateItemAsync<ToDoActivity>(toDoActivity);
-            Assert.AreEqual(5, pkRangeCalls);
+            Assert.AreEqual(5, pkRangeCalls, $"If-None-Match values: {string.Join(';', ifNoneMatchValues)}");
 
             Assert.AreEqual(4, ifNoneMatchValues.Count(x => string.IsNullOrEmpty(x)), "First 3 calls are throttled and 4 succeeds");
 
