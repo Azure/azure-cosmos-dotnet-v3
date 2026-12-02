@@ -4,6 +4,7 @@
 
 namespace Microsoft.Azure.Cosmos.Encryption.Tests
 {
+    using System;
     using System.Linq;
     using Microsoft.Azure.Cosmos.Encryption.Custom;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -62,6 +63,27 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
             Assert.IsTrue(SecurityUtility.CompareBytes(a, b, 1, 4));
             Assert.IsFalse(SecurityUtility.CompareBytes(a, b, 0, 4));
+        }
+
+        [DataTestMethod]
+        [DataRow(0, -1, false)]
+        [DataRow(-1, 0, false)]
+        [DataRow(4, 0, false)]
+        [DataRow(3, 0, true)]
+        [DataRow(3, 1, false)]
+        [DataRow(1, 2, true)]
+        public void CompareBytes_SliceAtBoundary_ReturnsExpectedResult(int offset, int length, bool expected)
+        {
+            byte[] a = new byte[] { 10, 20, 99 };
+            byte[] b = new byte[] { 0, 10, 20 };
+
+            Assert.AreEqual(expected, SecurityUtility.CompareBytes(a, b, offset, length));
+        }
+
+        [TestMethod]
+        public void CompareBytes_EmptyBuffers_ReturnsTrue()
+        {
+            Assert.IsTrue(SecurityUtility.CompareBytes(Array.Empty<byte>(), Array.Empty<byte>(), 0, 0));
         }
 
         [TestMethod]

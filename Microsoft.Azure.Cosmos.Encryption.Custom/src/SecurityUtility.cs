@@ -78,13 +78,18 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 return false;
             }
 
-            Debug.Assert(buffer2Index > -1 && buffer2Index < buffer2.Length, "invalid index");
-
-            if (buffer2Index < 0 || buffer1.Length < lengthToCompare || (buffer2.Length - buffer2Index) < lengthToCompare)
+            if (lengthToCompare < 0 || lengthToCompare > buffer1.Length ||
+                buffer2Index < 0 || buffer2Index > buffer2.Length ||
+                lengthToCompare > buffer2.Length - buffer2Index)
             {
                 return false;
             }
 
+#if NET8_0_OR_GREATER
+            return CryptographicOperations.FixedTimeEquals(
+                buffer1.AsSpan(0, lengthToCompare),
+                buffer2.AsSpan(buffer2Index, lengthToCompare));
+#else
             // Compare every authentication-tag byte without a data-dependent early exit.
             int accumulatedDifference = 0;
             for (int index = 0; index < lengthToCompare; ++index)
@@ -93,6 +98,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             }
 
             return accumulatedDifference == 0;
+#endif
         }
 
         /// <summary>
