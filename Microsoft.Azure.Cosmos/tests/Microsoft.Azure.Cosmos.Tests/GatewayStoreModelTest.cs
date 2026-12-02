@@ -833,6 +833,50 @@ namespace Microsoft.Azure.Cosmos
             await this.GatewayStoreModel_Exception_UpdateSessionTokenOnKnownException(new PreconditionFailedException("test", headers, new Uri("http://one.com")));
         }
 
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task CollectionDeleteClearsOnlyDeletedCollectionSessionTokens(bool nameBased)
+        {
+            string deletedRid = ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString();
+            string retainedRid = ResourceId.NewDocumentCollectionId(42, 130).DocumentCollectionId.ToString();
+            const string deletedName = "dbs/db/colls/c1";
+            const string retainedName = "dbs/db/colls/c2";
+            const string token = "0:1#100#1=20";
+            SessionContainer sessionContainer = new SessionContainer(string.Empty);
+            sessionContainer.SetSessionToken(deletedRid, deletedName, new RequestNameValueCollection { { HttpConstants.HttpHeaders.SessionToken, token } });
+            sessionContainer.SetSessionToken(retainedRid, retainedName, new RequestNameValueCollection { { HttpConstants.HttpHeaders.SessionToken, token } });
+            int sends = 0;
+            using HttpMessageHandler handler = new MockMessageHandler(request =>
+            {
+                sends++;
+                Assert.AreEqual(HttpMethod.Delete, request.Method);
+                HttpResponseMessage response = new HttpResponseMessage(HttpStatusCode.NoContent);
+                // RID-based deletes must use the request RID, not this deliberately different owner.
+                response.Headers.Add(HttpConstants.HttpHeaders.OwnerId, nameBased ? deletedRid : retainedRid);
+                return Task.FromResult(response);
+            });
+            Mock<IDocumentClientInternal> documentClient = new Mock<IDocumentClientInternal>();
+            documentClient.Setup(c => c.ServiceEndpoint).Returns(new Uri("https://foo"));
+            using GlobalEndpointManager endpoints = new GlobalEndpointManager(documentClient.Object, new ConnectionPolicy());
+            using GatewayStoreModel gateway = new GatewayStoreModel(
+                endpoints, sessionContainer, ConsistencyLevel.Eventual, DocumentClientEventSource.Instance, null,
+                MockCosmosUtil.CreateCosmosHttpClient(() => new HttpClient(handler)),
+                GlobalPartitionEndpointManagerNoOp.Instance);
+            TestUtils.SetupCachesInGatewayStoreModel(gateway, endpoints);
+            using DocumentServiceRequest delete = nameBased
+                ? DocumentServiceRequest.CreateFromName(OperationType.Delete, deletedName, ResourceType.Collection, AuthorizationTokenType.PrimaryMasterKey)
+                : DocumentServiceRequest.Create(OperationType.Delete, deletedRid, ResourceType.Collection, AuthorizationTokenType.PrimaryMasterKey);
+
+            using ActivityScope activity = new ActivityScope(Guid.NewGuid());
+            DocumentServiceResponse result = await gateway.ProcessMessageAsync(delete);
+
+            Assert.AreEqual(HttpStatusCode.NoContent, result.StatusCode);
+            Assert.AreEqual(1, sends);
+            Assert.AreEqual(string.Empty, sessionContainer.GetSessionToken(deletedName));
+            Assert.AreEqual(token, sessionContainer.GetSessionToken(retainedName));
+        }
+
         private async Task GatewayStoreModel_Exception_UpdateSessionTokenOnKnownException(Exception ex)
         {
             const string originalSessionToken = "0:1#100#1=20#2=5#3=30";
