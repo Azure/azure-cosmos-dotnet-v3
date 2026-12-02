@@ -291,8 +291,11 @@ namespace Microsoft.Azure.Documents.Collections
         }
 
         /// <summary>
-        /// Only process known headers. Ignores nameValueCollection changes by switching to per field assignment if InvalidOperationException happens while iterating over the keys.
+        /// Only process known headers. Falls back to per-field lookup if enumeration throws InvalidOperationException.
         /// </summary>
+        /// <remarks>
+        /// The fallback is best effort; it does not make concurrent mutation of a non-thread-safe collection safe or provide an atomic snapshot.
+        /// </remarks>
         public static RequestNameValueCollection BuildRequestNameValueCollectionWithKnownHeadersOnly(INameValueCollection nameValueCollection)
         {
             RequestNameValueCollection requestNameValueCollection = new RequestNameValueCollection();
