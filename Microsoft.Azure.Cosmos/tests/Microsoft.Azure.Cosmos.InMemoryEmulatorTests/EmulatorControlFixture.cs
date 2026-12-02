@@ -224,7 +224,7 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
 
     internal sealed record ObservedRequest(
         HttpMethod Method, Uri Endpoint, HttpStatusCode Status, int SubStatus, string SessionToken, string ConsistencyLevel,
-        IReadOnlyDictionary<string, string> Headers)
+        IReadOnlyDictionary<string, string> Headers, string ResponseETag = null, string ResponseBody = null)
     {
         internal string Header(string name)
         {
@@ -269,6 +269,12 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
         // Optional test-side gate awaited after a request is recorded as sent and before it reaches the host.
         internal Func<HttpRequestMessage, CancellationToken, Task> BeforeSend { get; set; }
 
+        // Partition key range change feed reads issued by the client's routing map cache.
+        internal IReadOnlyList<ObservedRequest> PartitionKeyRangeReads()
+        {
+            return this.requests.Where(request => request.Endpoint.AbsolutePath.EndsWith("/pkranges")).ToArray();
+        }
+
         internal void Clear()
         {
             while (this.requests.TryDequeue(out _))
@@ -297,8 +303,16 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             HttpResponseMessage response = await base.SendAsync(request, cancellationToken);
             int subStatus = response.Headers.TryGetValues("x-ms-substatus", out IEnumerable<string> statuses)
                 ? int.Parse(statuses.Single(), System.Globalization.CultureInfo.InvariantCulture) : 0;
+            string etag = response.Headers.TryGetValues("etag", out IEnumerable<string> etags) ? etags.Single() : null;
+            string body = null;
+            if (request.RequestUri.AbsolutePath.EndsWith("/pkranges") && response.StatusCode == HttpStatusCode.OK)
+            {
+                await response.Content.LoadIntoBufferAsync();
+                body = await response.Content.ReadAsStringAsync();
+            }
+
             this.requests.Enqueue(new ObservedRequest(
-                request.Method, request.RequestUri, response.StatusCode, subStatus, session, consistency, headers));
+                request.Method, request.RequestUri, response.StatusCode, subStatus, session, consistency, headers, etag, body));
             return response;
 
             string Header(string name) => request.Headers.TryGetValues(name, out IEnumerable<string> values)

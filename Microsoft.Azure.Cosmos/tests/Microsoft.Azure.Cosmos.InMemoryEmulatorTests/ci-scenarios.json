@@ -17,7 +17,8 @@
         "HostsHaveIsolatedStateAndStopOnDisposal": 1
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.PartitionTopologyTests": {
-        "ManualSplitMergePreservesPartitionScopedContinuation": 3
+        "ManualSplitMergePreservesPartitionScopedContinuation": 3,
+        "IncrementalRefresh_AfterMerge_ProducesMergedRange": 1
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ThrottlingRetryTests": {
         "RateLimitedWriteSurfacesWhenRetriesAreDisabled": 2,

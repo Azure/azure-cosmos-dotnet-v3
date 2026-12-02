@@ -152,6 +152,79 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             }
         }
 
+        // G-PART-007-1: after split then merge, a forced routing-map refresh resumes the pkranges change feed from
+        // the etag of the previous refresh and combines the merged range, whose parents are both split children.
+        [TestMethod]
+        [Timeout(60000)]
+        public async Task IncrementalRefresh_AfterMerge_ProducesMergedRange()
+        {
+            (CosmosClient client, ObservingHttpHandler observer) = this.fixture.CreateClient();
+            Container container = client.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId);
+            Assert.AreEqual("[\"\",\"FF\")", Describe(await container.GetFeedRangesAsync(this.fixture.CancellationToken)));
+            string warmETag = LastFeedETag(observer.PartitionKeyRangeReads());
+
+            (_, string[] children) = await this.fixture.SplitAsync();
+            observer.Clear();
+            Assert.AreEqual(2, (await container.GetFeedRangesAsync(this.fixture.CancellationToken)).Count);
+            ObservedRequest[] splitRefresh = observer.PartitionKeyRangeReads().ToArray();
+            Assert.AreEqual(warmETag, splitRefresh[0].Header("If-None-Match"));
+            string splitETag = LastFeedETag(splitRefresh);
+            Assert.AreNotEqual(warmETag, splitETag);
+
+            JObject merge = await this.fixture.SendAsync(HttpMethod.Post,
+                "databases/complexdb/containers/items/partitions/merge",
+                new JObject { ["partitionIds"] = new JArray(children.Select(int.Parse)), ["progressionMode"] = "manual" },
+                HttpStatusCode.Accepted);
+            string mergeId = (string)merge["operationId"];
+            await this.fixture.AdvanceAsync(mergeId);
+            await this.fixture.AdvanceAsync(mergeId);
+            string mergedId = (await this.fixture.WaitForSuccessAsync(mergeId))["into"].ToString();
+            CollectionAssert.AreEquivalent(new[] { mergedId }, Ids(await this.fixture.ReadTopologyAsync()));
+
+            observer.Clear();
+            IReadOnlyList<FeedRange> mergedRanges = await container.GetFeedRangesAsync(this.fixture.CancellationToken);
+            ObservedRequest[] mergeRefresh = observer.PartitionKeyRangeReads().ToArray();
+            Assert.AreEqual(1, mergedRanges.Count);
+            Assert.AreEqual("[\"\",\"FF\")", Describe(mergedRanges));
+            Assert.IsTrue(mergeRefresh.Length >= 2, "The refresh must drain the feed to a 304.");
+            Assert.AreEqual(splitETag, mergeRefresh[0].Header("If-None-Match"),
+                "The post-merge refresh must resume from the previous feed etag rather than rebuild the map.");
+            Assert.AreEqual(HttpStatusCode.OK, mergeRefresh[0].Status);
+            Assert.AreEqual(HttpStatusCode.NotModified, mergeRefresh[mergeRefresh.Length - 1].Status);
+            JObject mergedRange = mergeRefresh
+                .Where(request => request.ResponseBody != null)
+                .SelectMany(request => (JArray)JObject.Parse(request.ResponseBody)["PartitionKeyRanges"])
+                .Cast<JObject>()
+                .Single(range => (string)range["id"] == mergedId);
+            Assert.AreEqual(string.Empty, (string)mergedRange["minInclusive"]);
+            Assert.AreEqual("FF", (string)mergedRange["maxExclusive"]);
+            string[] parents = mergedRange["parents"].Select(value => value.ToString()).ToArray();
+            foreach (string child in children)
+            {
+                CollectionAssert.Contains(parents, child);
+            }
+
+            this.TestContext.WriteLine(
+                $"pkranges etags: warm={warmETag}, split={splitETag}; merged {string.Join(",", children)} -> {mergedId} " +
+                $"(parents {string.Join(",", parents)}); refresh statuses {string.Join(",", mergeRefresh.Select(r => (int)r.Status))}.");
+
+            static string LastFeedETag(IReadOnlyList<ObservedRequest> reads)
+            {
+                Assert.IsTrue(reads.Count > 0, "The client must read the pkranges feed.");
+                ObservedRequest last = reads[reads.Count - 1];
+                Assert.AreEqual(HttpStatusCode.NotModified, last.Status);
+                Assert.IsFalse(string.IsNullOrEmpty(last.ResponseETag));
+                return last.ResponseETag;
+            }
+
+            static string Describe(IReadOnlyList<FeedRange> ranges)
+            {
+                Assert.AreEqual(1, ranges.Count);
+                JObject range = (JObject)JObject.Parse(ranges[0].ToJsonString())["Range"];
+                return $"[\"{(string)range["min"]}\",\"{(string)range["max"]}\")";
+            }
+        }
+
         private static string[] Ids(JArray ranges) => ranges.Select(range => (string)range["id"]).ToArray();
 
         private static FeedIterator<JObject> ReadShared(Container container, string continuation = null)
