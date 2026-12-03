@@ -30,6 +30,9 @@
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.DiagnosticsTests": {
         "GatewayCreateDiagnosticsJsonContainsGatewayStatistics": 1
       },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.SplitLockGatewayRetryTests": {
+        "RequestsInFlightDuringSplitSwappingSucceed": 1
+      },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedSplitTests": {
         "SplitDuringPullDrainFansOutWithParentContinuation": 1,
         "TokenTakenBeforeSplitResumesAfterSplitWithoutLossOrDuplicates": 1

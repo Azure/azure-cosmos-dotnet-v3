@@ -9,7 +9,11 @@ Use macOS/arm64 or Linux/amd64 with Git, rustup, a C compiler/linker, Python 3, 
 .NET 8 SDK and .NET 6 runtime. Keep host source and build output outside this checkout.
 
 The host is temporarily pinned to a commit on the `kushagraThapar/azure-sdk-for-rust`
-fork that fixes RID-addressed metadata routing and Gateway session scoping. Move the
+fork that fixes RID-addressed metadata routing and Gateway session scoping, and makes the
+Gateway 1.x endpoint absorb split/merge partition locks: it retries a locked partition
+internally (`account.gatewaySplitRetryBudgetMs`, default 30s; `0` surfaces the raw 410/1007)
+and returns 503/21003 when the budget runs out, while retired parent ranges still answer
+410/1002. Move the
 pin (here and in `templates/build-inmemory-emulator.yml`) back to
 `Azure/azure-sdk-for-rust` once that fix lands upstream.
 
@@ -18,7 +22,7 @@ source_dir=/absolute/path/cosmos-emulator-source
 target_dir=/absolute/path/cosmos-emulator-target
 git init "$source_dir"
 git -C "$source_dir" fetch --depth=1 https://github.com/kushagraThapar/azure-sdk-for-rust.git \
-  a7b9c26637e06b41fd16c22aead7ce646e8c489a
+  d33e32518a836add0b6145d0a794564adf9afecc
 git -C "$source_dir" checkout --detach FETCH_HEAD
 rustup toolchain install 1.95.0 --profile minimal
 ```
@@ -38,7 +42,7 @@ cp "$source_dir/eng/templates/config.toml.template" "$CARGO_HOME/config.toml"
 cargo +1.95.0 build --locked --release -p azure_data_cosmos_emulator \
   --manifest-path "$source_dir/Cargo.toml" --target-dir "$target_dir"
 export COSMOS_IN_MEMORY_EMULATOR_PATH="$target_dir/release/azure_data_cosmos_emulator"
-export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=a7b9c26637e06b41fd16c22aead7ce646e8c489a
+export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=d33e32518a836add0b6145d0a794564adf9afecc
 ```
 
 ## Run from the .NET repository root
