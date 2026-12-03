@@ -5,6 +5,7 @@
 namespace Microsoft.Azure.Cosmos.Tests.Query
 {
     using System;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
     using System.Collections.ObjectModel;
     using System.IO;
@@ -230,7 +231,8 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                     .ToList();
             }
 
-            List<SqlQueryResumeFilter> resumeFilters = new List<SqlQueryResumeFilter>();
+            // The stage queries ranges concurrently, so the recorder must be thread-safe.
+            ConcurrentQueue<SqlQueryResumeFilter> resumeFilters = new ConcurrentQueue<SqlQueryResumeFilter>();
             Mock<IMonadicDocumentContainer> backend = new Mock<IMonadicDocumentContainer>(MockBehavior.Strict);
             backend.Setup(value => value.MonadicQueryAsync(
                     It.IsAny<SqlQuerySpec>(), It.IsAny<FeedRangeState<QueryState>>(), It.IsAny<QueryExecutionOptions>(),
@@ -238,7 +240,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 .Returns<SqlQuerySpec, FeedRangeState<QueryState>, QueryExecutionOptions, ITrace, CancellationToken>(
                     (query, state, options, trace, cancellationToken) =>
                     {
-                        resumeFilters.Add(query.ResumeFilter);
+                        resumeFilters.Enqueue(query.ResumeFilter);
                         Range<string> requested = ((FeedRangeEpk)state.FeedRange).Range;
                         // Resume can coalesce adjacent ranges into one EPK span.
                         List<CosmosObject> partition = partitions
