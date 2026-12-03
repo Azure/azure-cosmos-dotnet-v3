@@ -62,42 +62,85 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [TestMethod]
-        public async Task ClientElapsedTimeIncludesRetryDelayAndEqualsRootDuration()
+        public async Task ClientReadItemRetryAfterThrottleIsCapturedInOperationTrace()
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
-            using ITrace trace = Cosmos.Tracing.Trace.GetRootTrace("ReadItem");
-            using RequestMessage request = new RequestMessage(HttpMethod.Get, "/dbs/db/colls/container/docs/item", trace)
-            {
-                OperationType = Documents.OperationType.Read,
-                ResourceType = Documents.ResourceType.Document,
-            };
-            int calls = 0;
-            RetryHandler handler = new RetryHandler(client)
-            {
-                InnerHandler = new TestHandler((message, cancellationToken) =>
+            List<ClientSideRequestStatisticsTraceDatum> attemptStatistics = new List<ClientSideRequestStatisticsTraceDatum>();
+            List<DateTime> attemptTimes = new List<DateTime>();
+            Mock<IStoreModelExtension> storeModel = new Mock<IStoreModelExtension>();
+            storeModel
+                .Setup(model => model.ProcessMessageAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<CancellationToken>()))
+                .Returns<DocumentServiceRequest, CancellationToken>((serviceRequest, cancellationToken) =>
                 {
-                    ResponseMessage response = new ResponseMessage(
-                        ++calls == 1 ? (HttpStatusCode)429 : HttpStatusCode.OK, message);
-                    response.Headers[HttpConstants.HttpHeaders.RetryAfterInMilliseconds] = "50";
-                    return Task.FromResult(response);
-                }),
-            };
-            using ResponseMessage result = await handler.SendAsync(request, CancellationToken.None);
-            trace.Dispose();
-            Assert.AreEqual(HttpStatusCode.OK, result.StatusCode);
-            Assert.AreEqual(2, calls);
-            Assert.IsTrue(result.Diagnostics.GetClientElapsedTime() >= TimeSpan.FromMilliseconds(50));
-            Assert.AreEqual(trace.Duration, result.Diagnostics.GetClientElapsedTime());
-            Assert.AreEqual(trace.StartTime, result.Diagnostics.GetStartTimeUtc());
-            Assert.AreSame(trace, ((CosmosTraceDiagnostics)result.Diagnostics).Value);
+                    attemptStatistics.Add((ClientSideRequestStatisticsTraceDatum)serviceRequest.RequestContext.ClientRequestStatistics);
+                    attemptTimes.Add(DateTime.UtcNow);
+                    StoreResponseNameValueCollection headers = new StoreResponseNameValueCollection();
+                    HttpStatusCode statusCode = HttpStatusCode.OK;
+                    if (attemptStatistics.Count == 1)
+                    {
+                        statusCode = (HttpStatusCode)429;
+                        headers[HttpConstants.HttpHeaders.RetryAfterInMilliseconds] = "50";
+                    }
+
+                    return Task.FromResult(new DocumentServiceResponse(
+                        new System.IO.MemoryStream(System.Text.Encoding.UTF8.GetBytes("{\"id\":\"item\",\"pk\":\"pk\"}")),
+                        headers,
+                        statusCode));
+                });
+            client.DocumentClient.StoreModel = storeModel.Object;
+
+            ItemResponse<object> response = await client.GetContainer("database", "container")
+                .ReadItemAsync<object>("item", new Cosmos.PartitionKey("pk"));
+
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual(2, attemptStatistics.Count);
+            Assert.IsTrue(attemptTimes[1] - attemptTimes[0] >= TimeSpan.FromMilliseconds(45));
+
+            ITrace root = ((CosmosTraceDiagnostics)response.Diagnostics).Value;
+            Assert.IsNull(root.Parent, "Diagnostics must expose the SDK-owned operation root.");
+            Assert.AreEqual("ReadItemAsync", root.Name);
+            Assert.IsTrue(response.Diagnostics.GetClientElapsedTime() >= TimeSpan.FromMilliseconds(50));
+            Assert.AreEqual(root.Duration, response.Diagnostics.GetClientElapsedTime());
+            Assert.AreEqual(root.StartTime, response.Diagnostics.GetStartTimeUtc());
+
+            ((Cosmos.Tracing.Trace)root).SetWalkingStateRecursively();
+            List<ITrace> transportTraces = Flatten(root)
+                .Where(trace => trace.Name.EndsWith(" Transport Request", StringComparison.Ordinal))
+                .OrderBy(trace => trace.StartTime)
+                .ToList();
+            Assert.AreEqual(2, transportTraces.Count, "Both the throttled and successful attempts must be in the operation trace.");
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                Assert.AreSame(attemptStatistics[attempt], transportTraces[attempt].Data["Client Side Request Stats"]);
+                Assert.IsTrue(transportTraces[attempt].StartTime >= root.StartTime);
+                Assert.IsTrue(transportTraces[attempt].StartTime + transportTraces[attempt].Duration <= root.StartTime + root.Duration);
+            }
+
+            Assert.IsTrue(
+                transportTraces[1].StartTime - (transportTraces[0].StartTime + transportTraces[0].Duration) >= TimeSpan.FromMilliseconds(45),
+                "The throttle retry delay must separate the two attempts.");
+        }
+
+        private static IEnumerable<ITrace> Flatten(ITrace trace)
+        {
+            yield return trace;
+            foreach (ITrace child in trace.Children)
+            {
+                foreach (ITrace descendant in Flatten(child))
+                {
+                    yield return descendant;
+                }
+            }
         }
 
         [DataTestMethod]
-        [DataRow(true, ConnectionMode.Gateway)]
-        [DataRow(true, ConnectionMode.Direct)]
-        [DataRow(false, ConnectionMode.Gateway)]
-        [DataRow(false, ConnectionMode.Direct)]
-        public async Task OperationActivityGatedByDisableDistributedTracing(bool disabled, ConnectionMode mode)
+        [DataRow(true, ConnectionMode.Gateway, false)]
+        [DataRow(true, ConnectionMode.Direct, false)]
+        [DataRow(true, ConnectionMode.Gateway, true)]
+        [DataRow(true, ConnectionMode.Direct, true)]
+        [DataRow(false, ConnectionMode.Gateway, false)]
+        [DataRow(false, ConnectionMode.Direct, false)]
+        public async Task OperationActivityGatedByDisableDistributedTracing(bool disabled, ConnectionMode mode, bool metricsEnabled)
         {
             List<Activity> activities = new List<Activity>();
             using ActivityListener listener = new ActivityListener
@@ -114,7 +157,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                     builder.WithConnectionModeGateway();
                 }
 
-                builder.WithClientTelemetryOptions(new CosmosClientTelemetryOptions { DisableDistributedTracing = disabled });
+                builder.WithClientTelemetryOptions(new CosmosClientTelemetryOptions { DisableDistributedTracing = disabled, IsClientMetricsEnabled = metricsEnabled });
                 builder.AddCustomHandlers(new TestHandler((request, cancellationToken) => TestHandler.ReturnSuccess()));
             });
             await client.GetContainer("database", "container").ReadItemAsync<object>("item", new Cosmos.PartitionKey("pk"));
