@@ -76,42 +76,4 @@ namespace CompatMatrix
             return (value?.Sum(character => (int)character) ?? 0) % 31 + 1;
         }
     }
-
-    internal sealed class MatrixEncryptor : Encryptor
-    {
-        private readonly CosmosEncryptor inner;
-
-        public MatrixEncryptor(DataEncryptionKeyProvider provider)
-        {
-            this.inner = new CosmosEncryptor(provider);
-        }
-
-        public override Task<byte[]> DecryptAsync(
-            byte[] cipherText,
-            string dataEncryptionKeyId,
-            string encryptionAlgorithm,
-            CancellationToken cancellationToken = default)
-        {
-            return this.inner.DecryptAsync(cipherText, dataEncryptionKeyId, encryptionAlgorithm, cancellationToken);
-        }
-
-        public override Task<byte[]> EncryptAsync(
-            byte[] plainText,
-            string dataEncryptionKeyId,
-            string encryptionAlgorithm,
-            CancellationToken cancellationToken = default)
-        {
-            return this.inner.EncryptAsync(plainText, dataEncryptionKeyId, encryptionAlgorithm, cancellationToken);
-        }
-
-#if COMPAT_CURRENT
-        public override Task<Microsoft.Azure.Cosmos.Encryption.Custom.DataEncryptionKey> GetEncryptionKeyAsync(
-            string dataEncryptionKeyId,
-            string encryptionAlgorithm,
-            CancellationToken cancellationToken = default)
-        {
-            return this.inner.GetEncryptionKeyAsync(dataEncryptionKeyId, encryptionAlgorithm, cancellationToken);
-        }
-#endif
-    }
 }
