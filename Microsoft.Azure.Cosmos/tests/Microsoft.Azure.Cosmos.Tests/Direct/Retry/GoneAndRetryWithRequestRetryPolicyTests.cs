@@ -19,6 +19,39 @@ namespace Microsoft.Azure.Documents
         private const int RetryWaitTimeMilliseconds = 2000;
 
         [TestMethod]
+        public async Task Gone410_BackoffProgression_AndDefaultBudget()
+        {
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> policy = new(false);
+            Assert.AreEqual(TimeSpan.FromSeconds(30), policy.ExecuteContext.RemainingTimeInMsOnClientRequest);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Read, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+            foreach (int seconds in new[] { 0, 1, 2, 4, 8, 15, 15 })
+            {
+                Assert.IsTrue(policy.TryHandleResponseSynchronously(
+                    request, null, new GoneException("gone"), out ShouldRetryResult result));
+                Assert.IsTrue(result.ShouldRetry);
+                Assert.AreEqual(TimeSpan.FromSeconds(seconds), result.BackoffTime);
+                Assert.IsTrue(policy.ExecuteContext.RemainingTimeInMsOnClientRequest <= TimeSpan.FromSeconds(30 - seconds));
+                Assert.IsTrue(policy.ExecuteContext.RemainingTimeInMsOnClientRequest > TimeSpan.Zero);
+            }
+
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> shortBudget = new(false, waitTimeInSecondsOverride: 1);
+            Assert.IsTrue(shortBudget.TryHandleResponseSynchronously(
+                request, null, new GoneException("gone"), out ShouldRetryResult first));
+            Assert.AreEqual(TimeSpan.Zero, first.BackoffTime);
+            await Task.Delay(100);
+            Assert.IsTrue(shortBudget.TryHandleResponseSynchronously(
+                request, null, new GoneException("gone"), out ShouldRetryResult bounded));
+            Assert.IsTrue(bounded.ShouldRetry);
+            Assert.IsTrue(bounded.BackoffTime > TimeSpan.Zero && bounded.BackoffTime < TimeSpan.FromSeconds(1),
+                "The next nominal one-second backoff must be clipped to the remaining budget.");
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            Assert.IsTrue(shortBudget.TryHandleResponseSynchronously(
+                request, null, new GoneException("gone"), out ShouldRetryResult exhausted));
+            Assert.IsFalse(exhausted.ShouldRetry);
+        }
+
+        [TestMethod]
         [DataRow(3, 2, true)]
         [DataRow(3, 1, false)]
         [DataRow(null, 2, false)]

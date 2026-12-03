@@ -1965,6 +1965,38 @@ namespace Microsoft.Azure.Documents
             return request;
         }
 
+        [DataTestMethod]
+        [DataRow((int)ReadMode.Strong)]
+        [DataRow((int)ReadMode.BoundedStaleness)]
+        public async Task ReadQuorum_NeverConverges_ThrowsGoneWithReadQuorumNotMet(int readMode)
+        {
+            using DocumentServiceRequest request = GetRequestEntity();
+            int calls = 0;
+            QuorumReader reader = GetQuorumReader((uri, _) =>
+            {
+                System.Threading.Interlocked.Increment(ref calls);
+                long lsn = 10 + int.Parse(uri.Segments.Last().TrimEnd('/').Substring(0, 1), CultureInfo.InvariantCulture);
+                return Task.FromResult(new StoreResponse
+                {
+                    Status = 200,
+                    Headers = new DictionaryNameValueCollection(new NameValueCollection
+                    {
+                        { WFConstants.BackendHeaders.LSN, lsn.ToString(CultureInfo.InvariantCulture) },
+                        { WFConstants.BackendHeaders.LocalLSN, lsn.ToString(CultureInfo.InvariantCulture) },
+                        { WFConstants.BackendHeaders.QuorumAckedLocalLSN, "100" },
+                        { WFConstants.BackendHeaders.GlobalCommittedLSN, "0" },
+                        { WFConstants.BackendHeaders.QuorumAckedLSN, "100" },
+                        { WFConstants.BackendHeaders.CurrentReplicaSetSize, "4" },
+                    })
+                });
+            });
+
+            GoneException exception = await Assert.ThrowsExceptionAsync<GoneException>(
+                () => reader.ReadStrongAsync(request, 3, (ReadMode)readMode));
+            Assert.AreEqual(SubStatusCodes.Server_ReadQuorumNotMet, exception.GetSubStatus());
+            Assert.IsTrue(calls >= 4, "The read must attempt quorum selection and primary fallback.");
+        }
+
         /// <summary>
         /// Get a store reader mock reading from 4 replicas.
         /// </summary>
