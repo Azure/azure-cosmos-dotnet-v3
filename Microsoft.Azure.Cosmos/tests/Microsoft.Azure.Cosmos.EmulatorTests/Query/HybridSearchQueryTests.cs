@@ -413,7 +413,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
 
                                     string[] expected = oracle.Cast<CosmosObject>()
                                         .OrderByDescending(row => Contribution(titleWeight, row["TitleScore"]) + Contribution(textWeight, row["TextScore"]))
-                                        .ThenBy(row => ((CosmosString)row["Rid"]).Value.ToString(), StringComparer.Ordinal)
+                                        .ThenByDescending(row => Documents.ResourceId.Parse(((CosmosString)row["Rid"]).Value).Document)
                                         .Skip(offsetLimit ? 1 : 0).Take(5).Select(row => row.ToString()).ToArray();
                                     CollectionAssert.AreEqual(expected, actual.Select(row => row.ToString()).ToArray());
                                 }

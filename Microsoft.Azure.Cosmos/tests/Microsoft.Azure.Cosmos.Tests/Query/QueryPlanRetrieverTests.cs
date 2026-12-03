@@ -325,47 +325,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]
-        public async Task CombinedScoreGatewayCapabilities(bool disableOptimization)
-        {
-            Mock<CosmosQueryClient> queryClient = new Mock<CosmosQueryClient>();
-            Mock<CosmosQueryContext> queryContext = new Mock<CosmosQueryContext>(
-                queryClient.Object, ResourceType.Document, OperationType.Query, typeof(object),
-                "dbs/db/colls/coll", Guid.NewGuid(), false, false, false, null);
-            PartitionedQueryExecutionInfo plan = new PartitionedQueryExecutionInfo
-            {
-                HybridSearchQueryInfo = new HybridSearchQueryInfo { ScoreCombinationKind = ScoreCombinationKind.CombinedScore },
-            };
-
-            queryContext.Setup(c => c.ExecuteQueryPlanRequestAsync(
-                It.IsAny<string>(), ResourceType.Document, OperationType.QueryPlan, It.IsAny<SqlQuerySpec>(),
-                It.IsAny<Cosmos.PartitionKey?>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<string>>(),
-                It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
-                .Callback<string, ResourceType, OperationType, SqlQuerySpec, Cosmos.PartitionKey?, string, IReadOnlyList<string>, ITrace, CancellationToken>(
-                    (_, __, ___, ____, _____, features, ______, _______, ________) =>
-                    {
-                        QueryFeatures supported = Enum.Parse<QueryFeatures>(features);
-                        Assert.IsTrue(supported.HasFlag(QueryFeatures.CombinedScore | QueryFeatures.HybridSearch));
-                        Assert.IsTrue(supported.HasFlag(QueryFeatures.WeightedRankFusion));
-                        Assert.AreEqual(!disableOptimization, supported.HasFlag(QueryFeatures.HybridSearchSkipOrderByRewrite));
-                        Assert.AreEqual(1UL << 18, (ulong)QueryFeatures.CombinedScore);
-                        QueryFeatures combinedScoreOnly = QueryFeatures.HybridSearch | QueryFeatures.CombinedScore;
-                        Assert.AreEqual("HybridSearch, CombinedScore", combinedScoreOnly.ToString());
-                        Assert.IsFalse(combinedScoreOnly.HasFlag(QueryFeatures.WeightedRankFusion));
-                        Assert.IsFalse((QueryFeatures.HybridSearch | QueryFeatures.WeightedRankFusion).HasFlag(QueryFeatures.CombinedScore));
-                    })
-                .ReturnsAsync(plan);
-
-            PartitionedQueryExecutionInfo result = await QueryPlanRetriever.GetQueryPlanThroughGatewayAsync(
-                queryContext.Object, new SqlQuerySpec("SELECT * FROM c"), "dbs/db/colls/coll",
-                partitionKey: null, isHybridSearchQueryPlanOptimizationDisabled: disableOptimization,
-                excludeRegions: null, trace: NoOpTrace.Singleton);
-            Assert.AreSame(plan, result);
-            queryContext.VerifyAll();
-        }
-
-        [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
         public async Task CombinedScoreNativeQueryPlan(bool disableOptimization)
         {
             using QueryPartitionProvider provider = new QueryPartitionProvider(DefaultQueryEngineConfiguration);

@@ -33,8 +33,8 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryPlan
             | QueryFeatures.CountIf
             | QueryFeatures.HybridSearch
             | QueryFeatures.WeightedRankFusion
-            | QueryFeatures.CombinedScore
-            | QueryFeatures.HybridSearchSkipOrderByRewrite;
+            | QueryFeatures.HybridSearchSkipOrderByRewrite
+            | QueryFeatures.CombinedScore;
 
         private static readonly QueryFeatures SupportedQueryFeaturesWithHybridSearchQueryPlanOptimizationDisabled =
             SupportedQueryFeatures & (~QueryFeatures.HybridSearchSkipOrderByRewrite);
