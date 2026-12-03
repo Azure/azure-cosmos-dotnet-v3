@@ -1,7 +1,7 @@
 # Shared by PR, nightly, and focused manually queued SDK pipelines.
 parameters:
   BuildConfiguration: Release
-  VmImage: ubuntu-24.04
+  PoolImage: ubuntu-24.04
 
 jobs:
 - job: InMemoryEmulatorTests
@@ -14,7 +14,9 @@ jobs:
       Reads:
         ScenarioGroup: Reads
   pool:
-    vmImage: ${{ parameters.VmImage }}
+    name: OneES-Linux
+    demands:
+    - ImageOverride -equals ${{ parameters.PoolImage }}
   variables:
     EmulatorSourceRevision: '13b9707cf9a73d274c6e2309321d4b0e92b52375'
     EmulatorRustVersion: '1.95.0'
