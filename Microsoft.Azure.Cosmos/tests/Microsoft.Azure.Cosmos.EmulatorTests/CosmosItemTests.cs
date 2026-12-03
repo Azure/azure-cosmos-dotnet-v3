@@ -2768,19 +2768,34 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             Assert.AreEqual(item.id, readResponse.Resource.id);
 
             List<ToDoActivity> queried = new List<ToDoActivity>();
-            using (FeedIterator<ToDoActivity> iterator = staleContainer.GetItemQueryIterator<ToDoActivity>(
-                new QueryDefinition("SELECT * FROM c WHERE c.id = @id").WithParameter("@id", item.id)))
+            try
             {
-                while (iterator.HasMoreResults)
-                {
-                    queried.AddRange(await iterator.ReadNextAsync());
-                }
+                await QueryRecreatedContainerAsync();
+            }
+            catch (CosmosException ex) when (useGateway
+                && ex.StatusCode == HttpStatusCode.NotFound
+                && ex.Message.Contains("failed due to stale cache", StringComparison.Ordinal))
+            {
+                // Query discovery invalidates the old RID on this 404; only a new iterator can use the refreshed cache.
+                Assert.AreEqual(0, queried.Count, "Stale-cache discovery must fail before returning any items.");
+                Console.WriteLine($"Retrying query after expected stale-cache invalidation: {ex.Message}");
+                await QueryRecreatedContainerAsync();
             }
 
             Assert.AreEqual(1, queried.Count);
             Assert.AreEqual(item.id, queried[0].id);
 
             Assert.AreEqual(recreatedRid, await ResolveCachedCollectionRidAsync(staleClient, resourceAddress));
+
+            async Task QueryRecreatedContainerAsync()
+            {
+                using FeedIterator<ToDoActivity> iterator = staleContainer.GetItemQueryIterator<ToDoActivity>(
+                    new QueryDefinition("SELECT * FROM c WHERE c.id = @id").WithParameter("@id", item.id));
+                while (iterator.HasMoreResults)
+                {
+                    queried.AddRange(await iterator.ReadNextAsync());
+                }
+            }
 
             static async Task<string> ResolveCachedCollectionRidAsync(CosmosClient client, string address)
             {

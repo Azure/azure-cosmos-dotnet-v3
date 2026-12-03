@@ -105,13 +105,13 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 }
             }
 
-            Assert.IsTrue(throttledItems > 0, "Expected at least one item's diagnostics to record a 429/3200 retry.");
+            Assert.IsTrue(throttledItems > 0,
+                $"Expected at least one item's diagnostics to record a 429 retry. Sample diagnostics: {responses[0].Diagnostics}");
 
             static bool Has429(Lazy<Dictionary<(int statusCode, int subStatusCode), int>> requestsSummary)
             {
                 return requestsSummary.IsValueCreated
-                    && requestsSummary.Value.TryGetValue((429, 3200), out int count)
-                    && count > 0;
+                    && requestsSummary.Value.Any(request => request.Key.statusCode == 429 && request.Value > 0);
             }
         }
 

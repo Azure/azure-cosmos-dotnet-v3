@@ -749,6 +749,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 SendingRequestEventArgs = (sender, e) =>
                 {
                     if (Volatile.Read(ref injectionEnabled) == 1
+                        && e.IsHttpRequest()
                         && e.HttpRequest.RequestUri.AbsolutePath.IndexOf("/pkranges", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         Interlocked.Increment(ref pkRangesRequestsAfterInjection);
