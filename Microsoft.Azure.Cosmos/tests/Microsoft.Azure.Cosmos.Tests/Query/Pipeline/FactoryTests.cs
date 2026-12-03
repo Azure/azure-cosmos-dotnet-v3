@@ -37,6 +37,86 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
         public TestContext TestContext { get; set; }
 
         [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task QueryPlanRouting_UsesInteropUnlessBypassed(bool bypass)
+        {
+            List<PartitionKeyRange> ranges = new List<PartitionKeyRange>
+            {
+                new PartitionKeyRange { Id = "0", MinInclusive = "", MaxExclusive = "A" },
+                new PartitionKeyRange { Id = "1", MinInclusive = "A", MaxExclusive = "FF" },
+            };
+            PartitionedQueryExecutionInfo plan = new PartitionedQueryExecutionInfo
+            {
+                QueryInfo = new QueryInfo(),
+                QueryRanges = new List<Range<string>> { new Range<string>("", "FF", true, false) },
+            };
+            Mock<CosmosQueryClient> client = new Mock<CosmosQueryClient>(MockBehavior.Strict);
+            client.Setup(value => value.BypassQueryParsing()).Returns(bypass);
+            client.SetupGet(value => value.HybridSearchStatisticsCacheFactory).Returns(HybridSearchStatisticsCacheFactory.Create(null, 0));
+            client.Setup(value => value.GetClientDisableOptimisticDirectExecutionAsync()).ReturnsAsync(false);
+            client.Setup(value => value.GetCachedContainerQueryPropertiesAsync(
+                    It.IsAny<string>(), It.IsAny<Cosmos.PartitionKey?>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ContainerQueryProperties("rid", null, null,
+                    new PartitionKeyDefinition { Paths = new Collection<string> { "/pk" }, Kind = PartitionKind.Hash },
+                    null, Cosmos.GeospatialType.Geography, false, Array.Empty<ISecondaryIndexMetadata>()));
+            client.Setup(value => value.GetTargetPartitionKeyRangesAsync(
+                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<Range<string>>>(), false, It.IsAny<ITrace>()))
+                .ReturnsAsync(ranges);
+            client.Setup(value => value.TryGetPartitionedQueryExecutionInfoAsync(
+                    It.IsAny<SqlQuerySpec>(), It.IsAny<ResourceType>(), It.IsAny<PartitionKeyDefinition>(),
+                    It.IsAny<Cosmos.VectorEmbeddingPolicy>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<bool>(),
+                    It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<bool>(),
+                    It.IsAny<Cosmos.GeospatialType>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(TryCatch<PartitionedQueryExecutionInfo>.FromResult(plan));
+            client.Setup(value => value.ExecuteQueryPlanRequestAsync(
+                    It.IsAny<string>(), It.IsAny<ResourceType>(), It.IsAny<OperationType>(), It.IsAny<SqlQuerySpec>(),
+                    It.IsAny<Cosmos.PartitionKey?>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<string>>(),
+                    It.IsAny<Guid>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(plan);
+            Mock<IMonadicDocumentContainer> source = new Mock<IMonadicDocumentContainer>(MockBehavior.Strict);
+            source.Setup(value => value.MonadicQueryAsync(
+                    It.IsAny<SqlQuerySpec>(), It.IsAny<FeedRangeState<QueryState>>(), It.IsAny<QueryExecutionOptions>(),
+                    It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .Returns<SqlQuerySpec, FeedRangeState<QueryState>, QueryExecutionOptions, ITrace, CancellationToken>(
+                    (query, state, options, trace, cancellationToken) => Task.FromResult(TryCatch<QueryPage>.FromResult(
+                        new QueryPage(new[] { CosmosString.Create(((FeedRangeEpk)state.FeedRange).Range.Min) },
+                            1, "plan-route", null, null, null, null, state: null, streaming: false))));
+            CosmosQueryExecutionContextFactory.InputParameters input = CosmosQueryExecutionContextFactory.InputParameters.Create(
+                new SqlQuerySpec("SELECT * FROM c"), initialUserContinuationToken: null, initialFeedRange: null,
+                maxConcurrency: 1, maxItemCount: 2, maxBufferedItemCount: 2, partitionKey: null, properties: null,
+                partitionedQueryExecutionInfo: null, returnResultsInDeterministicOrder: true,
+                enableOptimisticDirectExecution: false, isHybridSearchQueryPlanOptimizationDisabled: false,
+                enableDistributedQueryGatewayMode: false, fullTextScoreScope: FullTextScoreScope.Global, testInjections: null);
+            CosmosQueryContextCore context = new CosmosQueryContextCore(
+                client.Object, ResourceType.Document, OperationType.Query, typeof(object), "dbs/db/colls/coll",
+                Guid.NewGuid(), isContinuationExpected: true, allowNonValueAggregateQuery: true, useSystemPrefix: false);
+            List<CosmosElement> documents = new List<CosmosElement>();
+            await using (IQueryPipelineStage stage = CosmosQueryExecutionContextFactory.Create(
+                new DocumentContainer(source.Object), context, input, NoOpTrace.Singleton))
+            {
+                int pages = 0;
+                while (await stage.MoveNextAsync(NoOpTrace.Singleton, default))
+                {
+                    Assert.IsTrue(++pages <= 5, "Both ranges must complete without repeating pages.");
+                    stage.Current.ThrowIfFailed();
+                    documents.AddRange(stage.Current.Result.Documents);
+                }
+            }
+
+            Assert.AreEqual(2, documents.Count, "Both physical ranges must execute.");
+            client.Verify(value => value.TryGetPartitionedQueryExecutionInfoAsync(
+                It.IsAny<SqlQuerySpec>(), It.IsAny<ResourceType>(), It.IsAny<PartitionKeyDefinition>(),
+                It.IsAny<Cosmos.VectorEmbeddingPolicy>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<bool>(),
+                It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<bool>(),
+                It.IsAny<Cosmos.GeospatialType>(), It.IsAny<CancellationToken>()), bypass ? Times.Never() : Times.Once());
+            client.Verify(value => value.ExecuteQueryPlanRequestAsync(
+                It.IsAny<string>(), It.IsAny<ResourceType>(), It.IsAny<OperationType>(), It.IsAny<SqlQuerySpec>(),
+                It.IsAny<Cosmos.PartitionKey?>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<string>>(),
+                It.IsAny<Guid>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), bypass ? Times.Once() : Times.Never());
+        }
+
+        [DataTestMethod]
         [DataRow("HighHigh")]
         [DataRow("LowLow")]
         [DataRow("Mixed")]

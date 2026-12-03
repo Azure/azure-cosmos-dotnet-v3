@@ -10,6 +10,7 @@
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.Pagination;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.Take;
+    using Microsoft.Azure.Cosmos.Query.Core.Pipeline.Skip;
     using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using PageList = System.Collections.Generic.IReadOnlyList<System.Collections.Generic.IReadOnlyList<Microsoft.Azure.Cosmos.CosmosElements.CosmosElement>>;
@@ -17,6 +18,52 @@
     [TestClass]
     public sealed class TakeQueryPipelineStageTests
     {
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task ResumeFromContinuation_RespectsRemainingTake(bool top)
+        {
+            PageList pages = Enumerable.Range(0, 10)
+                .Select(page => (IReadOnlyList<CosmosElement>)Enumerable.Range(page * 2, 2)
+                    .Select(value => CosmosElement.Parse(value.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+                    .ToList())
+                .ToList();
+            int count = top ? 10 : 5;
+            List<CosmosElement> actual = new List<CosmosElement>();
+            CosmosElement state = null;
+            int resumes = 0;
+            do
+            {
+                TryCatch<IQueryPipelineStage> CreateSource(CosmosElement token) =>
+                    TryCatch<IQueryPipelineStage>.FromResult(MockQueryPipelineStage.Create(pages, token));
+                TryCatch<IQueryPipelineStage> CreateOffset(CosmosElement token) =>
+                    SkipQueryPipelineStage.MonadicCreate(3, token, CreateSource);
+                TryCatch<IQueryPipelineStage> created = top
+                    ? TakeQueryPipelineStage.MonadicCreateTopStage(count, state, CreateSource)
+                    : TakeQueryPipelineStage.MonadicCreateLimitStage(count, state, CreateOffset);
+                created.ThrowIfFailed();
+                await using (IQueryPipelineStage stage = created.Result)
+                {
+                    if (!await stage.MoveNextAsync(NoOpTrace.Singleton, CancellationToken.None))
+                    {
+                        state = null;
+                        break;
+                    }
+                    stage.Current.ThrowIfFailed();
+                    actual.AddRange(stage.Current.Result.Documents);
+                    state = stage.Current.Result.State?.Value;
+                }
+
+                Assert.IsTrue(++resumes <= 10, "Continuation must make progress.");
+            }
+            while (state != null);
+
+            Assert.IsTrue(resumes > 1, "The take budget must survive a recreated stage.");
+            CollectionAssert.AreEqual(
+                Enumerable.Range(top ? 0 : 3, count).Select(value => value.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray(),
+                actual.Select(value => value.ToString()).ToArray());
+        }
+
         [TestMethod]
         public async Task SanityTests()
         {
