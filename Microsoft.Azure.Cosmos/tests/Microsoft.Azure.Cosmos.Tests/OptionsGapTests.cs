@@ -205,14 +205,16 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [DataTestMethod]
-        [DataRow(null, true)]
-        [DataRow("0", false)]
-        [DataRow("-1", false)]
-        [DataRow("101", false)]
-        [DataRow("1", true)]
-        [DataRow("51", true)]
-        [DataRow("100", true)]
-        public void DirectModeBatchOperationCountValidatesServiceQuota(string value, bool valid)
+        [DataRow(null, 100)]
+        [DataRow("", 100)]
+        [DataRow("0", null)]
+        [DataRow("-1", null)]
+        [DataRow("101", null)]
+        [DataRow("1", 1)]
+        [DataRow("10", 10)]
+        [DataRow("51", 51)]
+        [DataRow("100", 100)]
+        public void DirectModeBatchOperationCountValidatesServiceQuota(string value, int? expected)
         {
             string variable = ConfigurationManager.MaxOperationsInDirectModeBatchRequest;
             string previous = Environment.GetEnvironmentVariable(variable);
@@ -220,18 +222,15 @@ namespace Microsoft.Azure.Cosmos.Tests
             {
                 Environment.SetEnvironmentVariable(variable, value);
                 ConfigurationManager.ResetMaxOperationsInDirectModeBatchRequestCacheForTesting();
-                if (valid)
+                if (expected.HasValue)
                 {
-                    int expected = value == null
-                        ? Documents.Constants.MaxOperationsInDirectModeBatchRequest
-                        : int.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
-                    Assert.AreEqual(expected, ConfigurationManager.GetMaxOperationsInDirectModeBatchRequest());
+                    Assert.AreEqual(expected.Value, ConfigurationManager.GetMaxOperationsInDirectModeBatchRequest());
                 }
                 else
                 {
                     ArgumentException exception = Assert.ThrowsException<ArgumentException>(
                         () => ConfigurationManager.GetMaxOperationsInDirectModeBatchRequest());
-                    StringAssert.Contains(exception.Message, $"between 1 and {Documents.Constants.MaxOperationsInDirectModeBatchRequest}");
+                    StringAssert.Contains(exception.Message, "between 1 and 100");
                 }
             }
             finally
