@@ -12,7 +12,9 @@ namespace Microsoft.Azure.Cosmos.Tests
     using System.Net;
     using System.Threading;
     using System.Threading.Tasks;
+    using Microsoft.Azure.Cosmos.Fluent;
     using Microsoft.Azure.Cosmos.Query.Core.QueryClient;
+    using Microsoft.Azure.Cosmos.Routing;
     using Microsoft.Azure.Cosmos.Telemetry;
     using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
@@ -24,6 +26,75 @@ namespace Microsoft.Azure.Cosmos.Tests
     [TestClass]
     public class CosmosItemUnitTests
     {
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task CreateItem_PkMismatch_RefreshesAndRetriesOnce(bool alwaysMismatch)
+        {
+            PkMismatchDocumentClient documentClient = new PkMismatchDocumentClient();
+            using CosmosClient client = new CosmosClientBuilder("http://localhost", MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey)
+                .Build(documentClient);
+            List<string> keys = new List<string>();
+            var item = new { id = "id", field1 = "v1", field2 = "v2" };
+            client.RequestHandler.InnerHandler = new TestHandler((request, token) =>
+            {
+                keys.Add(request.Headers.PartitionKey);
+                bool mismatch = keys.Count == 1 || alwaysMismatch;
+                ResponseMessage response = new ResponseMessage(
+                    mismatch ? HttpStatusCode.BadRequest : HttpStatusCode.Created, request)
+                {
+                    Content = MockCosmosUtil.Serializer.ToStream(item)
+                };
+                response.Headers.SubStatusCode = mismatch ? SubStatusCodes.PartitionKeyMismatch : SubStatusCodes.Unknown;
+                return Task.FromResult(response);
+            });
+            Container container = client.GetContainer("db", "c");
+            if (alwaysMismatch)
+            {
+                CosmosException exception = await Assert.ThrowsExceptionAsync<CosmosException>(() => container.CreateItemAsync(item));
+                Assert.AreEqual(HttpStatusCode.BadRequest, exception.StatusCode);
+                Assert.AreEqual(1001, exception.SubStatusCode);
+            }
+            else
+            {
+                ItemResponse<object> response = await container.CreateItemAsync<object>(item);
+                Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+            }
+
+            CollectionAssert.AreEqual(new[] { "[\"v1\"]", "[\"v2\"]" }, keys);
+            Assert.AreEqual(2, documentClient.CollectionCache.ReadCount, "Initial metadata read plus one refresh.");
+        }
+
+        private sealed class PkMismatchDocumentClient : MockDocumentClient
+        {
+            public PkMismatchCollectionCache CollectionCache { get; } = new PkMismatchCollectionCache();
+
+            internal override Task<ClientCollectionCache> GetCollectionCacheAsync(ITrace trace)
+            {
+                return Task.FromResult<ClientCollectionCache>(this.CollectionCache);
+            }
+        }
+
+        private sealed class PkMismatchCollectionCache : ClientCollectionCache
+        {
+            public PkMismatchCollectionCache()
+                : base(null, Mock.Of<IStoreModel>(), null, null, null, false)
+            {
+            }
+
+            public int ReadCount { get; private set; }
+
+            protected override Task<ContainerProperties> GetByNameAsync(
+                string apiVersion, string resourceAddress, ITrace trace,
+                IClientSideRequestStatistics statistics, CancellationToken cancellationToken)
+            {
+                this.ReadCount++;
+                ContainerProperties properties = ContainerProperties.CreateWithResourceId("testRid");
+                properties.PartitionKey.Paths = new Collection<string> { this.ReadCount == 1 ? "/field1" : "/field2" };
+                return Task.FromResult(properties);
+            }
+        }
+
         [TestMethod]
         [DataRow(false, true, false, DisplayName = "Test scenario with CosmosJsonDotNetSerializer when binary encoding is disabled at client level and enabled in container level.")]
         [DataRow(true, true, false, DisplayName = "Test scenario with CosmosJsonDotNetSerializer when binary encoding is enabled at client level and enabled in container level.")]

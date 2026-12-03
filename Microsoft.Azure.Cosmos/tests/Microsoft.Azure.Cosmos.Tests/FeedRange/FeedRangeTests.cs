@@ -24,6 +24,39 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
     public class FeedRangeTests
     {
         [TestMethod]
+        public void FeedRange_GoldenJsonStrings()
+        {
+            FeedRangeInternal[] ranges =
+            {
+                new FeedRangeEpk(new Documents.Routing.Range<string>("AA", "BB", true, false)),
+                new FeedRangePartitionKey(new PartitionKey("test")),
+                new FeedRangePartitionKeyRange("5")
+            };
+            string[] json =
+            {
+                "{\"Range\":{\"min\":\"AA\",\"max\":\"BB\"}}",
+                "{\"PK\":\"[\\\"test\\\"]\"}",
+                "{\"PKRangeId\":\"5\"}"
+            };
+
+            for (int i = 0; i < ranges.Length; i++)
+            {
+                Assert.AreEqual(json[i], ranges[i].ToJsonString());
+                Cosmos.FeedRange parsed = Cosmos.FeedRange.FromJsonString(json[i]);
+                Assert.AreEqual(ranges[i].GetType(), parsed.GetType());
+                Assert.AreEqual(json[i], parsed.ToJsonString());
+            }
+
+            FeedRangeEpk epk = (FeedRangeEpk)Cosmos.FeedRange.FromJsonString(json[0]);
+            Assert.AreEqual("AA", epk.Range.Min);
+            Assert.AreEqual("BB", epk.Range.Max);
+            Assert.IsTrue(epk.Range.IsMinInclusive);
+            Assert.IsFalse(epk.Range.IsMaxInclusive);
+            Assert.AreEqual(new PartitionKey("test"), ((FeedRangePartitionKey)Cosmos.FeedRange.FromJsonString(json[1])).PartitionKey);
+            Assert.AreEqual("5", ((FeedRangePartitionKeyRange)Cosmos.FeedRange.FromJsonString(json[2])).PartitionKeyRangeId);
+        }
+
+        [TestMethod]
         public void FeedRangeEPK_Range()
         {
             Documents.Routing.Range<string> range = new Documents.Routing.Range<string>("AA", "BB", true, false);

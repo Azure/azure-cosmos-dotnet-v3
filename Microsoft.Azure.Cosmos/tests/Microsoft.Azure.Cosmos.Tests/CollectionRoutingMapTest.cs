@@ -17,6 +17,50 @@ namespace Microsoft.Azure.Cosmos.Tests
     public class CollectionRoutingMapTest
     {
         [TestMethod]
+        public void TryCombine_MergeAndSplit_ResultingRangesAndGoneSet()
+        {
+            CollectionRoutingMap original = CollectionRoutingMap.TryCreateCompleteRoutingMap(
+                new[]
+                {
+                    Tuple.Create(new PartitionKeyRange { Id = "0", MinInclusive = "", MaxExclusive = "80" }, (ServiceIdentity)null),
+                    Tuple.Create(new PartitionKeyRange { Id = "1", MinInclusive = "80", MaxExclusive = "FF" }, (ServiceIdentity)null)
+                },
+                string.Empty,
+                false);
+
+            CollectionRoutingMap merged = original.TryCombine(new[]
+            {
+                Tuple.Create(new PartitionKeyRange
+                {
+                    Id = "2", MinInclusive = "", MaxExclusive = "FF", Parents = new Collection<string> { "0", "1" }
+                }, (ServiceIdentity)null)
+            }, string.Empty, false);
+            Assert.IsNotNull(merged);
+            CollectionAssert.AreEqual(new[] { "2" }, merged.OrderedPartitionKeyRanges.Select(range => range.Id).ToArray());
+            Assert.AreEqual("", merged.OrderedPartitionKeyRanges[0].MinInclusive);
+            Assert.AreEqual("FF", merged.OrderedPartitionKeyRanges[0].MaxExclusive);
+            Assert.IsTrue(merged.IsGone("0"));
+            Assert.IsTrue(merged.IsGone("1"));
+            Assert.IsFalse(merged.IsGone("2"));
+
+            CollectionRoutingMap split = original.TryCombine(new[]
+            {
+                Tuple.Create(new PartitionKeyRange
+                {
+                    Id = "4", MinInclusive = "40", MaxExclusive = "80", Parents = new Collection<string> { "0" }
+                }, (ServiceIdentity)null),
+                Tuple.Create(new PartitionKeyRange
+                {
+                    Id = "3", MinInclusive = "", MaxExclusive = "40", Parents = new Collection<string> { "0" }
+                }, (ServiceIdentity)null)
+            }, string.Empty, false);
+            Assert.IsNotNull(split);
+            CollectionAssert.AreEqual(new[] { "3", "4", "1" }, split.OrderedPartitionKeyRanges.Select(range => range.Id).ToArray());
+            Assert.IsTrue(split.IsGone("0"));
+            Assert.IsFalse(original.IsGone("0"));
+        }
+
+        [TestMethod]
         public void TestCollectionRoutingMap()
         {
             ServiceIdentity serviceIdentity0 = new ServiceIdentity("1", new Uri("http://1"), false);
