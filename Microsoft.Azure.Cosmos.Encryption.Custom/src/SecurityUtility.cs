@@ -6,6 +6,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 {
     using System;
     using System.Diagnostics;
+#if !NET8_0_OR_GREATER
+    using System.Runtime.CompilerServices;
+#endif
     using System.Security.Cryptography;
     using System.Text;
 
@@ -71,6 +74,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// <param name="buffer2Index">index in second buffer</param>
         /// <param name="lengthToCompare">length to compare</param>
         /// <returns>returns true if both the arrays have the same byte values else returns false</returns>
+#if !NET8_0_OR_GREATER
+        // Prevent inlining from bypassing the fallback's optimization guard.
+        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+#endif
         internal static bool CompareBytes(byte[] buffer1, byte[] buffer2, int buffer2Index, int lengthToCompare)
         {
             if (buffer1 == null || buffer2 == null)
