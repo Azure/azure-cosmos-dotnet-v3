@@ -409,7 +409,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 cache.Verify(c => c.RefreshCollectionAsync(
                     HttpConstants.Versions.CurrentVersion, path, It.IsAny<string>(), It.IsAny<ITrace>(),
                     It.IsAny<IClientSideRequestStatistics>(), It.IsAny<CancellationToken>()),
-                    Times.Once());
+                    perOperation && container == "secondContainer" ? Times.Never() : Times.Once());
             }
         }
 
@@ -851,20 +851,24 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         }
 
         [DataTestMethod]
-        [DataRow(false, "participants", false)]
-        [DataRow(true, "participants", false)]
-        [DataRow(false, "participants", true)]
-        [DataRow(true, "participants", true)]
-        [DataRow(false, "envelope", false)]
-        [DataRow(true, "envelope", false)]
-        [DataRow(false, "envelope", true)]
-        [DataRow(true, "envelope", true)]
-        [DataRow(false, "invalidIndices", false)]
-        [DataRow(true, "invalidIndices", false)]
-        [DataRow(false, "invalidIndices", true)]
-        [DataRow(true, "invalidIndices", true)]
-        public async Task ExecuteTransactionAsync_MetadataRefresh_PrioritizesIdentifiedStaleContainers(
-            bool readOnly, string responseKind, bool unrelatedRefreshFails)
+        [DataRow(false, "participants", false, false)]
+        [DataRow(true, "participants", false, false)]
+        [DataRow(false, "participants", true, false)]
+        [DataRow(true, "participants", true, false)]
+        [DataRow(false, "participants", true, true)]
+        [DataRow(true, "participants", true, true)]
+        [DataRow(false, "envelopeWithParticipants", false, false)]
+        [DataRow(true, "envelopeWithParticipants", false, false)]
+        [DataRow(false, "envelope", false, false)]
+        [DataRow(true, "envelope", false, false)]
+        [DataRow(false, "envelope", true, false)]
+        [DataRow(true, "envelope", true, false)]
+        [DataRow(false, "invalidIndices", false, false)]
+        [DataRow(true, "invalidIndices", false, false)]
+        [DataRow(false, "invalidIndices", true, false)]
+        [DataRow(true, "invalidIndices", true, false)]
+        public async Task ExecuteTransactionAsync_MetadataRefresh_RefreshesOnlyIdentifiedStaleContainers(
+            bool readOnly, string responseKind, bool unrelatedRefreshFails, bool unchangedRids)
         {
             Mock<CosmosClientContext> context = this.CreateMockClientContext();
             using MockDocumentClient documentClient = CreateCollectionCacheDocumentClient();
@@ -882,7 +886,8 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             }
 
             List<string> refreshOrder = new List<string>();
-            string replacementRid = ResourceId.NewDocumentCollectionId(42, 130).DocumentCollectionId.ToString();
+            string replacementRid = unchangedRids ? TestCollectionResourceId
+                : ResourceId.NewDocumentCollectionId(42, 130).DocumentCollectionId.ToString();
             SetupCollectionRefresh(cache, (path, _) =>
             {
                 refreshOrder.Add(path);
@@ -929,14 +934,15 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
 
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 operations, context.Object, readOnly ? OperationType.Read : OperationType.CommitDistributedTransaction,
-                TimeSpan.Zero);
+                TimeSpan.Zero, maxIsRetriableRetryCount: 0);
             using DistributedTransactionResponse response = await committer.ExecuteTransactionAsync(
                 NoOpTrace.Singleton, CancellationToken.None);
 
-            string[] expectedContainers = responseKind == "participants"
-                ? new[] { "staleFirst", "staleSecond", "unrelated", "unrelatedSecond" }
+            bool identifiedParticipants = responseKind == "participants" || responseKind == "envelopeWithParticipants";
+            string[] expectedContainers = identifiedParticipants
+                ? new[] { "staleFirst", "staleSecond" }
                 : new[] { "unrelated", "staleFirst", "unrelatedSecond", "staleSecond" };
-            if (unrelatedRefreshFails)
+            if (unrelatedRefreshFails && !identifiedParticipants)
             {
                 expectedContainers = expectedContainers.Take(Array.IndexOf(expectedContainers, "unrelated") + 1).ToArray();
             }

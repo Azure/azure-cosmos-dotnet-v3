@@ -85,14 +85,14 @@ namespace Microsoft.Azure.Cosmos
             Func<string, string, Task<ContainerProperties>> getContainerProperties,
             Action<DistributedTransactionOperation, string, string> processOperation,
             CancellationToken cancellationToken,
-            ISet<string> priorityCollectionPaths = null)
+            ISet<string> collectionPathsToRefresh = null)
         {
             IEnumerable<IGrouping<string, DistributedTransactionOperation>> groupedOperations = operations
                 .GroupBy(op => DistributedTransactionConstants.GetCollectionFullName(op.Database, op.Container));
 
-            if (priorityCollectionPaths != null && priorityCollectionPaths.Count > 0)
+            if (collectionPathsToRefresh != null && collectionPathsToRefresh.Count > 0)
             {
-                groupedOperations = groupedOperations.OrderByDescending(group => priorityCollectionPaths.Contains(group.Key));
+                groupedOperations = groupedOperations.Where(group => collectionPathsToRefresh.Contains(group.Key));
             }
 
             foreach (IGrouping<string, DistributedTransactionOperation> group in groupedOperations)
