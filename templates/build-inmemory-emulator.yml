@@ -16,7 +16,7 @@ jobs:
   pool:
     vmImage: ${{ parameters.VmImage }}
   variables:
-    EmulatorSourceRevision: 'd33e32518a836add0b6145d0a794564adf9afecc'
+    EmulatorSourceRevision: 'f6ffd1afe6dd0911e33d61fa4c6b80e7120b7eba'
     EmulatorRustVersion: '1.95.0'
     EmulatorCargoHome: '$(Agent.TempDirectory)/cosmos-emulator-cargo'
     EmulatorTarget: '$(Agent.TempDirectory)/cosmos-emulator-target'
