@@ -4,7 +4,7 @@ parameters:
 - name: BuildConfiguration
   type: string
   default: 'Release'
-- name: VmImage
+- name: PoolImage
   type: string
   default: 'ubuntu-22.04'
 # Account connection string (AccountEndpoint=...;AccountKey=...;) for the live job.
@@ -46,7 +46,9 @@ jobs:
   displayName: Linux native query planning
   timeoutInMinutes: 120
   pool:
-    vmImage: ${{ parameters.VmImage }}
+    name: OneES-Linux
+    demands:
+    - ImageOverride -equals ${{ parameters.PoolImage }}
   strategy:
     matrix:
       Ubuntu2204_x64:
@@ -94,7 +96,7 @@ jobs:
       results="$AGENT_TEMPDIRECTORY/LinuxQueryPlanInterop-$QPIARCH"
       mkdir -p "$results"
       if [ "$QPIARCH" = "arm64" ]; then
-        # Run ARM64 binaries on the hosted x64 agent.
+        # Run ARM64 binaries on the OneES-Linux x64 agent.
         sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-user-static binfmt-support > /dev/null
         # The test assembly requires the .NET 6 runtime.
@@ -152,7 +154,9 @@ jobs:
     displayName: Linux native library load in .NET images
     timeoutInMinutes: 45
     pool:
-      vmImage: ${{ parameters.VmImage }}
+      name: OneES-Linux
+      demands:
+      - ImageOverride -equals ${{ parameters.PoolImage }}
     strategy:
       matrix:
         UbuntuJammy_x64:
@@ -261,7 +265,9 @@ jobs:
   timeoutInMinutes: 60
   condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
   pool:
-    vmImage: ${{ parameters.VmImage }}
+    name: OneES-Linux
+    demands:
+    - ImageOverride -equals ${{ parameters.PoolImage }}
   variables:
     AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX: 'true'
     AZURE_COSMOS_BYPASS_QUERY_PARSING: 'false'

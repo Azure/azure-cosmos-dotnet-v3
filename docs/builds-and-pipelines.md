@@ -25,7 +25,7 @@ how to add to or troubleshoot them, and the conventions to follow.
 
 | Concept | Detail |
 | --- | --- |
-| **Agent pool** | Almost every job runs on the **`OneES`** 1ES-managed pool (Windows). A few opt into other images via `demands: ImageOverride -equals <image>` (e.g. `dotnet-ubuntu-latest` for the CTL Docker build) or a hosted `VmImage` (macOS/Linux in the cron pipeline). |
+| **Agent pool** | Windows jobs run on the **`OneES`** 1ES-managed pool. Linux query-planning jobs run on **`OneES-Linux`**, pinned to its `ubuntu-22.04` image alias via `demands: ImageOverride -equals <image>`. The PR pipeline also defaults to `OneES-Linux`; jobs with an explicit pool keep that pool. The CTL Docker build still selects `dotnet-ubuntu-latest` from `OneES`. |
 | **.NET versions** | Jobs install **.NET 6.0 runtime + .NET 8.0 SDK** via `UseDotNet@2`. `build-internal.yml` also installs the **.NET 9.0 SDK**. Test projects target `net6.0`. |
 | **Build flags** | Compile-time feature flags gate different SDK surfaces: `IsPreview=true` (the `-preview` package), `INTERNAL` / friend-assembly + dogfood surface (`build-internal.yml`), `SdkProjectRef` / `OSSProjectRef` (source vs NuGet references for the encryption/benchmark parity builds). Versions and constants are centralized in [`Directory.Build.props`](../Directory.Build.props) — do **not** change them casually. |
 | **Emulator** | Windows integration tests need the Cosmos DB emulator, installed/started by [`templates/emulator-setup.yml`](../templates/emulator-setup.yml) (see [Emulator setup](#emulator-setup-emulator-setupyml)). |
@@ -64,6 +64,7 @@ The gate every PR to `main` / `releases/*` must pass. It excludes doc-only chang
 
 | Template | What it verifies |
 | --- | --- |
+| [`build-linux-queryplaninterop.yml`](../templates/build-linux-queryplaninterop.yml) | Linux native query planning (x64 + emulated ARM64), native loading in runtime images, and live-account regressions on `OneES-Linux`. Requires Docker access, passwordless sudo for QEMU/binfmt installation, and PowerShell (`pwsh`); .NET is installed by `UseDotNet@2`. |
 | [`static-tools.yml`](../templates/static-tools.yml) | Builds with the PREVIEW flag; runs security/compliance scanners (most currently gated off — see the template). |
 | [`nuget-pack.yml`](../templates/nuget-pack.yml) | The SDK still packs into a valid NuGet package (`ReleasePackage: false` here — no publish). |
 | [`build-ctl.yml`](../templates/build-ctl.yml) | The [CTL runner](../Microsoft.Azure.Cosmos.Samples/Tools/CTL) builds. |

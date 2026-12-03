@@ -14,6 +14,9 @@ pr:
     - 'docs/**/*'
     - 'Microsoft.Azure.Cosmos/contracts/**/*'
 
+pool:
+  name: OneES-Linux
+
 variables:
   DebugArguments: ' --filter "TestCategory!=Flaky & TestCategory!=Quarantine & TestCategory!=Functional & TestCategory!=Ignore" --verbosity normal '
   ReleaseArguments: ' --filter "TestCategory!=Quarantine & TestCategory!=Ignore" --verbosity normal '
