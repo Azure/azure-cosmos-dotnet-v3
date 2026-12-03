@@ -17,6 +17,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
     using Microsoft.Azure.Cosmos.Pagination;
     using Microsoft.Azure.Cosmos.Query;
     using Microsoft.Azure.Cosmos.Query.Core;
+    using Microsoft.Azure.Cosmos.Query.Core.Exceptions;
     using Microsoft.Azure.Cosmos.Query.Core.ExecutionContext;
     using Microsoft.Azure.Cosmos.Query.Core.Monads;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline;
@@ -117,6 +118,98 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         }
 
         [TestMethod]
+        public async Task ParallelResume_AfterTokenRangesSplit_ReturnsRemainingDocumentsExactlyOnce()
+        {
+            const int documentCount = 200;
+            List<CosmosObject> inserted = Enumerable.Range(0, documentCount)
+                .Select(id => CosmosObject.Parse($"{{\"id\":\"{id}\",\"pk\":{id}}}")).ToList();
+            DocumentContainer container = await FullPipelineTests.CreateDocumentContainerAsync(inserted, numSplits: 1);
+
+            async Task<IQueryPipelineStage> CreateAsync(CosmosElement continuation)
+            {
+                TryCatch<IQueryPipelineStage> created = Cosmos.Query.Core.Pipeline.CrossPartition.Parallel.ParallelCrossPartitionQueryPipelineStage.MonadicCreate(
+                    documentContainer: container,
+                    sqlQuerySpec: new SqlQuerySpec("SELECT * FROM c"),
+                    targetRanges: await container.GetFeedRangesAsync(NoOpTrace.Singleton, default),
+                    queryPaginationOptions: new QueryExecutionOptions(pageSizeHint: 7),
+                    partitionKey: null,
+                    containerQueryProperties: new ContainerQueryProperties(),
+                    maxConcurrency: 10,
+                    prefetchPolicy: PrefetchPolicy.PrefetchSinglePage,
+                    continuationToken: continuation);
+                Assert.IsTrue(created.Succeeded, created.Failed ? created.Exception.ToString() : null);
+                return created.Result;
+            }
+
+            List<string> ids = new List<string>();
+            CosmosElement continuation = null;
+            int pages = 0;
+            do
+            {
+                IQueryPipelineStage stage = await CreateAsync(continuation);
+                Assert.IsTrue(await stage.MoveNextAsync(NoOpTrace.Singleton, default));
+                QueryPage page = stage.Current.Result;
+                ids.AddRange(page.Documents.Select(document => ((CosmosString)((CosmosObject)document)["id"]).Value.ToString()));
+                continuation = page.State?.Value;
+
+                if (continuation != null && pages < 3)
+                {
+                    // Every range named by the continuation (including its target) is split before resuming,
+                    // so the token's EPK ranges no longer exist in the current topology.
+                    foreach (FeedRangeEpk range in await container.GetFeedRangesAsync(NoOpTrace.Singleton, default))
+                    {
+                        await container.SplitAsync(range, default);
+                    }
+
+                    await container.RefreshProviderAsync(NoOpTrace.Singleton, default);
+                }
+
+                Assert.IsTrue(++pages < 1000);
+            }
+            while (continuation != null);
+
+            Assert.IsTrue((await container.GetFeedRangesAsync(NoOpTrace.Singleton, default)).Count >= 16);
+            CollectionAssert.AreEquivalent(
+                Enumerable.Range(0, documentCount).Select(id => id.ToString()).ToList(),
+                ids,
+                "Every document must be returned exactly once across resumptions that straddle splits.");
+        }
+
+        [TestMethod]
+        public async Task ParallelResume_TokenRangeNotResolvableInTopology_FailsWith400()
+        {
+            DocumentContainer container = await FullPipelineTests.CreateDocumentContainerAsync(
+                Enumerable.Range(0, 20).Select(id => CosmosObject.Parse($"{{\"id\":\"{id}\",\"pk\":{id}}}")).ToList(),
+                numSplits: 2);
+            List<FeedRangeEpk> ranges = (await container.GetFeedRangesAsync(NoOpTrace.Singleton, default))
+                .OrderBy(range => range.Range.Min).ToList();
+            Assert.IsTrue(ranges.Count >= 3);
+
+            // The continuation targets a range that no current query range covers.
+            CosmosElement continuation = CosmosArray.Create(new List<CosmosElement>
+            {
+                Cosmos.Query.Core.Pipeline.CrossPartition.Parallel.ParallelContinuationToken.ToCosmosElement(
+                    new Cosmos.Query.Core.Pipeline.CrossPartition.Parallel.ParallelContinuationToken("0", ranges[1].Range)),
+            });
+
+            TryCatch<IQueryPipelineStage> created = Cosmos.Query.Core.Pipeline.CrossPartition.Parallel.ParallelCrossPartitionQueryPipelineStage.MonadicCreate(
+                documentContainer: container,
+                sqlQuerySpec: new SqlQuerySpec("SELECT * FROM c"),
+                targetRanges: new List<FeedRangeEpk> { ranges[0], ranges[2] },
+                queryPaginationOptions: new QueryExecutionOptions(pageSizeHint: 7),
+                partitionKey: null,
+                containerQueryProperties: new ContainerQueryProperties(),
+                maxConcurrency: 10,
+                prefetchPolicy: PrefetchPolicy.PrefetchSinglePage,
+                continuationToken: continuation);
+
+            Assert.IsTrue(created.Failed, "An unresolvable continuation must not silently resume on other ranges.");
+            Assert.IsInstanceOfType(created.InnerMostException, typeof(MalformedContinuationTokenException));
+            Assert.IsTrue(ExceptionToCosmosException.TryCreateFromException(created.InnerMostException, NoOpTrace.Singleton, out CosmosException cosmosException));
+            Assert.AreEqual(HttpStatusCode.BadRequest, cosmosException.StatusCode);
+        }
+
+        [TestMethod]
         public async Task OrderByTies_ResumeEveryPageWithoutSkippingOrRepeating()
         {
             string[] bounds = { "", "40", "80", "C0", "FF" };
@@ -137,6 +230,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                     .ToList();
             }
 
+            List<SqlQueryResumeFilter> resumeFilters = new List<SqlQueryResumeFilter>();
             Mock<IMonadicDocumentContainer> backend = new Mock<IMonadicDocumentContainer>(MockBehavior.Strict);
             backend.Setup(value => value.MonadicQueryAsync(
                     It.IsAny<SqlQuerySpec>(), It.IsAny<FeedRangeState<QueryState>>(), It.IsAny<QueryExecutionOptions>(),
@@ -144,6 +238,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 .Returns<SqlQuerySpec, FeedRangeState<QueryState>, QueryExecutionOptions, ITrace, CancellationToken>(
                     (query, state, options, trace, cancellationToken) =>
                     {
+                        resumeFilters.Add(query.ResumeFilter);
                         Range<string> requested = ((FeedRangeEpk)state.FeedRange).Range;
                         // Resume can coalesce adjacent ranges into one EPK span.
                         List<CosmosObject> partition = partitions
@@ -187,8 +282,11 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             List<CosmosObject> actual = new List<CosmosObject>();
             CosmosElement continuation = null;
             int resumptions = 0;
+            CosmosObject lastEmittedBeforeResume = null;
             do
             {
+                int filtersBeforeResume = resumeFilters.Count;
+                CosmosElement resumedFrom = continuation;
                 TryCatch<IQueryPipelineStage> created = OrderByCrossPartitionQueryPipelineStage.MonadicCreate(
                     documentContainer: new DocumentContainer(backend.Object),
                     sqlQuerySpec: new SqlQuerySpec("SELECT c._rid AS _rid, [{\"item\":c.field}] AS orderByItems, c AS payload FROM c WHERE {documentdb-formattableorderbyquery-filter} ORDER BY c.field"),
@@ -217,6 +315,18 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                     while (true);
                 }
 
+                if (resumedFrom != null)
+                {
+                    // The partition that emitted the last document must resume server-side at that document's _rid,
+                    // so already-emitted members of the tie group are not re-read from the backend.
+                    ulong lastEmittedRid = ulong.Parse(((CosmosString)lastEmittedBeforeResume["id"]).Value.ToString()) + 1;
+                    Assert.IsTrue(
+                        resumeFilters.Skip(filtersBeforeResume).Any(filter => filter != null && !filter.Exclude && filter.Rid != null &&
+                            ResourceId.Parse(filter.Rid).Document == lastEmittedRid),
+                        $"No target-range resume filter carried the last emitted _rid for document {lastEmittedRid - 1}.");
+                }
+
+                lastEmittedBeforeResume = actual.LastOrDefault();
                 Assert.IsTrue(++resumptions < 100);
             }
             while (continuation != null);
