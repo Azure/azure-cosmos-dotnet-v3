@@ -27,8 +27,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [DataRow(CosmosEncryptionAlgorithm.AEAes256CbcHmacSha256Randomized)]
         public async Task SerializerFailure_PreservesCiphertextAndAllowsRepeatedReads(string algorithm)
         {
-            Mock<Encryptor> encryptor = CreateEncryptor(algorithm);
-            JObject document = await CreateEncryptedDocumentAsync(encryptor.Object, algorithm);
+            Encryptor encryptor = CreateEncryptor(algorithm);
+            JObject document = await CreateEncryptedDocumentAsync(encryptor, algorithm);
             string originalCiphertext = document.ToString();
             Assert.IsFalse(originalCiphertext.Contains(Secret, StringComparison.Ordinal));
             Assert.IsInstanceOfType(document[Constants.EncryptedInfo], typeof(JObject));
@@ -49,7 +49,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
                     return plaintext;
                 });
-            DecryptableItemCore item = new (document, encryptor.Object, serializer.Object);
+            DecryptableItemCore item = new (document, encryptor, serializer.Object);
 
             for (int attempt = 0; attempt < 2; attempt++)
             {
@@ -85,8 +85,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [DataRow(CosmosEncryptionAlgorithm.AEAes256CbcHmacSha256Randomized, true)]
         public async Task MissingOrNullDekId_PreservesOriginalEncryptedFailure(string algorithm, bool explicitNull)
         {
-            Mock<Encryptor> encryptor = CreateEncryptor(algorithm);
-            JObject document = await CreateEncryptedDocumentAsync(encryptor.Object, algorithm);
+            Encryptor encryptor = CreateEncryptor(algorithm);
+            JObject document = await CreateEncryptedDocumentAsync(encryptor, algorithm);
             JObject metadata = (JObject)document[Constants.EncryptedInfo];
             if (explicitNull)
             {
@@ -98,7 +98,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             }
 
             string originalCiphertext = document.ToString();
-            DecryptableItemCore item = new (document, encryptor.Object, new Mock<CosmosSerializer>(MockBehavior.Strict).Object);
+            DecryptableItemCore item = new (document, encryptor, new Mock<CosmosSerializer>(MockBehavior.Strict).Object);
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 EncryptionException exception = await Assert.ThrowsExceptionAsync<EncryptionException>(
@@ -108,6 +108,30 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 Assert.IsInstanceOfType(exception.InnerException, typeof(InvalidOperationException));
                 Assert.AreEqual(originalCiphertext, document.ToString());
             }
+        }
+
+        [DataTestMethod]
+        [DataRow("{}")]
+        [DataRow("[]")]
+        public async Task NonScalarDekId_PreservesOriginalEncryptedFailure(string keyIdJson)
+        {
+            const string algorithm = CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized;
+            Encryptor encryptor = CreateEncryptor(algorithm);
+            JObject document = await CreateEncryptedDocumentAsync(encryptor, algorithm);
+            document[Constants.EncryptedInfo][Constants.EncryptionDekId] = JToken.Parse(keyIdJson);
+            string originalCiphertext = document.ToString();
+            Mock<Encryptor> readEncryptor = new (MockBehavior.Strict);
+            DecryptableItemCore item = new (document, readEncryptor.Object, new Mock<CosmosSerializer>(MockBehavior.Strict).Object);
+
+            EncryptionException exception = await Assert.ThrowsExceptionAsync<EncryptionException>(
+                () => item.GetItemAsync<JObject>());
+
+            Assert.IsInstanceOfType(exception.InnerException, typeof(InvalidOperationException));
+            Assert.AreEqual(EncryptionMetadataClassifier.InvalidMetadataMessage, exception.InnerException.Message);
+            Assert.AreEqual(string.Empty, exception.DataEncryptionKeyId);
+            Assert.AreEqual(originalCiphertext, exception.EncryptedContent);
+            Assert.AreEqual(originalCiphertext, document.ToString());
+            readEncryptor.VerifyNoOtherCalls();
         }
 
         [DataTestMethod]
@@ -121,10 +145,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             if (metadataShape == 1)
             {
                 document[Constants.EncryptedInfo] = JValue.CreateNull();
-            }
-            else if (metadataShape == 2)
-            {
-                document[Constants.EncryptedInfo] = "not an encryption envelope";
             }
             else if (metadataShape >= 3)
             {
@@ -166,11 +186,59 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.AreEqual(original, document.ToString());
         }
 
-        private static Mock<Encryptor> CreateEncryptor(string algorithm)
+        [DataTestMethod]
+        [DataRow(0)]
+        [DataRow(1)]
+        [DataRow(2)]
+        public async Task InvalidMetadata_PreservesClassifierFailureWithoutPlaintext(int metadataShape)
+        {
+            JObject document = CreatePlaintext();
+            if (metadataShape == 0)
+            {
+                document[Constants.EncryptedInfo] = "not an encryption envelope";
+            }
+            else
+            {
+                JObject metadata = new ()
+                {
+                    [Constants.EncryptionDekId] = DekId,
+                    [Constants.EncryptedPaths] = new JArray("/secret")
+                };
+                if (metadataShape == 2)
+                {
+                    metadata[Constants.EncryptionAlgorithm] = JValue.CreateNull();
+                }
+
+                document[Constants.EncryptedInfo] = metadata;
+            }
+
+            string original = document.ToString();
+            Mock<Encryptor> encryptor = new (MockBehavior.Strict);
+            Mock<CosmosSerializer> serializer = new (MockBehavior.Strict);
+            DecryptableItemCore item = new (
+                document,
+                encryptor.Object,
+                serializer.Object);
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                EncryptionException exception = await Assert.ThrowsExceptionAsync<EncryptionException>(
+                    () => item.GetItemAsync<JObject>());
+                Assert.IsInstanceOfType(exception.InnerException, typeof(InvalidOperationException));
+                Assert.AreEqual(EncryptionMetadataClassifier.InvalidMetadataMessage, exception.InnerException.Message);
+                Assert.AreEqual(string.Empty, exception.EncryptedContent);
+                Assert.AreEqual(metadataShape == 0 ? string.Empty : DekId, exception.DataEncryptionKeyId);
+                Assert.AreEqual(original, document.ToString());
+            }
+
+            encryptor.VerifyNoOtherCalls();
+            serializer.VerifyNoOtherCalls();
+        }
+
+        private static Encryptor CreateEncryptor(string algorithm)
         {
             return algorithm == CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized
-                ? TestEncryptorFactory.CreateMde(DekId, out _)
-                : TestEncryptorFactory.CreateLegacy(DekId);
+                ? TestEncryptorFactory.CreateMde(DekId)
+                : TestEncryptorFactory.CreateLegacy(DekId).Object;
         }
 
         private static JObject CreatePlaintext()
