@@ -16,7 +16,19 @@ and returns 503/21003 when the budget runs out, while retired parent ranges stil
 410/1002. Its Gateway 2.0 (thin-client) endpoint instead retries only requests not routed
 by partition key range id (503/13012 on exhaustion) and passes 410/1007 through for
 range-routed requests; these tests configure no Gateway 2.0 endpoint and do not enable
-thin-client mode, so they exercise Gateway 1.x only. Move the
+thin-client mode, so they exercise Gateway 1.x only. The fork also advertises distinct hosts
+for exactly two regions (`127.0.0.1` for the first, `localhost` for the second) and a
+`globalEndpoint` on `[::ffff:7f00:1]` that differs from both, so gateway diagnostics can
+label contacted regions. A third region would reuse `127.0.0.1`, so these tests do not cover
+diagnostics for more than two regions.
+
+Suspected SDK issue, not fixed here (this is a test-only change): when a single-write
+client's default endpoint is a regional endpoint, `LocationCache.TryGetLocationForGatewayDiagnostics`
+returns no region for that host, and `GatewayStoreModel` leaves the previous attempt's
+`RegionName` on the request. A West→East session-read retry is then reported as
+`West US` for the East authority. `SessionReadRetryRecordsBothContactedRegions` therefore
+uses `globalEndpoint`; pointing it at the East regional endpoint reproduces the mislabel.
+Move the
 pin (here and in `templates/build-inmemory-emulator.yml`) back to
 `Azure/azure-sdk-for-rust` once that fix lands upstream.
 
@@ -25,7 +37,7 @@ source_dir=/absolute/path/cosmos-emulator-source
 target_dir=/absolute/path/cosmos-emulator-target
 git init "$source_dir"
 git -C "$source_dir" fetch --depth=1 https://github.com/kushagraThapar/azure-sdk-for-rust.git \
-  f6ffd1afe6dd0911e33d61fa4c6b80e7120b7eba
+  cb19f96dd7dbb08d7ccf254227c4dd4710d390a2
 git -C "$source_dir" checkout --detach FETCH_HEAD
 rustup toolchain install 1.95.0 --profile minimal
 ```
@@ -45,7 +57,7 @@ cp "$source_dir/eng/templates/config.toml.template" "$CARGO_HOME/config.toml"
 cargo +1.95.0 build --locked --release -p azure_data_cosmos_emulator \
   --manifest-path "$source_dir/Cargo.toml" --target-dir "$target_dir"
 export COSMOS_IN_MEMORY_EMULATOR_PATH="$target_dir/release/azure_data_cosmos_emulator"
-export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=f6ffd1afe6dd0911e33d61fa4c6b80e7120b7eba
+export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=cb19f96dd7dbb08d7ccf254227c4dd4710d390a2
 ```
 
 ## Run from the .NET repository root

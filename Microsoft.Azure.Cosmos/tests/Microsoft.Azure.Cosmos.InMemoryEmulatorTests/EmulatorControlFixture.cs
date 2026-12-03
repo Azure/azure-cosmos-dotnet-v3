@@ -42,6 +42,8 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
         internal CancellationToken CancellationToken => this.cancellation.Token;
         internal IReadOnlyDictionary<string, Uri> Regions { get; private set; }
 
+        internal Uri GlobalEndpoint { get; private set; }
+
         internal static async Task<EmulatorControlFixture> StartAsync(
             string configFile = "emulator-complex-config.json", TimeSpan? timeout = null)
         {
@@ -77,6 +79,11 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
                 Assert.IsTrue(regions.ContainsKey("East US") && regions.ContainsKey("West US"));
                 Assert.AreEqual(2, regions.Count);
                 fixture.Regions = regions;
+                fixture.GlobalEndpoint = InMemoryEmulator.ReadLoopbackEndpoint(document.RootElement, "globalEndpoint");
+                Assert.AreNotEqual(regions["East US"].Host, regions["West US"].Host,
+                    "Regions must advertise distinct hosts; the SDK maps gateway endpoints to regions by host.");
+                Assert.IsFalse(regions.Values.Any(region => region.Host == fixture.GlobalEndpoint.Host),
+                    "The global endpoint host must differ from every regional host.");
                 return fixture;
             }
             catch
@@ -90,7 +97,8 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             Uri endpoint = null, CosmosClientOptions options = null, bool limitToEndpoint = true)
         {
             endpoint ??= this.host.AccountEndpoint;
-            Assert.IsTrue(this.Regions.Values.Contains(endpoint), "Clients must stay on owned regional endpoints.");
+            Assert.IsTrue(this.Regions.Values.Contains(endpoint) || endpoint == this.GlobalEndpoint,
+                "Clients must stay on owned regional or global endpoints.");
             ObservingHttpHandler observer = new ObservingHttpHandler();
             HttpClient http = new HttpClient(observer);
             this.clients.Add(http);

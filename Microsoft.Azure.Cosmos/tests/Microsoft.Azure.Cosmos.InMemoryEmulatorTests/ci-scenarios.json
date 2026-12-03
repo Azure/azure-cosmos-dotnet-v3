@@ -104,6 +104,7 @@
     "host": {
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ReplicationRoutingTests": {
         "PausedReplicaHonorsEventualReadRouting": 3,
+        "SessionReadRetryRecordsBothContactedRegions": 1,
         "ExplicitSessionTokenRecoversFromReplicaLagAndResume": 1
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ConsistencyOverrideTests": {
