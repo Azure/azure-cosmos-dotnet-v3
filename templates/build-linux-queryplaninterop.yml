@@ -4,7 +4,7 @@ parameters:
 - name: BuildConfiguration
   type: string
   default: 'Release'
-- name: VmImage
+- name: PoolImage
   type: string
   default: 'ubuntu-22.04'
 # Account connection string (AccountEndpoint=...;AccountKey=...;) for the live job.
@@ -49,7 +49,9 @@ jobs:
   displayName: Linux native query planning
   timeoutInMinutes: 120
   pool:
-    vmImage: ${{ parameters.VmImage }}
+    name: OneES-Linux
+    demands:
+    - ImageOverride -equals ${{ parameters.PoolImage }}
   strategy:
     matrix:
       Ubuntu2204_x64:
@@ -108,7 +110,7 @@ jobs:
           *) report_failure "Cannot resolve the host NuGet global-packages directory: $nuget_packages" ;;
         esac
         mkdir -p "$nuget_packages"
-        # Run ARM64 binaries on the hosted x64 agent.
+        # Run ARM64 binaries on the OneES-Linux x64 agent.
         # Older QEMU versions can corrupt .NET SDK restore/JIT execution; use the pinned emulator.
         docker run --privileged --rm "$QEMU_IMAGE" --uninstall qemu-aarch64
         docker run --privileged --rm "$QEMU_IMAGE" --install arm64
@@ -183,7 +185,9 @@ jobs:
     displayName: Linux native library load in .NET images
     timeoutInMinutes: 45
     pool:
-      vmImage: ${{ parameters.VmImage }}
+      name: OneES-Linux
+      demands:
+      - ImageOverride -equals ${{ parameters.PoolImage }}
     strategy:
       matrix:
         UbuntuJammy_x64:
@@ -294,7 +298,9 @@ jobs:
   timeoutInMinutes: 60
   condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
   pool:
-    vmImage: ${{ parameters.VmImage }}
+    name: OneES-Linux
+    demands:
+    - ImageOverride -equals ${{ parameters.PoolImage }}
   variables:
     AZURE_COSMOS_USE_QUERY_PLAN_INTEROP: 'true'
     AZURE_COSMOS_BYPASS_QUERY_PARSING: 'false'
