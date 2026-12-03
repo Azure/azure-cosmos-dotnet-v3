@@ -99,7 +99,8 @@ namespace Microsoft.Azure.Cosmos.Tests
             ITrace root = ((CosmosTraceDiagnostics)response.Diagnostics).Value;
             Assert.IsNull(root.Parent, "Diagnostics must expose the SDK-owned operation root.");
             Assert.AreEqual("ReadItemAsync", root.Name);
-            Assert.IsTrue(response.Diagnostics.GetClientElapsedTime() >= TimeSpan.FromMilliseconds(50));
+            // Timer granularity can make the 50 ms Retry-After delay complete slightly early.
+            Assert.IsTrue(response.Diagnostics.GetClientElapsedTime() >= TimeSpan.FromMilliseconds(45));
             Assert.AreEqual(root.Duration, response.Diagnostics.GetClientElapsedTime());
             Assert.AreEqual(root.StartTime, response.Diagnostics.GetStartTimeUtc());
 
