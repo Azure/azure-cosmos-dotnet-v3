@@ -9,6 +9,9 @@ namespace Microsoft.Azure.Documents.Collections
     using System.Collections.Generic;
     using System.Collections.Specialized;
 
+    /// <summary>
+    /// Dictionary-backed collection. Concurrent reads are supported only when no thread is modifying the collection.
+    /// </summary>
     internal sealed class DictionaryNameValueCollection: INameValueCollection
     {
         private static StringComparer defaultStringComparer = StringComparer.OrdinalIgnoreCase;

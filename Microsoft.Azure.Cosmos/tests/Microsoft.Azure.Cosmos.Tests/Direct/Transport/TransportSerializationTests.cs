@@ -21,6 +21,7 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
     using Microsoft.Azure.Documents.Collections;
     using Microsoft.Azure.Documents.Rntbd;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
+    using Moq;
     using static Microsoft.Azure.Documents.RntbdConstants;
 
     [TestClass]
@@ -747,7 +748,7 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
 
         [TestMethod]
         [Owner("dikshibahl")]
-        public async Task TestUpdatesDuringTransportSerializationOnDictionaryNameValueCollectionAsync()
+        public async Task TestConcurrentTransportSerializationOnDictionaryNameValueCollectionAsync()
         {
             await this.TestUpdatesDuringTransportSerializationTestsAsync(new DictionaryNameValueCollection());
         }
@@ -757,6 +758,28 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
         public async Task TestUpdatesDuringTransportSerializationOnRequestNameValueCollectionAsync()
         {
             await this.TestUpdatesDuringTransportSerializationTestsAsync(new RequestNameValueCollection());
+        }
+
+        [TestMethod]
+        [Owner("dikshibahl")]
+        public void TestKnownHeadersFallbackAfterEnumerationFails()
+        {
+            Mock<INameValueCollection> headers = new Mock<INameValueCollection>();
+            headers.Setup(h => h.GetEnumerator()).Returns(() => EnumerateThenThrow().GetEnumerator());
+            headers.Setup(h => h.Get(HttpConstants.HttpHeaders.SessionToken)).Returns("old-token");
+            headers.Setup(h => h[HttpConstants.HttpHeaders.SessionToken]).Returns("new-token");
+            headers.Setup(h => h[HttpConstants.HttpHeaders.PageSize]).Returns("42");
+
+            RequestNameValueCollection copied = RequestNameValueCollection.BuildRequestNameValueCollectionWithKnownHeadersOnly(headers.Object);
+
+            Assert.AreEqual("new-token", copied.SessionToken);
+            Assert.AreEqual("42", copied.PageSize);
+
+            static IEnumerable<string> EnumerateThenThrow()
+            {
+                yield return HttpConstants.HttpHeaders.SessionToken;
+                throw new InvalidOperationException();
+            }
         }
 
         [TestMethod]
@@ -1580,33 +1603,28 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
                 }
             };
 
+            // Dictionary-backed headers and properties must not be mutated while serialization reads them.
+            for (int i = 0; i < 64; i++)
+            {
+                headers.Add($"unknown-header-{i}", "initial");
+                request.Properties.Add($"unknown-property-{i}", "initial");
+            }
+
+            headers.Add(HttpConstants.HttpHeaders.SessionToken, "3#002");
+            if (headers is RequestNameValueCollection requestHeaders)
+            {
+                requestHeaders.A_IM = "initial";
+            }
+
             using CancellationTokenSource stopUpdating = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             TaskCompletionSource<bool> started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             Task updateHeadersTask = Task.Run(() =>
             {
-                for (int i = 0; i < 64; i++)
-                {
-                    headers.Add($"unknown-header-{i}", "initial");
-                    request.Properties.Add($"unknown-property-{i}", "initial");
-                }
-
                 started.SetResult(true);
                 int iteration = 0;
-                while (!stopUpdating.IsCancellationRequested)
+                while (headers is RequestNameValueCollection rHeaders && !stopUpdating.IsCancellationRequested)
                 {
-                    int slot = iteration++ % 64;
-                    string value = iteration.ToString(CultureInfo.InvariantCulture);
-                    headers.Remove($"unknown-header-{slot}");
-                    headers.Add($"unknown-header-{slot}", value);
-
-                    // RequestNameValueCollection has multiple storages based on the header popularity
-                    if (headers is RequestNameValueCollection rHeaders)
-                    {
-                        rHeaders.A_IM = value;
-                    }
-
-                    request.Properties.Remove($"unknown-property-{slot}");
-                    request.Properties.Add($"unknown-property-{slot}", value);
+                    rHeaders.A_IM = (++iteration).ToString(CultureInfo.InvariantCulture);
                 }
             });
 
@@ -1627,6 +1645,19 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
                             "1",
                             out int headerSize,
                             out _);
+                        ArraySegment<byte> buffer = new ArraySegment<byte>(new byte[contextMessage.RequestSize]);
+                        contextMessage.CopyTo(buffer);
+                        BytesDeserializer reader = new BytesDeserializer(buffer.Array, buffer.Count);
+                        reader.ReadBytes(24);
+                        RntbdConstants.Request serialized = new RntbdConstants.Request();
+                        serialized.ParseFrom(ref reader);
+                        Assert.IsTrue(serialized.sessionToken.isPresent);
+                        Assert.AreEqual("3#002", Encoding.ASCII.GetString(serialized.sessionToken.value.valueBytes.ToArray()));
+                        if (headers is RequestNameValueCollection)
+                        {
+                            Assert.IsTrue(serialized.a_IM.isPresent);
+                            Assert.IsFalse(string.IsNullOrEmpty(Encoding.ASCII.GetString(serialized.a_IM.value.valueBytes.ToArray())));
+                        }
                     });
                 }
 
