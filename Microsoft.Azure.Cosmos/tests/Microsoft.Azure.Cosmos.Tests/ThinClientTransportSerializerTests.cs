@@ -150,16 +150,22 @@ namespace Microsoft.Azure.Cosmos.Tests
             DisplayName = "Query: physical range fallback")]
         [DataRow(nameof(OperationType.Query), "05C1D8", "05C1DC", "05C1D0", "05C1E0", "05C1D8", "05C1DC",
             DisplayName = "Query: preserve narrower range and replace existing headers")]
+        [DataRow(nameof(OperationType.Query), "05C1D8", "05C1D9", "05C1D0", "05C1E0", "05C1D8", "05C1D9",
+            DisplayName = "Query: adjacent explicit bounds remain a range filter")]
         [DataRow(nameof(OperationType.Query), "", "05C1DC", "", "FF", "", "05C1DC",
             DisplayName = "Query: sub-range with empty minimum boundary")]
         [DataRow(nameof(OperationType.Query), "05C1D8", "FF", "", "FF", "05C1D8", "FF",
             DisplayName = "Query: sub-range ending at maximum boundary")]
         [DataRow(nameof(OperationType.Query), null, null, "", "FF", "", "FF",
             DisplayName = "Query: physical range fallback with empty minimum boundary")]
+        [DataRow(nameof(OperationType.Query), "05C1D0", "05C1E0", "05C1D0", "05C1E0", "05C1D0", "05C1E0",
+            DisplayName = "Query: physical range filtering is redundant")]
         [DataRow(nameof(OperationType.ReadFeed), null, null, "05C1D0", "05C1E0", "05C1D0", "05C1E0",
             DisplayName = "Incremental change feed: physical range fallback")]
         [DataRow(nameof(OperationType.ReadFeed), "05C1D8", "05C1DC", "05C1D0", "05C1E0", "05C1D8", "05C1DC",
             DisplayName = "Incremental change feed: preserve narrower range and replace existing headers")]
+        [DataRow(nameof(OperationType.ReadFeed), "05C1D0", "05C1E0", "05C1D0", "05C1E0", "05C1D0", "05C1E0",
+            DisplayName = "Incremental change feed: physical range filtering is redundant")]
         public async Task SerializeProxyRequestAsync_ShouldEncodeExpectedEpkRange(
             string operationName,
             string requestedMin,
@@ -207,9 +213,14 @@ namespace Microsoft.Azure.Cosmos.Tests
             await resultStream.CopyToAsync(serializedStream);
             ProxyRequestTokens tokens = new ProxyRequestTokens(serializedStream.ToArray());
 
+            bool backendFilterRequired = requestedMin != null
+                && (requestedMin != physicalMin || requestedMax != physicalMax);
             RntbdToken readKeyType = tokens.Get(RntbdConstants.RequestIdentifiers.ReadFeedKeyType);
-            Assert.IsTrue(readKeyType.isPresent);
-            Assert.AreEqual((byte)RntbdConstants.RntdbReadFeedKeyType.EffectivePartitionKeyRange, readKeyType.value.valueByte);
+            Assert.AreEqual(backendFilterRequired, readKeyType.isPresent, "Proxy routing alone must not select backend filtering.");
+            if (backendFilterRequired)
+            {
+                Assert.AreEqual((byte)3, readKeyType.value.valueByte);
+            }
 
             CollectionAssert.AreEqual(
                 Convert.FromHexString(expectedMin),
@@ -218,15 +229,133 @@ namespace Microsoft.Azure.Cosmos.Tests
                 Convert.FromHexString(expectedMax),
                 tokens.GetRequiredBytes(RntbdConstants.RequestIdentifiers.EndEpkHash));
             RntbdToken startEpk = tokens.Get(RntbdConstants.RequestIdentifiers.StartEpk);
-            Assert.AreEqual(expectedMin.Length != 0, startEpk.isPresent);
+            Assert.AreEqual(backendFilterRequired && expectedMin.Length != 0, startEpk.isPresent);
             if (startEpk.isPresent)
             {
                 CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(expectedMin), startEpk.value.valueBytes.ToArray());
             }
 
-            CollectionAssert.AreEqual(
-                Encoding.UTF8.GetBytes(expectedMax),
-                tokens.GetRequiredBytes(RntbdConstants.RequestIdentifiers.EndEpk));
+            RntbdToken endEpk = tokens.Get(RntbdConstants.RequestIdentifiers.EndEpk);
+            Assert.AreEqual(backendFilterRequired, endEpk.isPresent);
+            if (backendFilterRequired)
+            {
+                CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(expectedMax), endEpk.value.valueBytes.ToArray());
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(nameof(OperationType.Query))]
+        [DataRow(nameof(OperationType.ReadFeed))]
+        [DataRow(nameof(OperationType.Read))]
+        public async Task RoutingCompleteKeyUsesProxyEpkWithoutBackendRangeAsync(string operation)
+        {
+            using HttpRequestMessage message = new HttpRequestMessage(HttpMethod.Post, "https://localhost/dbs/TestDb/colls/TestColl/docs")
+            {
+                Content = new StringContent("{\"query\":\"SELECT VALUE COUNT(1) FROM c\"}")
+            };
+            message.Headers.Add(ThinClientConstants.ProxyOperationType, operation);
+            message.Headers.Add(ThinClientConstants.ProxyResourceType, ResourceType.Document.ToString());
+            message.Headers.Add(HttpConstants.HttpHeaders.ActivityId, Guid.NewGuid().ToString());
+            message.Headers.TryAddWithoutValidation(HttpConstants.HttpHeaders.PartitionKey, "[\"SamplePk\"]");
+            message.Headers.TryAddWithoutValidation(HttpConstants.HttpHeaders.PartitionKeyRangeId, "7");
+            message.Headers.TryAddWithoutValidation(ThinClientConstants.ProxyStartEpk, "");
+            message.Headers.TryAddWithoutValidation(ThinClientConstants.ProxyEndEpk, "FF");
+
+            using Stream serialized = await ThinClientTransportSerializer.SerializeProxyRequestAsync(
+                new ThinClientTransportSerializer.BufferProviderWrapper(), "MockAccount", this.CreateClientCollectionCacheMock().Object, message);
+            using MemoryStream copy = new MemoryStream();
+            await serialized.CopyToAsync(copy);
+            ProxyRequestTokens tokens = new ProxyRequestTokens(copy.ToArray());
+            CollectionAssert.AreEqual(Encoding.UTF8.GetBytes("[\"SamplePk\"]"),
+                tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x002B));
+            CollectionAssert.AreEqual(Encoding.UTF8.GetBytes("7"),
+                tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x002C));
+            Assert.IsTrue(tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x005A).Length > 0);
+            foreach (ushort absent in new ushort[] { 0x0062, 0x0063, 0x0064, 0x00D2, 0x00D3 })
+            {
+                Assert.IsFalse(tokens.Get((RntbdConstants.RequestIdentifiers)absent).isPresent, $"Unexpected token 0x{absent:X4}.");
+            }
+        }
+
+        [TestMethod]
+        public async Task RoutingPartialKeyPreservesPpkAndProxyHashesWithoutBackendRangeAsync()
+        {
+            ContainerProperties properties = this.GetMockContainerProperties();
+            properties.PartitionKeyPaths = new[] { "/tenantId", "/id" };
+            ProxyRequestTokens tokens = await this.SerializeRangeFeedAsync(
+                new Dictionary<string, string> { { "x-ms-documentdb-partialpartitionkey", "[\"abc\"]" } },
+                properties, physicalMin: "", physicalMax: "FF");
+            CollectionAssert.AreEqual(Encoding.UTF8.GetBytes("[\"abc\"]"),
+                tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x0108));
+            tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x002C);
+            tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x00D2);
+            tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x00D3);
+            foreach (ushort absent in new ushort[] { 0x002B, 0x005A, 0x0062, 0x0063, 0x0064 })
+            {
+                Assert.IsFalse(tokens.Get((RntbdConstants.RequestIdentifiers)absent).isPresent, $"Unexpected token 0x{absent:X4}.");
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(true, false, "EffectivePartitionKeyRange")]
+        [DataRow(false, true, "EffectivePartitionKeyRange")]
+        [DataRow(true, true, null)]
+        [DataRow(true, true, "EffectivePartitionKey")]
+        [DataRow(true, true, "unrecognized-key-type")]
+        public async Task RoutingRawRangeCompatibilityDoesNotAddClientRejectionAsync(bool start, bool end, string keyType)
+        {
+            Dictionary<string, string> headers = new Dictionary<string, string>();
+            if (start)
+            {
+                headers.Add(HttpConstants.HttpHeaders.StartEpk, "05C1D8");
+            }
+
+            if (end)
+            {
+                headers.Add(HttpConstants.HttpHeaders.EndEpk, "05C1DC");
+            }
+
+            if (keyType != null)
+            {
+                headers.Add(HttpConstants.HttpHeaders.ReadFeedKeyType, keyType);
+            }
+
+            ProxyRequestTokens tokens = await this.SerializeRangeFeedAsync(headers);
+            tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x002C);
+            tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x00D2);
+            tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x00D3);
+        }
+
+        private async Task<ProxyRequestTokens> SerializeRangeFeedAsync(
+            IDictionary<string, string> headers,
+            ContainerProperties properties = null,
+            string physicalMin = "05C1D0",
+            string physicalMax = "05C1E0")
+        {
+            using HttpRequestMessage message = new HttpRequestMessage(HttpMethod.Post, "https://localhost/dbs/TestDb/colls/TestColl/docs")
+            {
+                Content = new StringContent("{\"query\":\"SELECT VALUE COUNT(1) FROM c\"}")
+            };
+            message.Headers.Add(ThinClientConstants.ProxyOperationType, OperationType.Query.ToString());
+            message.Headers.Add(ThinClientConstants.ProxyResourceType, ResourceType.Document.ToString());
+            message.Headers.Add(HttpConstants.HttpHeaders.ActivityId, Guid.NewGuid().ToString());
+            message.Headers.TryAddWithoutValidation(HttpConstants.HttpHeaders.PartitionKeyRangeId, "7");
+            message.Headers.TryAddWithoutValidation(ThinClientConstants.ProxyStartEpk, physicalMin);
+            message.Headers.TryAddWithoutValidation(ThinClientConstants.ProxyEndEpk, physicalMax);
+            foreach (KeyValuePair<string, string> header in headers)
+            {
+                message.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+
+            Mock<ClientCollectionCache> cache = this.CreateClientCollectionCacheMock();
+            cache.Setup(value => value.ResolveCollectionAsync(
+                It.IsAny<DocumentServiceRequest>(), It.IsAny<CancellationToken>(), It.IsAny<ITrace>()))
+                .ReturnsAsync(properties ?? this.GetMockContainerProperties());
+            using Stream serialized = await ThinClientTransportSerializer.SerializeProxyRequestAsync(
+                new ThinClientTransportSerializer.BufferProviderWrapper(), "MockAccount", cache.Object, message);
+            using MemoryStream copy = new MemoryStream();
+            await serialized.CopyToAsync(copy);
+            return new ProxyRequestTokens(copy.ToArray());
         }
 
         private sealed class ProxyRequestTokens : RntbdTokenStream<RntbdConstants.RequestIdentifiers>

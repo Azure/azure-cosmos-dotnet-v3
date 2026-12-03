@@ -164,3 +164,46 @@ any change during product fixes requires explicit manual approval, even in Autop
 CI uses PR emulator coverage and a strict scheduled/manual live lane with secret
 ADO-variable injection. Provisioning instructions and concrete secret-variable
 mappings are part of the CI stage; no credentials belong in source or diagnostics.
+
+### Local test selection and calibrated fixture
+
+The service tests require `AZURE_COSMOS_QUERY_ROUTING_TEST_MODE=emulator` or `live`.
+Set `AZURE_COSMOS_QUERY_ROUTING_REQUIRED=true` for qualification: missing opt-in or
+credentials is then a failure, not an inconclusive result. Use the existing .NET 6
+test project and VSTest `--filter` syntax:
+
+| Selection | Filter |
+|---|---|
+| Emulator correctness, both endpoints/transports and planner sources | `TestCategory=QueryRoutingEmulator` |
+| Live qualification (33 aggregate cells and four expensive controls) | `TestCategory=QueryRoutingLive&TestCategory!=QueryRoutingCalibration` |
+| Manual efficient-control calibration only | `TestCategory=QueryRoutingCalibration` |
+
+Live tests read `TestDB/HashV1`, `TestDB/HashV2`, and `TestDB/HPK` from the four
+`AZURE_COSMOS_QUERY_ROUTING_{V1,V2}_EPK_{OFF,ON}_CONNECTION_STRING` account roles.
+They validate 200,000 total / 100,000 `abc` documents, completed index transformation,
+and the frozen partition/index/topology fingerprints in the test helper.
+The HPK prefix spans two physical partitions. EPK-index role expectations are
+checked by the explicit-prefix control's document-load metrics, not inferred from
+the public indexing policy.
+
+Calibration used forced Gateway V1 on each same-account fixture, three excluded
+warm-ups, and ten measured samples per scenario. Every measured sample equaled its
+cell's median/p95. The fixed, rounded limits allow at least 25% headroom:
+
+| Query scope | Worst efficient p95 RU | Fixed maximum RU |
+|---|---|---|
+| Hash V1/V2, full container | 8.68 | 11 |
+| HPK, full container | 11.67 | 15 |
+| Hash V1/V2, tenant | 3.09 | 4 |
+| HPK, tenant | 5.89 | 8 |
+
+PK/PPK-scoped aggregates use the equivalent indexed tenant query as the efficient
+control, with exact-result assertions on both. An explicit HPK-prefix EPK FeedRange
+must remain filtered and cost more than 32 RU on this prepared workload; otherwise
+the calibration is no longer qualified. Measured aggregate executions are paced
+serially, and rate-limit retries are disabled. Recalibration never changes the
+qualification limits automatically.
+
+Local emulator endpoint/port overrides belong only in the developer's uncommitted
+test settings. Never commit machine-specific ports or redirect the emulator fixture
+to a shared live account.

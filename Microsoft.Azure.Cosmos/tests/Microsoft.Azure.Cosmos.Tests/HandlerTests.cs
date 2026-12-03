@@ -179,6 +179,77 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [DataTestMethod]
+        [DataRow(ConnectionMode.Direct, 0, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, 0, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Direct, 1, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, 1, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Direct, 2, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, 2, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, 3, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, 4, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, 0, (int)OperationType.ReadFeed)]
+        [DataRow(ConnectionMode.Gateway, 1, (int)OperationType.ReadFeed)]
+        [DataRow(ConnectionMode.Gateway, 0, (int)OperationType.QueryPlan)]
+        public async Task RoutingPrefixKeepsOnlyNecessaryBackendEpkFilterAsync(ConnectionMode mode, int rangeRelation, int operation)
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(builder =>
+            {
+                if (mode == ConnectionMode.Gateway)
+                {
+                    builder.WithConnectionModeGateway();
+                }
+            });
+            ContainerProperties properties = ContainerProperties.CreateWithResourceId("testCollRid");
+            properties.Id = "testColl";
+            properties.PartitionKeyPaths = new[] { "/tenantId", "/id" };
+            Cosmos.PartitionKey prefix = new PartitionKeyBuilder().Add("abc").Build();
+            Documents.Routing.Range<string> prefixRange = prefix.InternalKey.GetEPKRangeForPrefixPartitionKey(properties.PartitionKey);
+            Documents.Routing.Range<string> requested = rangeRelation switch
+            {
+                0 => prefixRange,
+                1 => new Documents.Routing.Range<string>(prefixRange.Min + "40", prefixRange.Min + "80", true, false),
+                2 => new Documents.Routing.Range<string>("", prefixRange.Max + "FF", true, false),
+                3 => new Documents.Routing.Range<string>(prefixRange.Min + "80", prefixRange.Max + "FF", true, false),
+                4 => new Documents.Routing.Range<string>("", prefixRange.Min, true, false),
+                _ => throw new ArgumentOutOfRangeException(nameof(rangeRelation)),
+            };
+            Mock.Get(await client.DocumentClient.GetPartitionKeyRangeCacheAsync(NoOpTrace.Singleton))
+                .Setup(cache => cache.TryGetOverlappingRangesAsync(
+                    It.IsAny<string>(), It.IsAny<Documents.Routing.Range<string>>(), It.IsAny<ITrace>(), It.IsAny<bool>()))
+                .ReturnsAsync(new[] { new PartitionKeyRange { Id = "7", MinInclusive = "", MaxExclusive = "FF" } });
+            Mock<ContainerInternal> container = MockCosmosUtil.CreateMockContainer("testDb", "testColl");
+            container.Setup(value => value.GetCachedContainerPropertiesAsync(
+                It.IsAny<bool>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).ReturnsAsync(properties);
+            Mock<Cosmos.Database> database = new Mock<Cosmos.Database>();
+            database.Setup(value => value.Id).Returns("testDb");
+            container.Setup(value => value.Database).Returns(database.Object);
+            bool sent = false;
+            RequestInvokerHandler invoker = new RequestInvokerHandler(client, null, null, null, null)
+            {
+                InnerHandler = new TestHandler((request, token) =>
+                {
+                    sent = true;
+                    bool isPlan = (OperationType)operation == OperationType.QueryPlan;
+                    bool isQuery = (OperationType)operation == OperationType.Query;
+                    bool needsEpk = !isPlan && (!isQuery || rangeRelation is 1 or 3 or 4);
+                    Assert.AreEqual(isPlan ? null : "7", request.PartitionKeyRangeId?.PartitionKeyRangeId);
+                    Assert.IsNull(request.Headers.PartitionKey);
+                    Assert.AreEqual(isQuery ? "[\"abc\"]" : null, request.Headers["x-ms-documentdb-partialpartitionkey"]);
+                    Assert.AreEqual(needsEpk ? requested.Min : null, request.Headers.StartEpk);
+                    Assert.AreEqual(needsEpk ? requested.Max : null, request.Headers.EndEpk);
+                    Assert.AreEqual(needsEpk ? "EffectivePartitionKeyRange" : null, request.Headers.ReadFeedKeyType);
+                    return TestHandler.ReturnSuccess();
+                }),
+            };
+            using ResponseMessage response = await invoker.SendAsync(
+                "dbs/testDb/colls/testColl", ResourceType.Document, (OperationType)operation,
+                new QueryRequestOptions { PartitionKey = prefix }, container.Object, new FeedRangeEpk(requested),
+                streamPayload: null, requestEnricher: null, NoOpTrace.Singleton, CancellationToken.None);
+            Assert.IsTrue(response.IsSuccessStatusCode);
+            Assert.IsTrue(sent);
+        }
+
+        [DataTestMethod]
         [DataRow(ConnectionMode.Gateway, true, "[\"tenant\"]", (int)OperationType.Query)]
         [DataRow(ConnectionMode.Gateway, false, "[\"tenant\"]", (int)OperationType.Query)]
         [DataRow(ConnectionMode.Direct, true, "[\"tenant\"]", (int)OperationType.Query)]
