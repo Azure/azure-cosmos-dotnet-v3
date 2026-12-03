@@ -94,10 +94,11 @@ namespace Microsoft.Azure.Cosmos
                 // (e.g. ThinClientStoreModel) always needs it for its own dispatch decision. The
                 // location override is only applied when PPAF / PPCB is actually enabled.
                 bool isPartitionLevelFailoverEnabled = this.IsPartitionLevelFailoverEnabled();
-                if (this.ShouldResolvePartitionKeyRange()
+                // The gateway generates the plan; a supplied partition key scopes the query, not the plan's endpoint.
+                if (request.OperationType != OperationType.QueryPlan
+                    && this.ShouldResolvePartitionKeyRange()
                     && !ReplicatedResourceClient.IsMasterResource(request.ResourceType)
-                    && (request.ResourceType.IsPartitioned() || request.ResourceType == ResourceType.StoredProcedure)
-                    && !IsUnscopedQueryPlan(request))
+                    && (request.ResourceType.IsPartitioned() || request.ResourceType == ResourceType.StoredProcedure))
                 {
                     (bool isSuccess, PartitionKeyRange partitionKeyRange) = await TryResolvePartitionKeyRangeAsync(
                         request: request,
@@ -160,15 +161,6 @@ namespace Microsoft.Azure.Cosmos
         protected virtual bool ShouldResolvePartitionKeyRange()
         {
             return this.IsPartitionLevelFailoverEnabled();
-        }
-
-        private static bool IsUnscopedQueryPlan(DocumentServiceRequest request)
-        {
-            // Refreshing container metadata cannot identify a target range for an unscoped plan.
-            return request.OperationType == OperationType.QueryPlan
-                && request.Headers[HttpConstants.HttpHeaders.PartitionKey] == null
-                && request.PartitionKeyRangeIdentity == null
-                && request.RequestContext.ResolvedPartitionKeyRange == null;
         }
 
         /// <summary>
