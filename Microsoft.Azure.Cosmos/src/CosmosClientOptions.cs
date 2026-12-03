@@ -56,6 +56,8 @@ namespace Microsoft.Azure.Cosmos
 
         private const ApiType DefaultApiType = ApiType.None;
 
+        private static readonly TimeSpan FullTextStatisticsCacheMaxAgeLowerBound = TimeSpan.FromMinutes(2);
+
         /// <summary>
         /// Default request timeout
         /// </summary>
@@ -65,6 +67,8 @@ namespace Microsoft.Azure.Cosmos
         private CosmosSerializationOptions serializerOptions;
         private CosmosSerializer serializerInternal;
         private System.Text.Json.JsonSerializerOptions stjSerializerOptions;
+        private int fullTextStatisticsCacheMaxEntries = 256;
+        private TimeSpan? fullTextStatisticsCacheMaxAge;
 
         private ConnectionMode connectionMode;
         private Protocol connectionProtocol;
@@ -400,12 +404,7 @@ namespace Microsoft.Azure.Cosmos
         /// <see cref="ReadConsistencyStrategy.GlobalStrong"/> is only valid for accounts configured with Strong consistency.
         /// </para>
         /// </remarks>
-#if PREVIEW
-        public
-#else
-        internal
-#endif
-        ReadConsistencyStrategy? ReadConsistencyStrategy { get; set; }
+        public ReadConsistencyStrategy? ReadConsistencyStrategy { get; set; }
 
         /// <summary>
         /// Gets or sets the client-wide default <see cref="ICosmosEmbeddingGenerator"/> used to generate
@@ -633,6 +632,71 @@ namespace Microsoft.Azure.Cosmos
         /// The default value is 'true'.
         /// </summary>
         internal bool EnableAsyncCacheExceptionNoSharing { get; set; } = true;
+
+        /// <summary>
+        /// When enabled, eligible queries can use a secondary index to reduce source-container fan-out.
+        /// </summary>
+        internal bool EnableSecondaryIndexRouting { get; set; } = false;
+
+        /// <summary>
+        /// Gets or sets the maximum age of cached full-text statistics that hybrid search queries using this client can reuse.
+        /// </summary>
+        /// <value>
+        /// The default is <see langword="null"/>, which disables the statistics cache. Other values must be at least two minutes.
+        /// </value>
+        /// <remarks>
+        /// <para>
+        /// The cache is most effective for workloads that repeat searches over the same full-text paths and terms.
+        /// </para>
+        /// <para>
+        /// Age is measured from the start of statistics collection and applies independently to each cached document,
+        /// word, and term-hit count. The cache applies only to
+        /// <see cref="FullTextScoreScope.Global"/>. Changes after the client is created have no effect.
+        /// </para>
+        /// <para>
+        /// Reused statistics may not reflect recent writes, regardless of the consistency level or session token,
+        /// which can affect FullTextScore values and ranking.
+        /// </para>
+        /// </remarks>
+        /// <exception cref="ArgumentOutOfRangeException">The value is less than two minutes.</exception>
+        public TimeSpan? FullTextStatisticsCacheMaxAge
+        {
+            get => this.fullTextStatisticsCacheMaxAge;
+            set
+            {
+                if (value.HasValue && value.Value < FullTextStatisticsCacheMaxAgeLowerBound)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(this.FullTextStatisticsCacheMaxAge), value, "The maximum statistics cache age must be at least two minutes.");
+                }
+
+                this.fullTextStatisticsCacheMaxAge = value;
+            }
+        }
+
+        /// <summary>
+        /// Gets or sets the maximum number of cached full-text statistics per client when <see cref="FullTextStatisticsCacheMaxAge"/> is set.
+        /// </summary>
+        /// <value>
+        /// The default is 256. Each query path uses one entry for its word count and one for each search term,
+        /// and each container revision uses one entry for its document count.
+        /// </value>
+        /// <remarks>
+        /// When the limit is exceeded, the oldest statistics are evicted first. Concurrent queries can briefly exceed the limit.
+        /// </remarks>
+        /// <exception cref="ArgumentOutOfRangeException">The value is not positive.</exception>
+        public int FullTextStatisticsCacheMaxEntries
+        {
+            get => this.fullTextStatisticsCacheMaxEntries;
+            set
+            {
+                if (value <= 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(this.FullTextStatisticsCacheMaxEntries), value, "The maximum entry count must be positive.");
+                }
+
+                this.fullTextStatisticsCacheMaxEntries = value;
+            }
+        }
 
         /// <summary>
         /// Gets or sets the boolean flag to skip converting a text stream to binary and vice versa. When enabled, the request and response stream
@@ -1001,6 +1065,11 @@ namespace Microsoft.Azure.Cosmos
         internal bool EnablePartitionLevelCircuitBreaker { get; set; } = ConfigurationManager.IsPartitionLevelCircuitBreakerEnabled(defaultValue: false);
 
         /// <summary>
+        /// When true, control plane HTTP requests use a timeout policy with fewer attempts. Set by compute gateway from tenant configuration.
+        /// </summary>
+        internal bool UseReducedControlPlaneRetries { get; set; }
+
+        /// <summary>
         /// Flag from gateway to disable partition level failover. Normally, the SDK will enable partition level failover based on the account settings. 
         /// This flag will be used internally by the compute gateway as by default it will disable partition level failover.
         /// 
@@ -1219,15 +1288,11 @@ namespace Microsoft.Azure.Cosmos
         /// </summary>
         /// <remarks>
         /// If throughput bucket is also set at request level in <see cref="RequestOptions.ThroughputBucket"/>, that throughput bucket is used.
-        /// If <see cref="AllowBulkExecution"/> is set to true in CosmosClientOptions, throughput bucket can only be set at client level.
+        /// When <see cref="AllowBulkExecution"/> is set to true in CosmosClientOptions, a request-level throughput bucket is not
+        /// supported for item point operations (they are batched); set the throughput bucket at the client level instead.
         /// </remarks>
         /// <seealso href="https://aka.ms/cosmsodb-bucketing"/>
-#if PREVIEW
-        public
-#else
-        internal
-#endif
-        int? ThroughputBucket { get; set; }
+        public int? ThroughputBucket { get; set; }
 
         internal IChaosInterceptorFactory ChaosInterceptorFactory { get; set; }
 
@@ -1266,6 +1331,7 @@ namespace Microsoft.Azure.Cosmos
                 MaxTcpConnectionsPerEndpoint = this.MaxTcpConnectionsPerEndpoint,
                 EnableEndpointDiscovery = !this.LimitToEndpoint,
                 EnablePartitionLevelCircuitBreaker = this.EnablePartitionLevelCircuitBreaker,
+                UseReducedControlPlaneRetries = this.UseReducedControlPlaneRetries,
                 DisablePartitionLevelFailoverClientLevelOverride = this.DisablePartitionLevelFailover,
                 PortReuseMode = this.portReuseMode,
                 EnableTcpConnectionEndpointRediscovery = this.EnableTcpConnectionEndpointRediscovery,

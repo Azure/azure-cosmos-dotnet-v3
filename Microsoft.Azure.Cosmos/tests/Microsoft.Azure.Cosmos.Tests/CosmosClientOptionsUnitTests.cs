@@ -29,6 +29,165 @@ namespace Microsoft.Azure.Cosmos.Tests
         public const string ConnectionString = "AccountEndpoint=https://example.documents.azure.com:443/;AccountKey=NotRealKey==;";
         public Func<HttpClient> HttpClientFactoryDelegate = () => new HttpClient();
 
+        public TestContext TestContext { get; set; }
+
+        [TestMethod]
+        public void FullTextStatisticsCacheMaxAgeDefaultsAndCopies()
+        {
+            CosmosClientOptions options = new CosmosClientOptions();
+            Assert.IsNull(options.FullTextStatisticsCacheMaxAge);
+            Assert.IsNull(typeof(QueryRequestOptions).GetProperty(nameof(CosmosClientOptions.FullTextStatisticsCacheMaxAge)));
+
+            List<CacheAgeTestCase> testCases = new List<CacheAgeTestCase>
+            {
+                new CacheAgeTestCase("Null age", null),
+                new CacheAgeTestCase("Minimum age", TimeSpan.FromMinutes(2)),
+                new CacheAgeTestCase("Ten-minute age", TimeSpan.FromMinutes(10)),
+                new CacheAgeTestCase("Maximum age", TimeSpan.MaxValue),
+            };
+
+            for (int index = 0; index < testCases.Count; index++)
+            {
+                CacheAgeTestCase testCase = testCases[index];
+                this.TestContext.WriteLine($"Case {index}: {testCase}");
+                TimeSpan? maxAge = testCase.MaxAge;
+                options.FullTextStatisticsCacheMaxAge = maxAge;
+                CosmosClientOptions copy = options.Clone();
+                using CosmosClient client = new CosmosClient(
+                    AccountEndpoint, MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey, options, new MockDocumentClient());
+
+                Assert.AreNotSame(options, copy);
+                Assert.AreEqual(maxAge, copy.FullTextStatisticsCacheMaxAge);
+                Assert.AreEqual(maxAge, client.ClientOptions.FullTextStatisticsCacheMaxAge);
+                copy.FullTextStatisticsCacheMaxAge = TimeSpan.FromMinutes(3);
+                Assert.AreEqual(maxAge, options.FullTextStatisticsCacheMaxAge);
+                options.FullTextStatisticsCacheMaxAge = TimeSpan.FromMinutes(4);
+                Assert.AreEqual(maxAge, client.ClientOptions.FullTextStatisticsCacheMaxAge);
+            }
+        }
+
+        [TestMethod]
+        public void FullTextStatisticsCacheMaxAgeRejectsValuesBelowTwoMinutes()
+        {
+            TimeSpan originalMaxAge = TimeSpan.FromMinutes(5);
+            CosmosClientOptions options = new CosmosClientOptions { FullTextStatisticsCacheMaxAge = originalMaxAge };
+
+            List<CacheAgeTestCase> testCases = new List<CacheAgeTestCase>
+            {
+                new CacheAgeTestCase("Just below two minutes", TimeSpan.FromMinutes(2) - TimeSpan.FromTicks(1)),
+                new CacheAgeTestCase("Zero", TimeSpan.Zero),
+                new CacheAgeTestCase("Negative tick", TimeSpan.FromTicks(-1)),
+                new CacheAgeTestCase("Minimum value", TimeSpan.MinValue),
+            };
+
+            for (int index = 0; index < testCases.Count; index++)
+            {
+                CacheAgeTestCase testCase = testCases[index];
+                this.TestContext.WriteLine($"Case {index}: {testCase}");
+                TimeSpan maxAge = testCase.MaxAge.Value;
+                ArgumentOutOfRangeException exception = Assert.ThrowsException<ArgumentOutOfRangeException>(
+                    () => options.FullTextStatisticsCacheMaxAge = maxAge);
+
+                Assert.AreEqual(nameof(CosmosClientOptions.FullTextStatisticsCacheMaxAge), exception.ParamName);
+                Assert.AreEqual(maxAge, exception.ActualValue);
+                Assert.AreEqual(originalMaxAge, options.FullTextStatisticsCacheMaxAge);
+            }
+        }
+
+        [TestMethod]
+        public void FullTextStatisticsCacheMaxEntriesDefaultsTo256()
+        {
+            CosmosClientOptions options = new CosmosClientOptions();
+            Assert.AreEqual(256, options.FullTextStatisticsCacheMaxEntries);
+        }
+
+        [TestMethod]
+        public void FullTextStatisticsCacheSettingsAreClonedPerClient()
+        {
+            CosmosClientOptions options = new CosmosClientOptions
+            {
+                FullTextStatisticsCacheMaxEntries = 2,
+                FullTextStatisticsCacheMaxAge = TimeSpan.FromMinutes(2),
+            };
+
+            CosmosClientOptions clone = options.Clone();
+            using CosmosClient firstClient = new CosmosClient(
+                AccountEndpoint, MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey, options, new MockDocumentClient());
+
+            options.FullTextStatisticsCacheMaxEntries = 4;
+            options.FullTextStatisticsCacheMaxAge = TimeSpan.FromMinutes(3);
+
+            using CosmosClient secondClient = new CosmosClient(
+                AccountEndpoint, MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey, options, new MockDocumentClient());
+
+            Assert.AreNotSame(options, clone);
+            Assert.AreNotSame(options, firstClient.ClientOptions);
+            Assert.AreNotSame(firstClient.ClientOptions, secondClient.ClientOptions);
+            Assert.AreEqual(2, clone.FullTextStatisticsCacheMaxEntries);
+            Assert.AreEqual(TimeSpan.FromMinutes(2), clone.FullTextStatisticsCacheMaxAge);
+            Assert.AreEqual(2, firstClient.ClientOptions.FullTextStatisticsCacheMaxEntries);
+            Assert.AreEqual(TimeSpan.FromMinutes(2), firstClient.ClientOptions.FullTextStatisticsCacheMaxAge);
+
+            Assert.AreEqual(4, secondClient.ClientOptions.FullTextStatisticsCacheMaxEntries);
+            Assert.AreEqual(TimeSpan.FromMinutes(3), secondClient.ClientOptions.FullTextStatisticsCacheMaxAge);
+
+            clone.FullTextStatisticsCacheMaxEntries = 8;
+            clone.FullTextStatisticsCacheMaxAge = TimeSpan.FromMinutes(4);
+            Assert.AreEqual(4, options.FullTextStatisticsCacheMaxEntries);
+            Assert.AreEqual(TimeSpan.FromMinutes(3), options.FullTextStatisticsCacheMaxAge);
+        }
+
+        [TestMethod]
+        public void FullTextStatisticsCacheSettingsAcceptValidLimits()
+        {
+            List<CacheLimitTestCase> testCases = new List<CacheLimitTestCase>
+            {
+                new CacheLimitTestCase("Minimum capacity", 1),
+                new CacheLimitTestCase("Maximum capacity", int.MaxValue),
+            };
+
+            for (int index = 0; index < testCases.Count; index++)
+            {
+                CacheLimitTestCase testCase = testCases[index];
+                this.TestContext.WriteLine($"Case {index}: {testCase}");
+                CosmosClientOptions options = new CosmosClientOptions
+                {
+                    FullTextStatisticsCacheMaxEntries = testCase.Entries,
+                };
+
+                using CosmosClient client = new CosmosClient(
+                    AccountEndpoint, MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey, options, new MockDocumentClient());
+                Assert.AreEqual(testCase.Entries, client.ClientOptions.FullTextStatisticsCacheMaxEntries);
+            }
+        }
+
+        [TestMethod]
+        public void FullTextStatisticsCacheSettingsRejectInvalidLimits()
+        {
+            List<CacheLimitTestCase> testCases = new List<CacheLimitTestCase>
+            {
+                new CacheLimitTestCase("Zero capacity", 0),
+                new CacheLimitTestCase("Negative capacity", -1),
+                new CacheLimitTestCase("Minimum integer capacity", int.MinValue),
+            };
+
+            for (int index = 0; index < testCases.Count; index++)
+            {
+                CacheLimitTestCase testCase = testCases[index];
+                this.TestContext.WriteLine($"Case {index}: {testCase}");
+                CosmosClientOptions options = new CosmosClientOptions
+                {
+                    FullTextStatisticsCacheMaxEntries = 4,
+                };
+
+                ArgumentOutOfRangeException exception = Assert.ThrowsException<ArgumentOutOfRangeException>(
+                    () => options.FullTextStatisticsCacheMaxEntries = testCase.Entries);
+                Assert.AreEqual(nameof(CosmosClientOptions.FullTextStatisticsCacheMaxEntries), exception.ParamName);
+                Assert.AreEqual(testCase.Entries, exception.ActualValue);
+                Assert.AreEqual(4, options.FullTextStatisticsCacheMaxEntries);
+            }
+        }
+
         [TestMethod]
         public void VerifyCosmosConfigurationPropertiesGetUpdated()
         {
@@ -764,7 +923,11 @@ namespace Microsoft.Azure.Cosmos.Tests
                 if (appName)
                 {
                     Assert.AreEqual(userAgentSuffix, cosmosClientOptions.ApplicationName);
-                    cosmosClient.DocumentClient.ConnectionPolicy.UserAgentContainer.AppendFeatures(cosmosClientOptions.ApplicationName);
+
+                    // The application name reaches the container via the user-agent suffix (as it does in
+                    // production through ConnectionPolicy.UserAgentSuffix), not via AppendFeatures, which is
+                    // reserved for feature flags.
+                    cosmosClient.DocumentClient.ConnectionPolicy.UserAgentContainer.Suffix = cosmosClientOptions.ApplicationName;
                 }
                 else
                 {
@@ -801,6 +964,67 @@ namespace Microsoft.Azure.Cosmos.Tests
                 Environment.SetEnvironmentVariable(ConfigurationManager.BinaryEncodingEnabled, null);
                 Environment.SetEnvironmentVariable(ConfigurationManager.ThinClientModeEnabled, null);
             }
+        }
+
+        [TestMethod]
+        [Owner("aavasthy")]
+        public void UserAgentContainer_AppendFeatures_DynamicallyAddsReplacesAndRemovesFeatureFlag()
+        {
+            // No customer suffix: flag is added, replaced (incl. hex values), and removed cleanly, never duplicated.
+            Cosmos.UserAgentContainer noSuffix = new Cosmos.UserAgentContainer(clientId: 0);
+            noSuffix.AppendFeatures("F4");
+            Assert.IsTrue(noSuffix.UserAgent.EndsWith("F4"), noSuffix.UserAgent);
+
+            noSuffix.AppendFeatures("F4");
+            Assert.IsTrue(noSuffix.UserAgent.EndsWith("F4"), "Re-appending the same flag must not duplicate it: " + noSuffix.UserAgent);
+            Assert.IsFalse(noSuffix.UserAgent.Contains("F4|F4"), noSuffix.UserAgent);
+
+            noSuffix.AppendFeatures("FC");
+            Assert.IsTrue(noSuffix.UserAgent.EndsWith("FC"), "Hex feature flags must replace the previous flag: " + noSuffix.UserAgent);
+            Assert.IsFalse(noSuffix.UserAgent.Contains("F4"), noSuffix.UserAgent);
+
+            noSuffix.AppendFeatures(string.Empty);
+            Assert.IsFalse(noSuffix.UserAgent.Contains("FC"), "Empty features must remove the flag: " + noSuffix.UserAgent);
+
+            // Customer suffix (including hex-like and pipe-containing names) must be preserved verbatim.
+            foreach (string appName in new[] { "myApp", "Facade", "Face|X" })
+            {
+                Cosmos.UserAgentContainer withSuffix = new Cosmos.UserAgentContainer(clientId: 0)
+                {
+                    Suffix = appName
+                };
+
+                withSuffix.AppendFeatures("F4");
+                Assert.IsTrue(withSuffix.UserAgent.EndsWith(appName), withSuffix.UserAgent);
+                Assert.IsTrue(withSuffix.UserAgent.Contains("F4|" + appName), withSuffix.UserAgent);
+
+                withSuffix.AppendFeatures("FF");
+                Assert.IsTrue(withSuffix.UserAgent.EndsWith(appName), withSuffix.UserAgent);
+                Assert.IsTrue(withSuffix.UserAgent.Contains("FF|" + appName), withSuffix.UserAgent);
+                Assert.IsFalse(withSuffix.UserAgent.Contains("F4"), withSuffix.UserAgent);
+
+                withSuffix.AppendFeatures(string.Empty);
+                Assert.IsTrue(withSuffix.UserAgent.EndsWith(appName), "Customer suffix must survive flag removal: " + withSuffix.UserAgent);
+                Assert.IsFalse(withSuffix.UserAgent.Contains("FF|"), withSuffix.UserAgent);
+            }
+        }
+
+        [TestMethod]
+        [Owner("aavasthy")]
+        public void GetUserAgentFeatures_ThinClientFlag_RequiresLiveEndpointAvailability()
+        {
+            // Capable client, service currently advertising thin-client endpoints => F4 present.
+            using MockDocumentClient capableWithEndpoints = new MockDocumentClient(thinClient: true);
+            Assert.AreEqual("F4", capableWithEndpoints.GetUserAgentFeatures());
+
+            // Capable client, but service is not advertising thin-client endpoints => F4 absent.
+            capableWithEndpoints.thinClientEndpointsAvailable = false;
+            Assert.AreEqual(string.Empty, capableWithEndpoints.GetUserAgentFeatures());
+
+            // Not thin-capable: a stale availability flag must not surface F4.
+            using MockDocumentClient notCapable = new MockDocumentClient(thinClient: false);
+            notCapable.thinClientEndpointsAvailable = true;
+            Assert.AreEqual(string.Empty, notCapable.GetUserAgentFeatures());
         }
 
         [TestMethod]
@@ -1631,6 +1855,36 @@ namespace Microsoft.Azure.Cosmos.Tests
             RemoteCertificateValidationCallback? httpClientRemoreCertValidationCallback = socketsHttpHandler.SslOptions.RemoteCertificateValidationCallback;
             Assert.IsNotNull(httpClientRemoreCertValidationCallback);
 #nullable disable
+        }
+
+        private readonly struct CacheAgeTestCase
+        {
+            public CacheAgeTestCase(string name, TimeSpan? maxAge)
+            {
+                this.Name = name;
+                this.MaxAge = maxAge;
+            }
+
+            public string Name { get; }
+
+            public TimeSpan? MaxAge { get; }
+
+            public override string ToString() => $"{this.Name}: MaxAge={this.MaxAge?.ToString() ?? "<null>"}";
+        }
+
+        private readonly struct CacheLimitTestCase
+        {
+            public CacheLimitTestCase(string name, int entries)
+            {
+                this.Name = name;
+                this.Entries = entries;
+            }
+
+            public string Name { get; }
+
+            public int Entries { get; }
+
+            public override string ToString() => $"{this.Name}: Entries={this.Entries}";
         }
 
         private class TestWebProxy : IWebProxy

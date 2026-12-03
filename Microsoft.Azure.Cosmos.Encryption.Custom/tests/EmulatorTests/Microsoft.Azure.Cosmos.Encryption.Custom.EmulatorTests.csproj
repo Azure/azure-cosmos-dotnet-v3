@@ -48,6 +48,10 @@
     <ProjectReference Include="..\..\src\Microsoft.Azure.Cosmos.Encryption.Custom.csproj" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(SdkProjectRef)' == 'True' and '$(ProjectRef)' != 'True'">
+    <PackageReference Include="Microsoft.HybridRow" Version="[$(HybridRowVersion)]" PrivateAssets="All" />
+  </ItemGroup>
+
   <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
     <_CompatMatrixWorkerProject Include="..\CompatMatrix\Released\CompatMatrix.Released.csproj" />
     <_CompatMatrixWorkerProject Include="..\CompatMatrix\Current\CompatMatrix.Current.csproj" />

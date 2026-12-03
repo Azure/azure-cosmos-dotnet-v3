@@ -19,8 +19,10 @@ namespace Microsoft.Azure.Cosmos.Tests
     using Microsoft.Azure.Cosmos.Handlers;
     using Microsoft.Azure.Cosmos.Scripts;
     using Microsoft.Azure.Cosmos.Telemetry;
+    using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
+    using Moq;
     using Newtonsoft.Json;
 
     [TestClass]
@@ -174,6 +176,92 @@ namespace Microsoft.Azure.Cosmos.Tests
             requestMessage.RequestOptions = options;
 
             await invoker.SendAsync(requestMessage, new CancellationToken());
+        }
+
+        [DataTestMethod]
+        [DataRow(ConnectionMode.Gateway, true, "[\"tenant\"]", (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, false, "[\"tenant\"]", (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Direct, true, "[\"tenant\"]", (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Direct, false, "[\"tenant\"]", (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, true, "[\"tenant\",\"user\"]", (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, false, "[\"tenant\",\"user\"]", (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Direct, true, "[\"tenant\",\"user\"]", (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Direct, false, "[\"tenant\",\"user\"]", (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, true, "[\"tenant\"]", (int)OperationType.ReadFeed)]
+        public async Task PrefixHeaderPreservesPhysicalPartitionRouting(ConnectionMode connectionMode, bool exactRange, string prefixJson, int operation)
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(builder =>
+            {
+                if (connectionMode == ConnectionMode.Gateway)
+                {
+                    builder.WithConnectionModeGateway();
+                }
+                else
+                {
+                    builder.WithConnectionModeDirect();
+                }
+            });
+
+            IReadOnlyList<PartitionKeyRange> overlappingRanges = new[]
+            {
+                new PartitionKeyRange
+                {
+                    Id = "1",
+                    MinInclusive = exactRange ? "10" : "00",
+                    MaxExclusive = exactRange ? "20" : "FF"
+                }
+            };
+
+            Mock.Get(await client.DocumentClient.GetPartitionKeyRangeCacheAsync(NoOpTrace.Singleton))
+                .Setup(cache => cache.TryGetOverlappingRangesAsync(
+                    It.IsAny<string>(), It.IsAny<Documents.Routing.Range<string>>(), It.IsAny<ITrace>(), It.IsAny<bool>()))
+                .ReturnsAsync(overlappingRanges);
+            Mock<ContainerInternal> container = MockCosmosUtil.CreateMockContainer("testDb", "testColl");
+            ContainerProperties properties = ContainerProperties.CreateWithResourceId("testCollRid");
+            properties.Id = "testColl";
+            properties.PartitionKeyPaths = new[] { "/tenant", "/user", "/session" };
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(
+                It.IsAny<bool>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).ReturnsAsync(properties);
+            Mock<Cosmos.Database> database = new Mock<Cosmos.Database>();
+            database.Setup(d => d.Id).Returns("testDb");
+            container.Setup(c => c.Database).Returns(database.Object);
+
+            bool sent = false;
+            RequestInvokerHandler invoker = new RequestInvokerHandler(client, null, null, null, null)
+            {
+                InnerHandler = new TestHandler((request, token) =>
+                {
+                    sent = true;
+                    Assert.AreEqual("1", request.PartitionKeyRangeId.PartitionKeyRangeId);
+                    Assert.IsNull(request.Headers.PartitionKey);
+                    string expectedHeader = (OperationType)operation == OperationType.Query ? prefixJson : null;
+                    Assert.AreEqual(expectedHeader, request.Headers["x-ms-documentdb-partialpartitionkey"]);
+                    Assert.AreEqual(expectedHeader, request.ToDocumentServiceRequest().Headers["x-ms-documentdb-partialpartitionkey"]);
+                    Assert.AreEqual(exactRange ? null : "10", request.Headers.StartEpk);
+                    Assert.AreEqual(exactRange ? null : "20", request.Headers.EndEpk);
+                    return TestHandler.ReturnSuccess();
+                })
+            };
+
+            Assert.IsTrue(Cosmos.PartitionKey.TryParseJsonString(prefixJson, out Cosmos.PartitionKey partitionKey));
+            using ResponseMessage response = await invoker.SendAsync(
+                "dbs/testDb/colls/testColl",
+                ResourceType.Document,
+                (OperationType)operation,
+                new QueryRequestOptions
+                {
+                    PartitionKey = partitionKey
+                },
+                container.Object,
+                new FeedRangeEpk(new Documents.Routing.Range<string>("10", "20", true, false)),
+                streamPayload: null,
+                requestEnricher: null,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+            Assert.IsTrue(response.IsSuccessStatusCode);
+            Assert.IsTrue(sent);
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(
+                false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [TestMethod]
@@ -522,16 +610,34 @@ namespace Microsoft.Azure.Cosmos.Tests
         [TestMethod]
         public async Task TestRequestThroughputBucketWithBulkExecution()
         {
+            // Regression guard for the removed handler-level guard: previously RequestInvokerHandler
+            // threw when a request-level ThroughputBucket was set while AllowBulkExecution was true.
+            // That guard fired in the wrong place - item point operations never reach the handler under
+            // bulk (they are batched and rejected earlier in BatchAsyncContainerExecutor), while everything
+            // that does reach the handler (queries, change feed, stored procs, batch, container/DB ops)
+            // was thrown incorrectly. This test drives the handler directly with bulk enabled and verifies
+            // it now sets the header to the request-level value instead of throwing.
+            int requestBucket = 1;
+
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(
                accountConsistencyLevel: null,
                customizeClientBuilder: builder => builder.WithBulkExecution(true));
+
+            TestHandler testHandler = new TestHandler((request, cancellationToken) =>
+            {
+                Assert.AreEqual(requestBucket.ToString(), request.Headers[HttpConstants.HttpHeaders.ThroughputBucket]);
+                return TestHandler.ReturnSuccess();
+            });
 
             RequestInvokerHandler invoker = new RequestInvokerHandler(
                 client,
                 requestedClientConsistencyLevel: null,
                 requestedClientReadConsistencyStrategy: null,
                 requestedClientPriorityLevel: null,
-                requestedClientThroughputBucket: null);
+                requestedClientThroughputBucket: null)
+            {
+                InnerHandler = testHandler
+            };
 
             RequestMessage requestMessage = new RequestMessage(HttpMethod.Get, new System.Uri("https://dummy.documents.azure.com:443/dbs"))
             {
@@ -541,21 +647,10 @@ namespace Microsoft.Azure.Cosmos.Tests
             requestMessage.OperationType = OperationType.Read;
             requestMessage.RequestOptions = new RequestOptions
             {
-                ThroughputBucket = 1
+                ThroughputBucket = requestBucket
             };
 
-            try
-            {
-                await invoker.SendAsync(requestMessage, new CancellationToken());
-                Assert.Fail();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine(ex.ToString());
-                Assert.AreEqual(typeof(ArgumentException), ex.GetType()) ;
-                Assert.AreEqual("ThroughputBucket cannot be set in RequestOptions when AllowBulkExecution is set to true. " +
-                    "Instead, set ThroughputBucket only in ClientOptions.", ex.Message);
-            }
+            await invoker.SendAsync(requestMessage, new CancellationToken());
         }
 
         [TestMethod]

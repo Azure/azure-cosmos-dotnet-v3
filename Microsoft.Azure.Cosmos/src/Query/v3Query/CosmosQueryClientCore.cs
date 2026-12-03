@@ -18,7 +18,9 @@ namespace Microsoft.Azure.Cosmos
     using Microsoft.Azure.Cosmos.Query.Core;
     using Microsoft.Azure.Cosmos.Query.Core.Metrics;
     using Microsoft.Azure.Cosmos.Query.Core.Monads;
+    using Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.Pagination;
+    using Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting;
     using Microsoft.Azure.Cosmos.Query.Core.QueryClient;
     using Microsoft.Azure.Cosmos.Query.Core.QueryPlan;
     using Microsoft.Azure.Cosmos.Routing;
@@ -52,6 +54,8 @@ namespace Microsoft.Azure.Cosmos
 
         public override Action<IQueryable> OnExecuteScalarQueryCallback => this.documentClient.OnExecuteScalarQueryCallback;
 
+        public override HybridSearchStatisticsCacheFactory HybridSearchStatisticsCacheFactory => this.clientContext.HybridSearchStatisticsCacheFactory;
+
         public override async Task<ContainerQueryProperties> GetCachedContainerQueryPropertiesAsync(
             string containerLink,
             PartitionKey? partitionKey,
@@ -80,13 +84,25 @@ namespace Microsoft.Azure.Cosmos
                 };
             }
 
+            IEnumerable<ISecondaryIndexMetadata> globalSecondaryIndexes = Array.Empty<ISecondaryIndexMetadata>();
+            if (this.clientContext.ClientOptions.EnableSecondaryIndexRouting)
+            {
+                globalSecondaryIndexes =
+                    await this.clientContext.SecondaryIndexMetadataCache.GetSecondaryIndexMetadataAsync(
+                        containerProperties,
+                        trace,
+                        cancellationToken: cancellationToken);
+            }
+
             return new ContainerQueryProperties(
                 containerProperties.ResourceId,
+                containerProperties.ETag,
                 effectivePartitionKeyRange,
                 containerProperties.PartitionKey,
                 containerProperties.VectorEmbeddingPolicy,
                 containerProperties.GeospatialConfig.GeospatialType,
-                this.documentClient.UseLengthAwareRangeComparer);
+                this.documentClient.UseLengthAwareRangeComparer,
+                globalSecondaryIndexes);
         }
 
         public override async Task<TryCatch<PartitionedQueryExecutionInfo>> TryGetPartitionedQueryExecutionInfoAsync(
@@ -183,16 +199,24 @@ namespace Microsoft.Azure.Cosmos
             SqlQuerySpec sqlQuerySpec,
             PartitionKey? partitionKey,
             string supportedQueryFeatures,
+            IReadOnlyList<string> excludeRegions,
             Guid clientQueryCorrelationId,
             ITrace trace,
             CancellationToken cancellationToken)
         {
+            // Mirrors the real query's RequestOptions.ExcludeRegions handling (RequestMessage.cs) so that
+            // gateway query-plan requests honor caller-specified excluded regions the same way a regular
+            // Query request does, instead of always defaulting to the unfiltered/preferred read-endpoint list.
+            RequestOptions requestOptions = (excludeRegions != null && excludeRegions.Count > 0)
+                ? new RequestOptions { ExcludeRegions = excludeRegions.ToList() }
+                : null;
+
             PartitionedQueryExecutionInfo partitionedQueryExecutionInfo;
             using (ResponseMessage message = await this.clientContext.ProcessResourceOperationStreamAsync(
                 resourceUri: resourceUri,
                 resourceType: resourceType,
                 operationType: operationType,
-                requestOptions: null,
+                requestOptions: requestOptions,
                 feedRange: partitionKey.HasValue ? new FeedRangePartitionKey(partitionKey.Value) : null,
                 cosmosContainerCore: this.cosmosContainerCore,
                 streamPayload: this.clientContext.SerializerCore.ToStreamSqlQuerySpec(sqlQuerySpec, resourceType),

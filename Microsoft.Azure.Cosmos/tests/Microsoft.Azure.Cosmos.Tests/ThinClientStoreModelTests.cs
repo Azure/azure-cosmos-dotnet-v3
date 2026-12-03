@@ -205,6 +205,99 @@ namespace Microsoft.Azure.Cosmos
         }
 
 
+        [TestMethod]
+        [Owner("aavasthy")]
+        public async Task ProcessMessageAsync_AfterServiceAdvertisesThinLocations_RoutesViaThinClient()
+        {
+            int thinClientInvocations = 0;
+            MockThinClientStoreClient thinClientStoreClient = new(
+                (request, resourceType, uri, endpoint, accountName, cache, ct) =>
+                {
+                    Interlocked.Increment(ref thinClientInvocations);
+                    return Task.FromResult(new DocumentServiceResponse(Stream.Null, new StoreResponseNameValueCollection(), HttpStatusCode.OK));
+                });
+
+            int gatewayInvocations = 0;
+            Mock<CosmosHttpClient> mockHttpClient = new();
+            mockHttpClient
+                .Setup(c => c.SendHttpAsync(
+                    It.IsAny<Func<ValueTask<HttpRequestMessage>>>(),
+                    It.IsAny<ResourceType>(),
+                    It.IsAny<HttpTimeoutPolicy>(),
+                    It.IsAny<IClientSideRequestStatistics>(),
+                    It.IsAny<CancellationToken>(),
+                    It.IsAny<DocumentServiceRequest>()))
+                .Callback(() => Interlocked.Increment(ref gatewayInvocations))
+                .ReturnsAsync(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("Response") });
+
+            ThinClientStoreModel storeModel = this.BuildStoreModel(
+                out GlobalEndpointManager endpointManager,
+                advertiseThinClientLocations: false,
+                httpClient: mockHttpClient.Object);
+            ReplaceThinClientStoreClientField(storeModel, thinClientStoreClient);
+
+            // Phase 1: no thin-client locations advertised → request stays on the gateway HTTP path.
+            await storeModel.ProcessMessageAsync(CreateDocumentRequest(OperationType.Create));
+            Assert.AreEqual(0, thinClientInvocations, "Thin-client must NOT be invoked before the service advertises thin locations.");
+            Assert.AreEqual(1, gatewayInvocations, "First request must route via the gateway HTTP path while thin-client is unavailable.");
+
+            // Phase 2: service advertises (and probes healthy) thin-client locations on the next account refresh.
+            TestUtils.EnableThinClientLocationsForTest(endpointManager);
+            TestUtils.MarkThinClientEndpointsHealthyForTest(endpointManager);
+
+            await storeModel.ProcessMessageAsync(CreateDocumentRequest(OperationType.Create));
+            Assert.AreEqual(1, thinClientInvocations, "Second request must route via thin-client on the very next dispatch after locations are advertised.");
+            Assert.AreEqual(1, gatewayInvocations, "Gateway HTTP path must NOT be invoked again once thin-client becomes available.");
+        }
+
+
+        [TestMethod]
+        [Owner("aavasthy")]
+        public void WillRouteToThinClient_TracksLiveRoutingDecision_ForDiagnosticsLabel()
+        {
+            ThinClientStoreModel storeModel = this.BuildStoreModel(
+                out GlobalEndpointManager endpointManager,
+                advertiseThinClientLocations: false);
+            DocumentServiceRequest request = CreateDocumentRequest(OperationType.Create);
+
+            // No thin-client locations advertised: the request is served by the inherited gateway path, so the
+            // transport diagnostics label must report GatewayStoreModel, not ThinClientStoreModel.
+            Assert.IsFalse(
+                storeModel.WillRouteToThinClient(request),
+                "Request served by the gateway fall-back must not be labelled as ThinClientStoreModel.");
+
+            // Service advertises (and probes healthy) thin-client locations on the next refresh.
+            TestUtils.EnableThinClientLocationsForTest(endpointManager);
+            TestUtils.MarkThinClientEndpointsHealthyForTest(endpointManager);
+
+            Assert.IsTrue(
+                storeModel.WillRouteToThinClient(request),
+                "Request dispatched through the thin-client proxy must be labelled as ThinClientStoreModel.");
+        }
+
+
+        [DataTestMethod]
+        [Owner("aavasthy")]
+        [DataRow(false, false, false, DisplayName = "No thin locations + PPAF/PPCB off -> not resolved (fast path)")]
+        [DataRow(true, false, true, DisplayName = "No thin locations + PPCB on -> resolved (base honoured)")]
+        [DataRow(false, true, true, DisplayName = "No thin locations + PPAF on -> resolved (base honoured)")]
+        public void ShouldResolvePartitionKeyRange_NoThinLocations_HonoursBaseDecision(
+            bool partitionLevelCircuitBreakerEnabled,
+            bool partitionLevelAutomaticFailoverEnabled,
+            bool expected)
+        {
+            ThinClientStoreModel storeModel = this.BuildDecisionStoreModel(
+                advertiseThinClientLocations: false,
+                partitionLevelCircuitBreakerEnabled: partitionLevelCircuitBreakerEnabled,
+                partitionLevelAutomaticFailoverEnabled: partitionLevelAutomaticFailoverEnabled);
+
+            Assert.AreEqual(
+                expected,
+                InvokeShouldResolvePartitionKeyRange(storeModel),
+                "Without thin-client locations, ShouldResolvePartitionKeyRange must exactly mirror the base PPAF/PPCB-gated decision.");
+        }
+
+
         /// <summary>
         /// When a thin-client request transparently falls back to the Gateway V1 HTTP path (because the
         /// request is not thin-client-routable), it must send the <c>x-ms-noretry-449</c> opt-out header.
@@ -409,6 +502,337 @@ namespace Microsoft.Azure.Cosmos
         }
 
 
+        [DataTestMethod]
+        [Owner("aavasthy")]
+        [DataRow("0:1#52,1:1#40", "1:1#52", false, DisplayName = "Compound token is scoped to the target range, merged with its parent")]
+        [DataRow("0:1#52,1:1#40", "1:1#52", true, DisplayName = "Caller's token is restored after a failed attempt")]
+        [DataRow("0:1#52", "0:1#52", false, DisplayName = "Single-segment token is sent unchanged")]
+        public async Task ProcessMessageAsync_SessionToken_SendsTargetRangeTokenAndRestoresCallerToken(
+            string callerToken,
+            string expectedProxyToken,
+            bool proxyFails)
+        {
+            ThinClientStoreModel storeModel = this.BuildSessionScopingStoreModel(out Uri thinClientEndpoint);
+            MockThinClientStoreClient thinClientStoreClient = new(
+                (req, _, uri, _, _, _, _) => proxyFails
+                    ? throw new DocumentClientException(
+                        message: "Service Unavailable",
+                        innerException: null,
+                        responseHeaders: new StoreResponseNameValueCollection(),
+                        statusCode: HttpStatusCode.ServiceUnavailable,
+                        requestUri: uri)
+                    : Task.FromResult(new DocumentServiceResponse(Stream.Null, new StoreResponseNameValueCollection(), HttpStatusCode.OK)));
+            ReplaceThinClientStoreClientField(storeModel, thinClientStoreClient);
+
+            DocumentServiceRequest request = CreatePartitionedDocumentRequest();
+            request.Headers[HttpConstants.HttpHeaders.SessionToken] = callerToken;
+            // ClientRetryPolicy pins the proxy endpoint before dispatch.
+            request.RequestContext.RouteToLocation(thinClientEndpoint);
+
+            if (proxyFails)
+            {
+                await Assert.ThrowsExceptionAsync<DocumentClientException>(() => storeModel.ProcessMessageAsync(request));
+            }
+            else
+            {
+                await storeModel.ProcessMessageAsync(request);
+            }
+
+            Assert.AreEqual(expectedProxyToken, thinClientStoreClient.LastAttemptSessionToken);
+            Assert.AreEqual(
+                callerToken,
+                request.Headers[HttpConstants.HttpHeaders.SessionToken],
+                "The caller's token must stay intact so a retry can rescope it against the range it resolves.");
+        }
+
+        [DataTestMethod]
+        [Owner("aavasthy")]
+        [DataRow("0:1#30,2:1#50", 0, DisplayName = "Known ranges without target progress: no refresh")]
+        [DataRow("5:1#12,9:1#40", 1, DisplayName = "Incorrect token (ranges unknown even after one refresh): no 410, sent without a token")]
+        public async Task ProcessMessageAsync_CompoundSessionTokenWithoutTargetProgress_SendsNoTokenToProxy(
+            string compoundToken,
+            int expectedRoutingMapRefreshes)
+        {
+            // "0" is the retired parent of "2"; the request targets "1".
+            ThinClientStoreModel storeModel = this.BuildSessionScopingStoreModel(
+                out Uri thinClientEndpoint,
+                out Mock<PartitionKeyRangeCache> partitionKeyRangeCache,
+                CreateRoutingMap(CreateRange("1", "", "80"), CreateRange("2", "80", "FF", "0")));
+            MockThinClientStoreClient thinClientStoreClient = CreateSuccessfulThinClientStoreClient(storeModel);
+
+            DocumentServiceRequest request = CreateRangeTargetedDocumentRequest("1");
+            request.Headers[HttpConstants.HttpHeaders.SessionToken] = compoundToken;
+            request.RequestContext.RouteToLocation(thinClientEndpoint);
+
+            await storeModel.ProcessMessageAsync(request);
+
+            VerifyRoutingMapRefreshes(partitionKeyRangeCache, Times.Exactly(expectedRoutingMapRefreshes));
+            Assert.AreEqual(1, thinClientStoreClient.InvocationCount, "The request must stay on the thin-client proxy; there is no Gateway V1 fallback.");
+            Assert.IsNull(thinClientStoreClient.LastAttemptSessionToken);
+        }
+
+        [TestMethod]
+        [Owner("aavasthy")]
+        public async Task ProcessMessageAsync_CompoundSessionTokenAheadOfStaleRoutingMap_RefreshesAndScopesToChildRange()
+        {
+            // The client's map still has parent "0"; the token already carries progress for its children "1" and "2".
+            const string compoundToken = "1:1#40,2:1#50";
+            ThinClientStoreModel storeModel = this.BuildSessionScopingStoreModel(
+                out Uri thinClientEndpoint,
+                out Mock<PartitionKeyRangeCache> partitionKeyRangeCache,
+                cachedRoutingMap: CreateRoutingMap(CreateRange("0", "", "FF")),
+                refreshedRoutingMap: CreateRoutingMap(CreateRange("1", "", "80", "0"), CreateRange("2", "80", "FF", "0")));
+            MockThinClientStoreClient thinClientStoreClient = CreateSuccessfulThinClientStoreClient(storeModel);
+
+            DocumentServiceRequest request = CreatePartitionedDocumentRequest();
+            request.Headers[HttpConstants.HttpHeaders.SessionToken] = compoundToken;
+            request.RequestContext.RouteToLocation(thinClientEndpoint);
+
+            await storeModel.ProcessMessageAsync(request);
+
+            VerifyRoutingMapRefreshes(partitionKeyRangeCache, Times.Once());
+            string childRangeId = thinClientStoreClient.LastAttemptPartitionKeyRangeId;
+            Assert.IsTrue(childRangeId == "1" || childRangeId == "2", "The proxy request must target the child range from the refreshed map.");
+            Assert.AreEqual(
+                childRangeId == "1" ? "1:1#40" : "2:1#50",
+                thinClientStoreClient.LastAttemptSessionToken,
+                "The child's progress must be enforced instead of being dropped against the stale parent range.");
+        }
+
+        [TestMethod]
+        [Owner("aavasthy")]
+        public async Task ProcessMessageAsync_CompoundSessionTokenForSplitTargetRange_SendsRequestWithoutToken()
+        {
+            ThinClientStoreModel storeModel = this.BuildSessionScopingStoreModel(
+                out Uri thinClientEndpoint,
+                out Mock<PartitionKeyRangeCache> partitionKeyRangeCache,
+                cachedRoutingMap: CreateRoutingMap(CreateRange("0", "", "FF")),
+                refreshedRoutingMap: CreateRoutingMap(CreateRange("1", "", "80", "0"), CreateRange("2", "80", "FF", "0")));
+            MockThinClientStoreClient thinClientStoreClient = CreateSuccessfulThinClientStoreClient(storeModel);
+
+            DocumentServiceRequest request = CreateRangeTargetedDocumentRequest("0");
+            request.Headers[HttpConstants.HttpHeaders.SessionToken] = "1:1#40,2:1#50";
+            request.RequestContext.RouteToLocation(thinClientEndpoint);
+
+            await storeModel.ProcessMessageAsync(request);
+
+            VerifyRoutingMapRefreshes(partitionKeyRangeCache, Times.Once());
+            Assert.AreEqual(1, thinClientStoreClient.InvocationCount, "Token scoping must not fail the request; the service reports the split.");
+            Assert.IsNull(thinClientStoreClient.LastAttemptSessionToken);
+            Assert.AreEqual("0", thinClientStoreClient.LastAttemptPartitionKeyRangeId, "The request must be routed exactly as it would be without a session token.");
+        }
+
+        [TestMethod]
+        [Owner("aavasthy")]
+        public async Task ProcessMessageAsync_CompoundSessionTokenWhenRoutingMapUnavailable_SendsRequestWithoutToken()
+        {
+            // A null routing map means the partition key ranges couldn't be read (e.g. the container was recreated).
+            ThinClientStoreModel storeModel = this.BuildSessionScopingStoreModel(
+                out Uri thinClientEndpoint,
+                out Mock<PartitionKeyRangeCache> partitionKeyRangeCache,
+                cachedRoutingMap: null);
+            MockThinClientStoreClient thinClientStoreClient = CreateSuccessfulThinClientStoreClient(storeModel);
+
+            DocumentServiceRequest request = CreatePartitionedDocumentRequest();
+            request.Headers[HttpConstants.HttpHeaders.SessionToken] = "1:1#40,2:1#50";
+            request.RequestContext.RouteToLocation(thinClientEndpoint);
+
+            await storeModel.ProcessMessageAsync(request);
+
+            VerifyRoutingMapRefreshes(partitionKeyRangeCache, Times.Never());
+            Assert.AreEqual(1, thinClientStoreClient.InvocationCount, "Token scoping must not fail the request; the service response drives the existing retries.");
+            Assert.IsNull(thinClientStoreClient.LastAttemptSessionToken);
+        }
+
+        [DataTestMethod]
+        [Owner("aavasthy")]
+        [DataRow((int)OperationType.Create, null, ConsistencyLevel.Session, DisplayName = "Write on a single-write account")]
+        [DataRow((int)OperationType.Read, "Eventual", ConsistencyLevel.Session, DisplayName = "Read relaxed to eventual by the request")]
+        [DataRow((int)OperationType.Read, null, ConsistencyLevel.Eventual, DisplayName = "Read on an eventual-consistency account")]
+        public async Task ProcessMessageAsync_CompoundSessionTokenWhereSessionDoesNotApply_SendsNoToken(
+            int operationType,
+            string requestConsistencyLevel,
+            ConsistencyLevel defaultConsistencyLevel)
+        {
+            ThinClientStoreModel storeModel = this.BuildSessionScopingStoreModel(
+                out Uri thinClientEndpoint,
+                out Mock<PartitionKeyRangeCache> partitionKeyRangeCache,
+                CreateRoutingMap(CreateRange("1", "", "FF", "0")),
+                defaultConsistencyLevel: defaultConsistencyLevel);
+            MockThinClientStoreClient thinClientStoreClient = CreateSuccessfulThinClientStoreClient(storeModel);
+
+            OperationType operation = (OperationType)operationType;
+            DocumentServiceRequest request = DocumentServiceRequest.Create(
+                operation,
+                ResourceType.Document,
+                operation == OperationType.Create ? "/dbs/test/colls/test" : "/dbs/test/colls/test/docs/test",
+                AuthorizationTokenType.PrimaryMasterKey);
+            request.Headers[HttpConstants.HttpHeaders.PartitionKey] = "[\"test\"]";
+            request.RequestContext = new DocumentServiceRequestContext();
+            if (requestConsistencyLevel != null)
+            {
+                request.Headers[HttpConstants.HttpHeaders.ConsistencyLevel] = requestConsistencyLevel;
+            }
+
+            request.Headers[HttpConstants.HttpHeaders.SessionToken] = "0:1#52,1:1#40";
+            request.RequestContext.RouteToLocation(thinClientEndpoint);
+
+            await storeModel.ProcessMessageAsync(request);
+
+            Assert.AreEqual(1, thinClientStoreClient.InvocationCount);
+            Assert.IsNull(thinClientStoreClient.LastAttemptSessionToken, "Session progress isn't enforced here, matching the gateway's own session token rules.");
+            VerifyRoutingMapRefreshes(partitionKeyRangeCache, Times.Never());
+        }
+
+        [TestMethod]
+        [Owner("aavasthy")]
+        public async Task ProcessMessageAsync_MalformedCompoundSessionToken_ThrowsBadRequestWithoutCallingProxy()
+        {
+            ThinClientStoreModel storeModel = this.BuildSessionScopingStoreModel(out Uri thinClientEndpoint);
+            MockThinClientStoreClient thinClientStoreClient = CreateSuccessfulThinClientStoreClient(storeModel);
+
+            DocumentServiceRequest request = CreatePartitionedDocumentRequest();
+            request.Headers[HttpConstants.HttpHeaders.SessionToken] = "1:1#52,garbage";
+            request.RequestContext.RouteToLocation(thinClientEndpoint);
+
+            await Assert.ThrowsExceptionAsync<BadRequestException>(() => storeModel.ProcessMessageAsync(request));
+
+            Assert.AreEqual(0, thinClientStoreClient.InvocationCount);
+        }
+
+        private static MockThinClientStoreClient CreateSuccessfulThinClientStoreClient(ThinClientStoreModel storeModel)
+        {
+            MockThinClientStoreClient thinClientStoreClient = new(
+                (req, _, _, _, _, _, _) => Task.FromResult(
+                    new DocumentServiceResponse(Stream.Null, new StoreResponseNameValueCollection(), HttpStatusCode.OK)));
+            ReplaceThinClientStoreClientField(storeModel, thinClientStoreClient);
+            return thinClientStoreClient;
+        }
+
+        /// <summary>
+        /// Thin-client store model whose requests resolve to range "1", which was split from "0".
+        /// </summary>
+        private ThinClientStoreModel BuildSessionScopingStoreModel(out Uri thinClientEndpoint)
+        {
+            // Range "1" covers the whole key space, so every partition-key request resolves to it.
+            return this.BuildSessionScopingStoreModel(
+                out thinClientEndpoint,
+                out _,
+                CreateRoutingMap(CreateRange("1", "", "FF", "0")));
+        }
+
+        /// <summary>
+        /// Thin-client store model whose partition key range cache serves <paramref name="cachedRoutingMap"/> until it
+        /// is force-refreshed, after which it serves <paramref name="refreshedRoutingMap"/> (or the cached map if none).
+        /// </summary>
+        private ThinClientStoreModel BuildSessionScopingStoreModel(
+            out Uri thinClientEndpoint,
+            out Mock<PartitionKeyRangeCache> partitionKeyRangeCache,
+            CollectionRoutingMap cachedRoutingMap,
+            CollectionRoutingMap refreshedRoutingMap = null,
+            ConsistencyLevel defaultConsistencyLevel = ConsistencyLevel.Session)
+        {
+            const string thinClientEndpointString = "https://mock.thinclient.com/";
+            thinClientEndpoint = new Uri(thinClientEndpointString);
+
+            Mock<IDocumentClientInternal> mockDocumentClient = new();
+            mockDocumentClient.Setup(c => c.ServiceEndpoint).Returns(new Uri("https://mock.gateway.com/"));
+            mockDocumentClient
+                .Setup(c => c.GetDatabaseAccountInternalAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new AccountProperties());
+
+            GlobalEndpointManager endpointManager = new(mockDocumentClient.Object, new ConnectionPolicy());
+            TestUtils.EnableThinClientLocationsForTest(endpointManager, thinClientEndpointString);
+            TestUtils.MarkThinClientEndpointsHealthyForTest(endpointManager);
+
+            ThinClientStoreModel storeModel = new(
+                endpointManager,
+                new Mock<ISessionContainer>().Object,
+                defaultConsistencyLevel,
+                new Mock<DocumentClientEventSource>().Object,
+                new JsonSerializerSettings(),
+                new Mock<CosmosHttpClient>().Object,
+                GlobalPartitionEndpointManagerNoOp.Instance,
+                new UserAgentContainer(0, "TestFeature", "TestRegion", "TestSuffix"));
+
+            Mock<ClientCollectionCache> mockCollectionCache = new(
+                Mock.Of<ISessionContainer>(), storeModel, null, null, null, false, null);
+            ContainerProperties containerProperties = new("test", "/pk");
+            typeof(ContainerProperties)
+                .GetProperty("ResourceId", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                ?.SetValue(containerProperties, "testCollectionRid");
+            mockCollectionCache
+                .Setup(c => c.ResolveCollectionAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<CancellationToken>(), It.IsAny<ITrace>()))
+                .ReturnsAsync(containerProperties);
+
+            partitionKeyRangeCache = new(null, storeModel, mockCollectionCache.Object, endpointManager, false, false, null);
+            CollectionRoutingMap currentRoutingMap = cachedRoutingMap;
+            partitionKeyRangeCache
+                .Setup(c => c.TryLookupAsync(It.IsAny<string>(), It.IsAny<CollectionRoutingMap>(), It.IsAny<DocumentServiceRequest>(), It.IsAny<ITrace>()))
+                .ReturnsAsync((string _, CollectionRoutingMap previousValue, DocumentServiceRequest _, ITrace _) =>
+                {
+                    if (previousValue != null)
+                    {
+                        currentRoutingMap = refreshedRoutingMap ?? currentRoutingMap;
+                    }
+
+                    return currentRoutingMap;
+                });
+            partitionKeyRangeCache
+                .Setup(c => c.TryGetPartitionKeyRangeByIdAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ITrace>(), It.IsAny<bool>()))
+                .ReturnsAsync((string _, string partitionKeyRangeId, ITrace _, bool forceRefresh) =>
+                {
+                    if (forceRefresh)
+                    {
+                        currentRoutingMap = refreshedRoutingMap ?? currentRoutingMap;
+                    }
+
+                    return currentRoutingMap?.TryGetRangeByPartitionKeyRangeId(partitionKeyRangeId);
+                });
+
+            storeModel.SetCaches(partitionKeyRangeCache.Object, mockCollectionCache.Object);
+            return storeModel;
+        }
+
+        private static PartitionKeyRange CreateRange(string id, string minInclusive, string maxExclusive, params string[] parents)
+        {
+            return new PartitionKeyRange
+            {
+                Id = id,
+                MinInclusive = minInclusive,
+                MaxExclusive = maxExclusive,
+                Parents = new System.Collections.ObjectModel.Collection<string>(parents),
+            };
+        }
+
+        private static CollectionRoutingMap CreateRoutingMap(params PartitionKeyRange[] ranges)
+        {
+            return CollectionRoutingMap.TryCreateCompleteRoutingMap(
+                ranges.Select(r => Tuple.Create(r, (ServiceIdentity)null)),
+                "testCollectionRid",
+                false);
+        }
+
+        private static DocumentServiceRequest CreateRangeTargetedDocumentRequest(string partitionKeyRangeId)
+        {
+            DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Query,
+                ResourceType.Document,
+                "/dbs/test/colls/test/docs",
+                AuthorizationTokenType.PrimaryMasterKey);
+            request.RequestContext = new DocumentServiceRequestContext();
+            request.RouteTo(new PartitionKeyRangeIdentity("testCollectionRid", partitionKeyRangeId));
+            return request;
+        }
+
+        private static void VerifyRoutingMapRefreshes(Mock<PartitionKeyRangeCache> partitionKeyRangeCache, Times times)
+        {
+            partitionKeyRangeCache.Verify(
+                c => c.TryLookupAsync(It.IsAny<string>(), It.IsNotNull<CollectionRoutingMap>(), It.IsAny<DocumentServiceRequest>(), It.IsAny<ITrace>()),
+                times);
+        }
+
+
         [TestMethod]
         [Owner("aavasthy")]
         public void Dispose_DisposesThinClientStoreClient()
@@ -511,6 +935,53 @@ namespace Microsoft.Azure.Cosmos
             return request;
         }
 
+        private ThinClientStoreModel BuildDecisionStoreModel(
+            bool advertiseThinClientLocations,
+            bool partitionLevelCircuitBreakerEnabled,
+            bool partitionLevelAutomaticFailoverEnabled)
+        {
+            Mock<IDocumentClientInternal> mockDocumentClient = new();
+            mockDocumentClient.Setup(c => c.ServiceEndpoint).Returns(new Uri("https://mock.proxy.com"));
+            mockDocumentClient
+                .Setup(c => c.GetDatabaseAccountInternalAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new AccountProperties());
+
+            GlobalEndpointManager endpointManager = new(mockDocumentClient.Object, new ConnectionPolicy());
+            if (advertiseThinClientLocations)
+            {
+                TestUtils.EnableThinClientLocationsForTest(endpointManager);
+                TestUtils.MarkThinClientEndpointsHealthyForTest(endpointManager);
+            }
+
+            Mock<GlobalPartitionEndpointManager> globalPartitionEndpointManager = new();
+            globalPartitionEndpointManager
+                .Setup(m => m.IsPartitionLevelCircuitBreakerEnabled())
+                .Returns(partitionLevelCircuitBreakerEnabled);
+            globalPartitionEndpointManager
+                .Setup(m => m.IsPartitionLevelAutomaticFailoverEnabled())
+                .Returns(partitionLevelAutomaticFailoverEnabled);
+
+            return new ThinClientStoreModel(
+                endpointManager,
+                new Mock<ISessionContainer>().Object,
+                ConsistencyLevel.Session,
+                new Mock<DocumentClientEventSource>().Object,
+                new JsonSerializerSettings(),
+                new Mock<CosmosHttpClient>().Object,
+                globalPartitionEndpointManager.Object,
+                new UserAgentContainer(0, "TestFeature", "TestRegion", "TestSuffix"));
+        }
+
+        private static bool InvokeShouldResolvePartitionKeyRange(ThinClientStoreModel model)
+        {
+            MethodInfo method = typeof(ThinClientStoreModel).GetMethod(
+                "ShouldResolvePartitionKeyRange",
+                BindingFlags.NonPublic | BindingFlags.Instance)
+                ?? throw new InvalidOperationException("Could not find 'ShouldResolvePartitionKeyRange' method on ThinClientStoreModel");
+
+            return (bool)method.Invoke(model, null);
+        }
+
         /// <summary>
         /// Reflection-based swap of the private <c>thinClientStoreClient</c> field so tests can
         /// inject a mock without exposing a setter on the production type.
@@ -544,6 +1015,12 @@ namespace Microsoft.Azure.Cosmos
                 this.onDispose = onDispose;
             }
 
+            public string LastAttemptSessionToken { get; private set; }
+
+            public string LastAttemptPartitionKeyRangeId { get; private set; }
+
+            public int InvocationCount { get; private set; }
+
             public override Task<DocumentServiceResponse> InvokeAsync(
                 DocumentServiceRequest request,
                 ResourceType resourceType,
@@ -553,6 +1030,9 @@ namespace Microsoft.Azure.Cosmos
                 ClientCollectionCache clientCollectionCache,
                 CancellationToken cancellationToken)
             {
+                this.LastAttemptSessionToken = request.Headers[HttpConstants.HttpHeaders.SessionToken];
+                this.LastAttemptPartitionKeyRangeId = request.RequestContext?.ResolvedPartitionKeyRange?.Id;
+                this.InvocationCount++;
                 return this.invokeAsyncFunc(
                     request,
                     resourceType,

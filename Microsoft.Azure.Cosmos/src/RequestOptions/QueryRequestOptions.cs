@@ -178,12 +178,7 @@ namespace Microsoft.Azure.Cosmos
         /// The <see cref="ReadConsistencyStrategy.GlobalStrong"/> strategy is only valid
         /// for accounts configured with Strong consistency.
         /// </remarks>
-#if PREVIEW
-        public
-#else
-        internal
-#endif
-        ReadConsistencyStrategy? ReadConsistencyStrategy
+        public ReadConsistencyStrategy? ReadConsistencyStrategy
         {
             get => this.BaseReadConsistencyStrategy;
             set => this.BaseReadConsistencyStrategy = value;
@@ -244,6 +239,7 @@ namespace Microsoft.Azure.Cosmos
         /// <para>
         /// When set to <see cref="FullTextScoreScope.Global"/>, BM25 statistics (term frequency, inverse document frequency,
         /// and document length) are computed across all documents in the container, including all physical and logical partitions.
+        /// These statistics can be reused across queries by setting <see cref="CosmosClientOptions.FullTextStatisticsCacheMaxAge"/>.
         /// </para>
         /// <para>
         /// When set to <see cref="FullTextScoreScope.Local"/>, statistics are computed only over the subset of documents

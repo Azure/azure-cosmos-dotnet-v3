@@ -81,7 +81,7 @@ namespace Microsoft.Azure.Cosmos.Handlers
 
             await this.ValidateAndSetConsistencyLevelAsync(request);
             this.SetPriorityLevel(request);
-            this.ValidateAndSetThroughputBucket(request);
+            this.SetThroughputBucket(request);
 
             (bool isError, ResponseMessage errorResponse) = await this.EnsureValidClientAsync(request, request.Trace);
             if (isError)
@@ -305,6 +305,11 @@ namespace Microsoft.Azure.Cosmos.Handlers
                             {
                                 return ex.ToCosmosResponseMessage(request);
                             }
+
+                            RequestInvokerHandler.PopulatePartialPartitionKeyHeader(
+                                request,
+                                requestOptions,
+                                collectionFromCache.PartitionKey);
 
                             PartitionKeyRangeCache routingMapProvider = await this.client.DocumentClient.GetPartitionKeyRangeCacheAsync(childTrace);
                             IReadOnlyList<PartitionKeyRange> overlappingRanges = await routingMapProvider.TryGetOverlappingRangesAsync(
@@ -607,22 +612,22 @@ namespace Microsoft.Azure.Cosmos.Handlers
         }
 
         /// <summary>
-        /// Set the ThroughputBucket in the request headers
+        /// Sets the ThroughputBucket in the request headers, resolving request-level over client-level precedence.
         /// </summary>
+        /// <remarks>
+        /// A request-level throughput bucket for bulk (point-item) operations is rejected earlier, in
+        /// <see cref="BatchAsyncContainerExecutor.ValidateOperationAsync"/>, because such operations are
+        /// merged into shared batches that cannot carry a per-operation bucket. All other operation types
+        /// honor the request-level bucket here; when unset, the client-level bucket (if any) is applied.
+        /// </remarks>
         /// <param name="requestMessage"></param>
-        private void ValidateAndSetThroughputBucket(RequestMessage requestMessage)
+        private void SetThroughputBucket(RequestMessage requestMessage)
         {
             int? throughputBucket = this.RequestedClientThroughputBucket;
             RequestOptions promotedRequestOptions = requestMessage.RequestOptions;
 
             if (promotedRequestOptions?.ThroughputBucket.HasValue == true)
             {
-                if (this.client.ClientOptions.AllowBulkExecution)
-                {
-                    throw new ArgumentException($"{nameof(requestMessage.RequestOptions.ThroughputBucket)} cannot be set in " +
-                        $"{nameof(requestMessage.RequestOptions)} when {nameof(this.client.ClientOptions.AllowBulkExecution)} is set to true. " +
-                        $"Instead, set {nameof(this.client.ClientOptions.ThroughputBucket)} only in {nameof(this.client.ClientOptions)}.");
-                }
                 throughputBucket = promotedRequestOptions.ThroughputBucket.Value;
             }
 
@@ -700,6 +705,28 @@ namespace Microsoft.Azure.Cosmos.Handlers
                 && RequestInvokerHandler.IsItemNoRepsonseSet(clientOptions.EnableContentResponseOnWrite.Value, operationType);
         }
 
+        internal static void PopulatePartialPartitionKeyHeader(
+            RequestMessage request,
+            RequestOptions requestOptions,
+            PartitionKeyDefinition partitionKeyDefinition)
+        {
+            Cosmos.PartitionKey? partitionKey = (requestOptions as QueryRequestOptions)?.PartitionKey;
+
+            if (request.ResourceType == ResourceType.Document
+                && request.OperationType == OperationType.Query
+                && partitionKey.HasValue
+                && !partitionKey.Value.IsNone
+                && partitionKeyDefinition.Kind == PartitionKind.MultiHash
+                && partitionKey.Value.InternalKey.Components.Count > 0
+                && partitionKey.Value.InternalKey.Components.Count < partitionKeyDefinition.Paths.Count)
+            {
+                // The partition key and partial partition key headers are mutually exclusive.
+                Debug.Assert(string.IsNullOrEmpty(request.Headers.PartitionKey));
+
+                request.Headers["x-ms-documentdb-partialpartitionkey"] = partitionKey.Value.ToJsonString();
+            }
+        }
+
         internal static async Task<FeedRange> ResolveFeedRangeBasedOnPrefixContainerAsync(
             FeedRange feedRange,
             ContainerInternal cosmosContainerCore,
@@ -710,11 +737,12 @@ namespace Microsoft.Azure.Cosmos.Handlers
                 PartitionKeyDefinition partitionKeyDefinition = await cosmosContainerCore
                     .GetPartitionKeyDefinitionAsync(cancellationToken)
                     .ConfigureAwait(false);
-
-                if (partitionKeyDefinition != null && partitionKeyDefinition.Kind == PartitionKind.MultiHash
-                    && feedRangePartitionKey.PartitionKey.InternalKey?.Components?.Count < partitionKeyDefinition.Paths?.Count)
+                if (FeedRangeEpk.TryCreateFromPartialPartitionKey(
+                        feedRangePartitionKey,
+                        partitionKeyDefinition,
+                        out FeedRangeEpk feedRangeEpk))
                 {
-                   feedRange = new FeedRangeEpk(feedRangePartitionKey.PartitionKey.InternalKey.GetEPKRangeForPrefixPartitionKey(partitionKeyDefinition));
+                    feedRange = feedRangeEpk;
                 }
             }
 

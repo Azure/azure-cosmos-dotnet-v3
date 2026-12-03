@@ -103,7 +103,9 @@ SELECT VALUE root["Pk"]
 FROM root 
 ORDER BY RANK FullTextScore(root["StringField"], "test1") 
 OFFSET 1 LIMIT 2147483647]]></SqlQuery>
-      <Results><![CDATA[[]]]></Results>
+      <Results><![CDATA[[
+  "Test"
+]]]></Results>
     </Output>
   </Result>
   <Result>

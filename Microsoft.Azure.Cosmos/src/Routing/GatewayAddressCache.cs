@@ -55,6 +55,7 @@ namespace Microsoft.Azure.Cosmos.Routing
         private readonly SemaphoreSlim semaphore;
         private readonly CosmosHttpClient httpClient;
         private readonly bool isReplicaAddressValidationEnabled;
+        private readonly bool useReducedControlPlaneRetries;
         private readonly IConnectionStateListener connectionStateListener;
 
         private Tuple<PartitionKeyRangeIdentity, PartitionAddressInformation> masterPartitionAddressCache;
@@ -75,8 +76,10 @@ namespace Microsoft.Azure.Cosmos.Routing
             bool enableTcpConnectionEndpointRediscovery = false,
             bool replicaAddressValidationEnabled = false,
             bool enableAsyncCacheExceptionNoSharing = true,
-            AuthorizationTokenProvider authorizationTokenProvider = null)
+            AuthorizationTokenProvider authorizationTokenProvider = null,
+            bool useReducedControlPlaneRetries = false)
         {
+            this.useReducedControlPlaneRetries = useReducedControlPlaneRetries;
             this.addressEndpoint = new Uri(serviceEndpoint + "/" + Paths.AddressPathSegment);
             this.protocol = protocol;
             this.tokenProvider = tokenProvider;
@@ -762,7 +765,7 @@ namespace Microsoft.Azure.Cosmos.Routing
 
                 Uri targetEndpoint = UrlUtility.SetQuery(this.addressEndpoint, UrlUtility.CreateQuery(addressQuery));
 
-                string identifier = GatewayAddressCache.LogAddressResolutionStart(request, targetEndpoint);
+                AddressResolutionActivity addressResolutionActivity = GatewayAddressCache.LogAddressResolutionStart(request, targetEndpoint);
 
                 if (this.httpClient.IsFaultInjectionClient)
                 {
@@ -776,13 +779,13 @@ namespace Microsoft.Azure.Cosmos.Routing
                             uri: targetEndpoint,
                             additionalHeaders: headers,
                             resourceType: resourceType,
-                            timeoutPolicy: HttpTimeoutPolicyControlPlaneRetriableHotPath.InstanceShouldThrow503OnTimeout,
+                            timeoutPolicy: HttpTimeoutPolicy.GetControlPlaneHotPathPolicy(this.useReducedControlPlaneRetries),
                             clientSideRequestStatistics: request.RequestContext?.ClientRequestStatistics,
                             cancellationToken: default,
                             documentServiceRequest: faultInjectionRequest))
                         {
                             DocumentServiceResponse documentServiceResponse = await ClientExtensions.ParseResponseAsync(httpResponseMessage);
-                            GatewayAddressCache.LogAddressResolutionEnd(request, identifier);
+                            GatewayAddressCache.LogAddressResolutionEnd(addressResolutionActivity);
                             return documentServiceResponse;
                         }
                     }
@@ -794,12 +797,12 @@ namespace Microsoft.Azure.Cosmos.Routing
                         uri: targetEndpoint,
                         additionalHeaders: headers,
                         resourceType: resourceType,
-                        timeoutPolicy: HttpTimeoutPolicyControlPlaneRetriableHotPath.InstanceShouldThrow503OnTimeout,
+                        timeoutPolicy: HttpTimeoutPolicy.GetControlPlaneHotPathPolicy(this.useReducedControlPlaneRetries),
                         clientSideRequestStatistics: request.RequestContext?.ClientRequestStatistics,
                         cancellationToken: default))
                     {
                         DocumentServiceResponse documentServiceResponse = await ClientExtensions.ParseResponseAsync(httpResponseMessage);
-                        GatewayAddressCache.LogAddressResolutionEnd(request, identifier);
+                        GatewayAddressCache.LogAddressResolutionEnd(addressResolutionActivity);
                         return documentServiceResponse;
                     }
                 }
@@ -825,12 +828,12 @@ namespace Microsoft.Azure.Cosmos.Routing
                         uri: targetEndpoint,
                         additionalHeaders: headers,
                         resourceType: resourceType,
-                        timeoutPolicy: HttpTimeoutPolicyControlPlaneRetriableHotPath.InstanceShouldThrow503OnTimeout,
+                        timeoutPolicy: HttpTimeoutPolicy.GetControlPlaneHotPathPolicy(this.useReducedControlPlaneRetries),
                         clientSideRequestStatistics: request.RequestContext?.ClientRequestStatistics,
                         cancellationToken: default))
                     {
                         DocumentServiceResponse documentServiceResponse = await ClientExtensions.ParseResponseAsync(httpResponseMessage);
-                        GatewayAddressCache.LogAddressResolutionEnd(request, identifier);
+                        GatewayAddressCache.LogAddressResolutionEnd(addressResolutionActivity);
                         return documentServiceResponse;
                     }
                 }
@@ -902,7 +905,7 @@ namespace Microsoft.Azure.Cosmos.Routing
 
                 Uri targetEndpoint = UrlUtility.SetQuery(this.addressEndpoint, UrlUtility.CreateQuery(addressQuery));
 
-                string identifier = GatewayAddressCache.LogAddressResolutionStart(request, targetEndpoint);
+                AddressResolutionActivity addressResolutionActivity = GatewayAddressCache.LogAddressResolutionStart(request, targetEndpoint);
                 
                 if (this.httpClient.IsFaultInjectionClient)
                 {
@@ -916,13 +919,13 @@ namespace Microsoft.Azure.Cosmos.Routing
                             uri: targetEndpoint,
                             additionalHeaders: headers,
                             resourceType: ResourceType.Document,
-                            timeoutPolicy: HttpTimeoutPolicyControlPlaneRetriableHotPath.InstanceShouldThrow503OnTimeout,
+                            timeoutPolicy: HttpTimeoutPolicy.GetControlPlaneHotPathPolicy(this.useReducedControlPlaneRetries),
                             clientSideRequestStatistics: request.RequestContext?.ClientRequestStatistics,
                             cancellationToken: default,
                             documentServiceRequest: faultInjectionRequest))
                         {
                             DocumentServiceResponse documentServiceResponse = await ClientExtensions.ParseResponseAsync(httpResponseMessage);
-                            GatewayAddressCache.LogAddressResolutionEnd(request, identifier);
+                            GatewayAddressCache.LogAddressResolutionEnd(addressResolutionActivity);
                             return documentServiceResponse;
                         }
                     }
@@ -934,12 +937,12 @@ namespace Microsoft.Azure.Cosmos.Routing
                         uri: targetEndpoint,
                         additionalHeaders: headers,
                         resourceType: ResourceType.Document,
-                        timeoutPolicy: HttpTimeoutPolicyControlPlaneRetriableHotPath.InstanceShouldThrow503OnTimeout,
+                        timeoutPolicy: HttpTimeoutPolicy.GetControlPlaneHotPathPolicy(this.useReducedControlPlaneRetries),
                         clientSideRequestStatistics: request.RequestContext?.ClientRequestStatistics,
                         cancellationToken: default))
                     {
                         DocumentServiceResponse documentServiceResponse = await ClientExtensions.ParseResponseAsync(httpResponseMessage);
-                        GatewayAddressCache.LogAddressResolutionEnd(request, identifier);
+                        GatewayAddressCache.LogAddressResolutionEnd(addressResolutionActivity);
                         return documentServiceResponse;
                     }
                 }
@@ -965,12 +968,12 @@ namespace Microsoft.Azure.Cosmos.Routing
                         uri: targetEndpoint,
                         additionalHeaders: headers,
                         resourceType: ResourceType.Document,
-                        timeoutPolicy: HttpTimeoutPolicyControlPlaneRetriableHotPath.InstanceShouldThrow503OnTimeout,
+                        timeoutPolicy: HttpTimeoutPolicy.GetControlPlaneHotPathPolicy(this.useReducedControlPlaneRetries),
                         clientSideRequestStatistics: request.RequestContext?.ClientRequestStatistics,
                         cancellationToken: default))
                     {
                         DocumentServiceResponse documentServiceResponse = await ClientExtensions.ParseResponseAsync(httpResponseMessage);
-                        GatewayAddressCache.LogAddressResolutionEnd(request, identifier);
+                        GatewayAddressCache.LogAddressResolutionEnd(addressResolutionActivity);
                         return documentServiceResponse;
                     }
                 }
@@ -1057,23 +1060,48 @@ namespace Microsoft.Azure.Cosmos.Routing
             return inNetworkRequest;
         }
 
-        private static string LogAddressResolutionStart(DocumentServiceRequest request, Uri targetEndpoint)
+        private static AddressResolutionActivity LogAddressResolutionStart(DocumentServiceRequest request, Uri targetEndpoint)
         {
-            string identifier = null;
-            if (request != null && request.RequestContext.ClientRequestStatistics != null)
+            IClientSideRequestStatistics clientSideRequestStatistics = request?.RequestContext?.ClientRequestStatistics;
+            if (clientSideRequestStatistics == null)
             {
-                identifier = request.RequestContext.ClientRequestStatistics.RecordAddressResolutionStart(targetEndpoint);
+                return default;
             }
 
-            return identifier;
+            return new AddressResolutionActivity(
+                clientSideRequestStatistics,
+                clientSideRequestStatistics.RecordAddressResolutionStart(targetEndpoint));
         }
 
-        private static void LogAddressResolutionEnd(DocumentServiceRequest request, string identifier)
+        private static void LogAddressResolutionEnd(AddressResolutionActivity addressResolutionActivity)
         {
-            if (request != null && request.RequestContext.ClientRequestStatistics != null)
+            // The statistics instance captured at start time is used deliberately. The instance
+            // hanging off request.RequestContext.ClientRequestStatistics can be replaced (for
+            // example by a retry or a hedged attempt re-entering TransportHandler) while a
+            // background address refresh is still in flight, and ending the resolution against a
+            // different instance would not find the identifier recorded at start.
+            addressResolutionActivity.ClientSideRequestStatistics?.RecordAddressResolutionEnd(
+                addressResolutionActivity.Identifier);
+        }
+
+        /// <summary>
+        /// Binds an address resolution identifier to the exact <see cref="IClientSideRequestStatistics"/>
+        /// instance it was recorded on, so that the start/end pair stays consistent even when the
+        /// statistics instance on the request is swapped out concurrently.
+        /// </summary>
+        private readonly struct AddressResolutionActivity
+        {
+            public AddressResolutionActivity(
+                IClientSideRequestStatistics clientSideRequestStatistics,
+                string identifier)
             {
-                request.RequestContext.ClientRequestStatistics.RecordAddressResolutionEnd(identifier);
+                this.ClientSideRequestStatistics = clientSideRequestStatistics;
+                this.Identifier = identifier;
             }
+
+            public IClientSideRequestStatistics ClientSideRequestStatistics { get; }
+
+            public string Identifier { get; }
         }
 
         private static Protocol ProtocolFromString(string protocol)

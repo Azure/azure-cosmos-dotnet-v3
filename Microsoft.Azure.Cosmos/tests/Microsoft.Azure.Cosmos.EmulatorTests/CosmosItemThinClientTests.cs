@@ -939,16 +939,29 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 {
                     ItemResponse<TestObject> response = await localContainer.CreateItemAsync(item, new PartitionKey(item.Pk));
                     Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
-                    Assert.IsFalse(
-                        response.Diagnostics.ToString().Contains("|F4"),
-                        "User agent must not advertise the ThinClient capability (|F4) when the account does not advertise thin-client endpoints.");
                 }
 
-                // The account does not advertise thin-client (proxy) endpoints, so no request - data-plane or
-                // connectivity-probe - must ever target the proxy port (10250). All traffic stays on Gateway V1.
+                // |F4 is a client-capability user-agent flag (thin-client feature flag on + Gateway mode +
+                // master-key auth), consistent with the other user-agent feature flags; it is fixed at client
+                // startup and does not indicate that a given request routed through the proxy. Actual routing is
+                // what this test asserts: because the account does not advertise thin-client (proxy) endpoints,
+                // no request - data-plane or connectivity-probe - must ever target the proxy port (10250). All
+                // traffic stays on Gateway V1.
                 Assert.IsFalse(
                     requestPorts.Contains(ThinClientProxyPort),
                     $"No request should target the ThinClient proxy port {ThinClientProxyPort} when the account does not advertise thin-client endpoints. Observed ports: {string.Join(", ", requestPorts.Distinct())}");
+
+                // Regression guard for the initialization-time gate removal (PR 6085): even though the account
+                // advertises no thin-client endpoints at startup, a thin-client-enabled Gateway-mode client must
+                // remain thin-client-capable - i.e. StoreModel is a ThinClientStoreModel - so the SAME client can
+                // begin thin-client dispatch if the account later advertises endpoints, without a restart.
+                // Re-introducing the ThinClientWritableLocationsInternal count gate would pin StoreModel to the
+                // plain GatewayStoreModel for the client's lifetime and turn this assertion red.
+                object storeModel = localClient.ClientContext.DocumentClient.StoreModel;
+                Assert.IsInstanceOfType(
+                    storeModel,
+                    typeof(Microsoft.Azure.Cosmos.ThinClientStoreModel),
+                    "A thin-client-enabled Gateway-mode client must remain thin-client-capable (StoreModel is ThinClientStoreModel) even when the account advertises no thin-client endpoints at initialization.");
             }
             finally
             {
@@ -1991,6 +2004,164 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 "All created items should appear in the change feed results.");
         }
 
+        [DataTestMethod]
+        [TestCategory("ThinClient")]
+        [DataRow(false, DisplayName = "Query preserves sub-range across continuation tokens")]
+        [DataRow(true, DisplayName = "Incremental change feed preserves sub-range across continuation tokens")]
+        public async Task TestThinClientSubRangePreservedAsync(bool changeFeed)
+        {
+            using CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            List<TestObject> items = Enumerable.Range(0, 12)
+                .Select(index => new TestObject
+                {
+                    Id = $"subrange-{index}",
+                    Pk = $"subrange-{index}",
+                    Other = "Sub-range regression"
+                })
+                .ToList();
+
+            await WarmUpThinClientProbeAsync(this.container, items[0]);
+            foreach (TestObject item in items.Skip(1))
+            {
+                await this.container.CreateItemAsync(item, new PartitionKey(item.Pk), cancellationToken: timeout.Token);
+            }
+
+            ContainerProperties properties = await this.container.ReadContainerAsync(cancellationToken: timeout.Token);
+            var points = items.Select(item => new
+            {
+                item.Id,
+                Epk = new PartitionKey(item.Pk).InternalKey.GetEffectivePartitionKeyString(properties.PartitionKey)
+            }).ToList();
+            IReadOnlyList<FeedRange> physicalRanges = await this.container.GetFeedRangesAsync(timeout.Token);
+            var partitionPoints = physicalRanges.Cast<FeedRangeEpk>()
+                .Select(range => points.Where(point => range.Range.Contains(point.Epk))
+                    .OrderBy(point => point.Epk, StringComparer.Ordinal)
+                    .ToList())
+                .OrderByDescending(group => group.Count)
+                .First();
+            Assert.IsTrue(partitionPoints.Count >= 4, "Need at least two matching items and two outside the sub-range in one physical partition.");
+
+            // Exclude items at both ends of the same physical partition so widening the range cannot pass.
+            FeedRangeEpk subRange = new FeedRangeEpk(new Documents.Routing.Range<string>(
+                partitionPoints[1].Epk,
+                partitionPoints[partitionPoints.Count - 1].Epk,
+                isMinInclusive: true,
+                isMaxInclusive: false));
+            string[] expectedIds = partitionPoints.Skip(1).Take(partitionPoints.Count - 2)
+                .Select(point => point.Id).ToArray();
+            HashSet<string> actualIds = new HashSet<string>();
+            string continuation = null;
+            bool drained = false;
+            int resumedReads = 0;
+
+            for (int page = 0; page < 100; page++)
+            {
+                if (continuation != null)
+                {
+                    resumedReads++;
+                }
+
+                using FeedIterator<TestObject> iterator = changeFeed
+                    ? this.container.GetChangeFeedIterator<TestObject>(
+                        continuation == null
+                            ? ChangeFeedStartFrom.Beginning(subRange)
+                            : ChangeFeedStartFrom.ContinuationToken(continuation),
+                        ChangeFeedMode.LatestVersion,
+                        new ChangeFeedRequestOptions { PageSizeHint = 1 })
+                    : this.container.GetItemQueryIterator<TestObject>(
+                        subRange,
+                        new QueryDefinition("SELECT * FROM c"),
+                        continuation,
+                        new QueryRequestOptions { MaxItemCount = 1 });
+                FeedResponse<TestObject> response = await iterator.ReadNextAsync(timeout.Token);
+                string diagnostics = response.Diagnostics.ToString();
+                Assert.IsTrue(diagnostics.Contains("ThinClientStoreModel"), $"Expected Gateway V2 execution: {diagnostics}");
+                AssertExcludedRegionsNotInDiagnostics(diagnostics);
+
+                if (changeFeed && response.StatusCode == HttpStatusCode.NotModified)
+                {
+                    drained = true;
+                    break;
+                }
+
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+                foreach (TestObject item in response)
+                {
+                    Assert.IsTrue(actualIds.Add(item.Id), $"Duplicate item after continuation: {item.Id}");
+                }
+
+                continuation = response.ContinuationToken;
+                if (!changeFeed && continuation == null)
+                {
+                    drained = true;
+                    break;
+                }
+
+                Assert.IsNotNull(continuation, "A continuing feed must supply a continuation token.");
+            }
+
+            Assert.IsTrue(drained, "The sub-range feed did not finish within the page limit.");
+            Assert.IsTrue(resumedReads > 0, "The test must exercise a continuation-token resume.");
+            CollectionAssert.AreEquivalent(expectedIds, actualIds.ToArray(), "Only items within the requested sub-range should be returned.");
+        }
+
+        [TestMethod]
+        [TestCategory("ThinClient")]
+        public async Task TestThinClientHierarchicalPartitionKeyPrefixAggregateAsync()
+        {
+            using CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            Container hpkContainer = await this.database.CreateContainerIfNotExistsAsync(
+                new ContainerProperties("hpk_" + Guid.NewGuid().ToString("N"), new List<string> { "/tenantId", "/userId" }),
+                cancellationToken: timeout.Token);
+
+            string[] tenants = { "tenantA", "tenantB", "tenantC" };
+            const int usersPerTenant = 4;
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    await hpkContainer.CreateItemAsync(
+                        new HierarchicalItem { Id = "warmup", TenantId = "warmup", UserId = "warmup" },
+                        new PartitionKeyBuilder().Add("warmup").Add("warmup").Build(),
+                        cancellationToken: timeout.Token);
+                    break;
+                }
+                catch (CosmosException ce) when (ce.StatusCode == HttpStatusCode.NotFound && attempt < 11)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), timeout.Token);
+                }
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(30), timeout.Token);
+            foreach (string tenant in tenants)
+            {
+                for (int user = 0; user < usersPerTenant; user++)
+                {
+                    await hpkContainer.CreateItemAsync(
+                        new HierarchicalItem { Id = $"{tenant}-{user}", TenantId = tenant, UserId = $"user{user}" },
+                        new PartitionKeyBuilder().Add(tenant).Add($"user{user}").Build(),
+                        cancellationToken: timeout.Token);
+                }
+            }
+
+            // The prefix key maps to an EPK range narrower than a physical partition, so the SDK sets the range headers.
+            // The count is exact only if the range is preserved: widening it would also count the other tenants.
+            using FeedIterator<int> iterator = hpkContainer.GetItemQueryIterator<int>(
+                new QueryDefinition("SELECT VALUE COUNT(1) FROM c"),
+                requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKeyBuilder().Add("tenantB").Build() });
+
+            List<int> counts = new List<int>();
+            while (iterator.HasMoreResults)
+            {
+                FeedResponse<int> response = await iterator.ReadNextAsync(timeout.Token);
+                string diagnostics = response.Diagnostics.ToString();
+                Assert.IsTrue(diagnostics.Contains("ThinClientStoreModel"), $"Expected Gateway V2 execution: {diagnostics}");
+                counts.AddRange(response);
+            }
+
+            Assert.AreEqual(usersPerTenant, counts.Sum(), "The count must include only the requested tenant prefix.");
+        }
+
         /// <summary>
         /// End-to-end test against the live thin-client endpoint: verifies that when a
         /// <see cref="Microsoft.Azure.Cosmos.ReadConsistencyStrategy"/> is supplied on a point read,
@@ -2140,6 +2311,212 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             }
         }
 
+        [TestMethod]
+        [TestCategory("ThinClient")]
+        public async Task ReadItem_WithExplicitCompoundSessionToken_Succeeds()
+        {
+            ConcurrentQueue<HttpRequestMessage> sentRequests = new ConcurrentQueue<HttpRequestMessage>();
+            using CosmosClient capturingClient = new CosmosClient(
+                this.connectionString,
+                new CosmosClientOptions
+                {
+                    ConnectionMode = ConnectionMode.Gateway,
+                    ApplicationPreferredRegions = PreferredRegions,
+                    Serializer = this.cosmosSystemTextJsonSerializer,
+                    SendingRequestEventArgs = (sender, e) => sentRequests.Enqueue(e.HttpRequest),
+                });
+
+            // 12,000 RU/s provisions two physical partitions, so writes return session tokens for distinct ranges.
+            ContainerResponse containerResponse = await capturingClient.GetDatabase(this.database.Id).CreateContainerAsync(
+                new ContainerProperties("CompoundSession_" + Guid.NewGuid(), "/pk"),
+                ThroughputProperties.CreateManualThroughput(12000));
+            Container container = containerResponse.Container;
+            await WarmUpThinClientProbeAsync(container, new TestObject { Id = Guid.NewGuid().ToString(), Pk = "warmup", Other = "warmup" });
+
+            Dictionary<string, string> tokenByRangeId = new Dictionary<string, string>();
+            List<TestObject> items = new List<TestObject>();
+            TestObject item = null;
+            for (int i = 0; i < 50 && tokenByRangeId.Count < 2; i++)
+            {
+                item = new TestObject { Id = Guid.NewGuid().ToString(), Pk = "pk_" + i, Other = "compound" };
+                ItemResponse<TestObject> write = await container.CreateItemAsync(item, new PartitionKey(item.Pk));
+                items.Add(item);
+                tokenByRangeId[write.Headers.Session.Substring(0, write.Headers.Session.IndexOf(':'))] = write.Headers.Session;
+            }
+
+            if (tokenByRangeId.Count < 2)
+            {
+                Assert.Inconclusive("The container did not span two partition key ranges.");
+            }
+
+            // Before the fix the proxy forwarded the compound token and the backend returned 400; the SDK now
+            // scopes it to the target range.
+            string compoundToken = string.Join(",", tokenByRangeId.Values);
+            sentRequests.Clear();
+            ItemResponse<TestObject> scopedRead = await container.ReadItemAsync<TestObject>(
+                item.Id,
+                new PartitionKey(item.Pk),
+                new ItemRequestOptions { SessionToken = compoundToken });
+
+            Assert.AreEqual(HttpStatusCode.OK, scopedRead.StatusCode);
+            Assert.IsTrue(
+                sentRequests.Any(r => r.RequestUri.Port == ThinClientProxyPort),
+                "A compound session token must be served by the thin-client proxy.");
+            Assert.IsFalse(
+                sentRequests.Any(IsGatewayV1DocumentRequest),
+                "A compound session token must not be routed to Gateway V1.");
+
+            // A range the container doesn't know triggers one routing map refresh; the token is then omitted with a
+            // warning rather than rejected, and the read stays on the proxy.
+            string tokenWithUnknownRange = compoundToken + ",999:-1#1";
+            sentRequests.Clear();
+            ItemResponse<TestObject> unknownRangeRead = await container.ReadItemAsync<TestObject>(
+                item.Id,
+                new PartitionKey(item.Pk),
+                new ItemRequestOptions { SessionToken = tokenWithUnknownRange });
+
+            Assert.AreEqual(HttpStatusCode.OK, unknownRangeRead.StatusCode);
+            Assert.IsTrue(sentRequests.Any(r => r.RequestUri.Port == ThinClientProxyPort));
+            Assert.IsFalse(sentRequests.Any(IsGatewayV1DocumentRequest));
+
+            // A cross-partition query sends the caller's token to every partition, so each one must be scoped to its range.
+            sentRequests.Clear();
+            List<TestObject> queried = new List<TestObject>();
+            using (FeedIterator<TestObject> iterator = container.GetItemQueryIterator<TestObject>(
+                "SELECT * FROM c WHERE c.other = 'compound'",
+                requestOptions: new QueryRequestOptions { SessionToken = compoundToken }))
+            {
+                while (iterator.HasMoreResults)
+                {
+                    queried.AddRange(await iterator.ReadNextAsync());
+                }
+            }
+
+            Assert.AreEqual(items.Count, queried.Count, "Every partition must answer the query carrying the compound token.");
+            Assert.IsTrue(sentRequests.Any(r => r.RequestUri.Port == ThinClientProxyPort));
+            Assert.IsFalse(sentRequests.Any(IsGatewayV1DocumentRequest));
+
+            // Writes carry the session token on multi-write accounts and are dropped on single-write ones; both must succeed.
+            sentRequests.Clear();
+            item.Other = "compound-updated";
+            ItemResponse<TestObject> upsert = await container.UpsertItemAsync(
+                item,
+                new PartitionKey(item.Pk),
+                new ItemRequestOptions { SessionToken = compoundToken });
+
+            Assert.AreEqual(HttpStatusCode.OK, upsert.StatusCode);
+            Assert.IsTrue(sentRequests.Any(r => r.RequestUri.Port == ThinClientProxyPort));
+            Assert.IsFalse(sentRequests.Any(IsGatewayV1DocumentRequest));
+        }
+
+        [TestMethod]
+        [TestCategory("ThinClient")]
+        [Timeout(1800000)]
+        public async Task ReadItem_WithCompoundSessionTokenAheadOfStaleRoutingMap_RefreshesAndSucceeds()
+        {
+            CosmosClientOptions CreateOptions(EventHandler<Documents.SendingRequestEventArgs> onSendingRequest = null)
+            {
+                return new CosmosClientOptions
+                {
+                    ConnectionMode = ConnectionMode.Gateway,
+                    ApplicationPreferredRegions = PreferredRegions,
+                    Serializer = this.cosmosSystemTextJsonSerializer,
+                    SendingRequestEventArgs = onSendingRequest,
+                };
+            }
+
+            ConcurrentQueue<HttpRequestMessage> staleReaderRequests = new ConcurrentQueue<HttpRequestMessage>();
+            using CosmosClient writerClient = new CosmosClient(this.connectionString, CreateOptions());
+            using CosmosClient staleReaderClient = new CosmosClient(
+                this.connectionString,
+                CreateOptions((sender, e) => staleReaderRequests.Enqueue(e.HttpRequest)));
+
+            // 400 RU/s provisions a single partition key range; raising it to 10,100 RU/s below forces a real split.
+            ContainerResponse containerResponse = await writerClient.GetDatabase(this.database.Id).CreateContainerAsync(
+                new ContainerProperties("CompoundSessionSplit_" + Guid.NewGuid(), "/pk"),
+                ThroughputProperties.CreateManualThroughput(400));
+            Container writerContainer = containerResponse.Container;
+            Container staleReaderContainer = staleReaderClient.GetContainer(this.database.Id, writerContainer.Id);
+            string collectionRid = containerResponse.Resource.ResourceId;
+            Routing.PartitionKeyRangeCache writerCache = await writerClient.DocumentClient.GetPartitionKeyRangeCacheAsync(Cosmos.Tracing.NoOpTrace.Singleton);
+            Routing.PartitionKeyRangeCache staleReaderCache = await staleReaderClient.DocumentClient.GetPartitionKeyRangeCacheAsync(Cosmos.Tracing.NoOpTrace.Singleton);
+
+            TestObject seed = new TestObject { Id = Guid.NewGuid().ToString(), Pk = "seed", Other = "seed" };
+            await WarmUpThinClientProbeAsync(writerContainer, seed);
+            await WarmUpThinClientProbeAsync(staleReaderContainer, new TestObject { Id = Guid.NewGuid().ToString(), Pk = "warmup", Other = "warmup" });
+
+            // Client B reads first, caching the pre-split routing map.
+            await staleReaderContainer.ReadItemAsync<TestObject>(seed.Id, new PartitionKey(seed.Pk));
+            Routing.CollectionRoutingMap mapBeforeSplit = await staleReaderCache.TryLookupAsync(collectionRid, null, null, Cosmos.Tracing.NoOpTrace.Singleton);
+            if (mapBeforeSplit.OrderedPartitionKeyRanges.Count != 1)
+            {
+                Assert.Inconclusive("The container did not start with a single partition key range.");
+            }
+
+            // Client A splits the container; client B stays idle so its cached map keeps predating the split.
+            await writerContainer.ReplaceThroughputAsync(ThroughputProperties.CreateManualThroughput(10100));
+            DateTime splitDeadline = DateTime.UtcNow + TimeSpan.FromMinutes(20);
+            Routing.CollectionRoutingMap writerMap = mapBeforeSplit;
+            while (writerMap.OrderedPartitionKeyRanges.Count < 2 && DateTime.UtcNow < splitDeadline)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15));
+                writerMap = await writerCache.TryLookupAsync(collectionRid, writerMap, null, Cosmos.Tracing.NoOpTrace.Singleton);
+            }
+
+            if (writerMap.OrderedPartitionKeyRanges.Count < 2)
+            {
+                Assert.Inconclusive("The partition split did not complete within 20 minutes.");
+            }
+
+            // Client A writes and reads in the child ranges, so its session progress names ranges client B has never seen.
+            Dictionary<string, string> childTokenByRangeId = new Dictionary<string, string>();
+            TestObject childItem = null;
+            for (int i = 0; i < 100 && childTokenByRangeId.Count < 2; i++)
+            {
+                childItem = new TestObject { Id = Guid.NewGuid().ToString(), Pk = "child_" + i, Other = "split" };
+                await writerContainer.CreateItemAsync(childItem, new PartitionKey(childItem.Pk));
+                ItemResponse<TestObject> writerRead = await writerContainer.ReadItemAsync<TestObject>(childItem.Id, new PartitionKey(childItem.Pk));
+                string sessionToken = writerRead.Headers.Session;
+                childTokenByRangeId[sessionToken.Substring(0, sessionToken.IndexOf(':'))] = sessionToken;
+            }
+
+            if (childTokenByRangeId.Count < 2)
+            {
+                Assert.Inconclusive("Writes after the split did not reach two child ranges.");
+            }
+
+            Routing.CollectionRoutingMap staleMap = await staleReaderCache.TryLookupAsync(collectionRid, null, null, Cosmos.Tracing.NoOpTrace.Singleton);
+            Assert.IsTrue(
+                childTokenByRangeId.Keys.All(rangeId => staleMap.TryGetRangeByPartitionKeyRangeId(rangeId) == null),
+                "Client B must still hold its pre-split routing map, or the refresh path is not exercised.");
+
+            string compoundToken = string.Join(",", childTokenByRangeId.Values);
+            staleReaderRequests.Clear();
+            ItemResponse<TestObject> staleRead = await staleReaderContainer.ReadItemAsync<TestObject>(
+                childItem.Id,
+                new PartitionKey(childItem.Pk),
+                new ItemRequestOptions { SessionToken = compoundToken });
+
+            Assert.AreEqual(HttpStatusCode.OK, staleRead.StatusCode);
+            List<HttpRequestMessage> requests = staleReaderRequests.ToList();
+            int firstProxyRequest = requests.FindIndex(r => r.RequestUri.Port == ThinClientProxyPort);
+            int firstRoutingMapRefresh = requests.FindIndex(r => r.RequestUri.AbsolutePath.Contains("/pkranges"));
+            Assert.IsTrue(firstProxyRequest >= 0, "The read must be served by the thin-client proxy.");
+            Assert.IsFalse(requests.Any(IsGatewayV1DocumentRequest), "The read must not be routed to Gateway V1.");
+            Assert.IsTrue(
+                firstRoutingMapRefresh >= 0 && firstRoutingMapRefresh < firstProxyRequest,
+                "Client B must refresh its stale routing map before sending the scoped token to the proxy.");
+
+            Routing.CollectionRoutingMap refreshedMap = await staleReaderCache.TryLookupAsync(collectionRid, null, null, Cosmos.Tracing.NoOpTrace.Singleton);
+            Assert.IsTrue(childTokenByRangeId.Keys.All(rangeId => refreshedMap.TryGetRangeByPartitionKeyRangeId(rangeId) != null));
+        }
+
+        private static bool IsGatewayV1DocumentRequest(HttpRequestMessage request)
+        {
+            return request.RequestUri.Port != ThinClientProxyPort
+                && request.RequestUri.AbsolutePath.Contains("/docs/");
+        }
+
         private static string RegionHostFragment(string region)
         {
             return region.Replace(" ", string.Empty).ToLowerInvariant();
@@ -2217,6 +2594,18 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         /// so the consistency-strategy value only appears in the request body, not in any
         /// <c>x-ms-*</c> header.
         /// </summary>
+        private sealed class HierarchicalItem
+        {
+            [JsonPropertyName("id")]
+            public string Id { get; set; }
+
+            [JsonPropertyName("tenantId")]
+            public string TenantId { get; set; }
+
+            [JsonPropertyName("userId")]
+            public string UserId { get; set; }
+        }
+
         private sealed class BodyCapturingHandler : DelegatingHandler
         {
             public ConcurrentQueue<byte[]> CapturedBodies { get; } = new ConcurrentQueue<byte[]>();

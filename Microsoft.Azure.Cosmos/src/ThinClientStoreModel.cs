@@ -9,6 +9,7 @@ namespace Microsoft.Azure.Cosmos
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Core.Trace;
     using Microsoft.Azure.Cosmos.Routing;
+    using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
     using Microsoft.Azure.Documents.FaultInjection;
     using Newtonsoft.Json;
@@ -23,6 +24,8 @@ namespace Microsoft.Azure.Cosmos
     /// This dispatch decision is taken per request (see <see cref="IsThinClientRoutable"/>) so the
     /// model can switch direction in either way (thin-client → gateway, or gateway → thin-client)
     /// as soon as the next <see cref="LocationCache"/> refresh updates the availability signals.
+    /// A caller-supplied compound session token is scoped to the attempt's partition key range (and its parents)
+    /// before it is sent to the proxy, refreshing the routing map once if the token names ranges the cache doesn't know.
     /// </summary>
     internal class ThinClientStoreModel : GatewayStoreModel
     {
@@ -57,16 +60,18 @@ namespace Microsoft.Azure.Cosmos
         }
 
         /// <summary>
-        /// The thin-client path always needs the resolved <see cref="PartitionKeyRange"/> so that
-        /// the proxy request can be populated with ProxyStartEpk / ProxyEndEpk, and so the gateway
-        /// fall-back still has the PKR available for split detection in
-        /// <see cref="GatewayStoreModel.CaptureSessionTokenAndHandleSplitAsync"/>. It is therefore
-        /// resolved for every non-master, partitioned (or stored-procedure) request, regardless of
-        /// whether per partition automatic failover / circuit breaker is enabled.
+        /// Eagerly resolves the <see cref="PartitionKeyRange"/> whenever the account currently
+        /// advertises thin-client endpoints, so the proxy request can carry ProxyStartEpk /
+        /// ProxyEndEpk and split detection has the PKR available on the gateway fall-back. When no
+        /// thin-client endpoints are advertised, defers to the base PPAF/PPCB-gated decision so the
+        /// overhead matches plain <see cref="GatewayStoreModel"/>. Re-evaluated per request off the
+        /// live <see cref="LocationCache"/> flags.
         /// </summary>
         protected override bool ShouldResolvePartitionKeyRange()
         {
-            return true;
+            return base.ShouldResolvePartitionKeyRange()
+                || this.endpointManager.HasThinClientReadLocations
+                || this.endpointManager.HasThinClientWriteLocations;
         }
 
         /// <summary>
@@ -81,24 +86,188 @@ namespace Microsoft.Azure.Cosmos
             Uri physicalAddress,
             CancellationToken cancellationToken)
         {
-            bool canUseThinClient = this.thinClientStoreClient != null
-                && ThinClientStoreModel.IsThinClientRoutable(this.endpointManager, request);
-
-            if (!canUseThinClient)
+            if (!this.TryGetHealthyThinClientEndpoint(request, out Uri thinClientEndpoint))
             {
                 return await base.DispatchAsync(request, physicalAddress, cancellationToken);
             }
 
-            Uri thinClientEndpoint = this.endpointManager.ResolveThinClientEndpoint(request);
-
-            // Per-region probe gate: route to the proxy only when this request's resolved regional endpoint has
-            // been confirmed healthy. An un-probed or failed region resolves to its gateway endpoint, which fails
-            // this check and transparently falls back to Gateway V1.
-            if (!this.endpointManager.IsProxyEndpointHealthy(thinClientEndpoint))
+            string sessionToken = request.Headers[HttpConstants.HttpHeaders.SessionToken];
+            if (string.IsNullOrEmpty(sessionToken) || sessionToken.IndexOf(',') < 0)
             {
-                return await base.DispatchAsync(request, physicalAddress, cancellationToken);
+                return await this.InvokeThinClientAsync(request, physicalAddress, thinClientEndpoint, cancellationToken);
             }
 
+            // The proxy accepts only the token of the partition it targets, so a caller-supplied compound token is
+            // scoped per attempt and the caller's token is restored afterwards, letting retries (449, split,
+            // cross-region) rescope it against the range they resolve.
+            try
+            {
+                await this.ScopeCompoundSessionTokenAsync(request, sessionToken, cancellationToken);
+                return await this.InvokeThinClientAsync(request, physicalAddress, thinClientEndpoint, cancellationToken);
+            }
+            finally
+            {
+                SessionTokenHelper.SetOriginalSessionToken(request, sessionToken);
+            }
+        }
+
+        /// <summary>
+        /// Replaces a compound session token with the progress of the request's target partition key range (merged
+        /// with its parents' progress), as the gateway does for the token it tracks. If the token names a range the
+        /// cached routing map doesn't know (e.g. a split the client hasn't seen), the map is refreshed once so child
+        /// progress isn't silently dropped in favour of a stale parent. A token that still can't be scoped is dropped
+        /// with a warning and the request is sent as if no token was supplied, leaving topology changes (a split or
+        /// recreated container) to the service response and the existing retry policies. A malformed token is rejected
+        /// with <see cref="BadRequestException"/>.
+        /// </summary>
+        private async Task ScopeCompoundSessionTokenAsync(
+            DocumentServiceRequest request,
+            string compoundSessionToken,
+            CancellationToken cancellationToken)
+        {
+            if (!GatewayStoreModel.IsSessionTokenApplicable(request, this.defaultConsistencyLevel, this.endpointManager))
+            {
+                request.Headers.Remove(HttpConstants.HttpHeaders.SessionToken);
+                return;
+            }
+
+            ContainerProperties collection = await this.clientCollectionCache.ResolveCollectionAsync(
+                request,
+                cancellationToken,
+                NoOpTrace.Singleton);
+            CollectionRoutingMap routingMap = await this.partitionKeyRangeCache.TryLookupAsync(
+                collection.ResourceId,
+                previousValue: null,
+                request,
+                NoOpTrace.Singleton);
+            if (routingMap != null
+                && ThinClientStoreModel.TryApplyScopedSessionToken(request, compoundSessionToken, collection, routingMap, out _))
+            {
+                return;
+            }
+
+            PartitionKeyRange targetRange = null;
+            if (routingMap != null)
+            {
+                // The token names a range the cached map doesn't know, so the map may predate a split the token has seen.
+                routingMap = await this.partitionKeyRangeCache.TryLookupAsync(
+                    collection.ResourceId,
+                    previousValue: routingMap,
+                    request,
+                    NoOpTrace.Singleton);
+                if (routingMap != null
+                    && ThinClientStoreModel.TryApplyScopedSessionToken(request, compoundSessionToken, collection, routingMap, out targetRange))
+                {
+                    return;
+                }
+            }
+
+            request.Headers.Remove(HttpConstants.HttpHeaders.SessionToken);
+            DefaultTrace.TraceWarning(
+                "compound_session_token_scope_unresolved: the session token could not be scoped to the request's partition key range; "
+                    + "the request is sent through the thin client proxy without a session token, so the supplied session progress is not enforced. "
+                    + "Verify that the token belongs to this container. Reason={0}; CollectionRid={1}; PartitionKeyRangeId={2}; ActivityId={3}",
+                routingMap == null ? "routing_map_unavailable" : targetRange == null ? "unresolved_target" : "unknown_range_or_ancestry",
+                collection.ResourceId,
+                targetRange?.Id ?? "unresolved",
+                System.Diagnostics.Trace.CorrelationManager.ActivityId);
+        }
+
+        /// <summary>
+        /// Sets the session token header to the target range's progress (merged with its parents') when the target
+        /// range resolves against <paramref name="routingMap"/> and every range the token names is known to it.
+        /// Every segment is validated, so a malformed token throws <see cref="BadRequestException"/>.
+        /// </summary>
+        private static bool TryApplyScopedSessionToken(
+            DocumentServiceRequest request,
+            string compoundSessionToken,
+            ContainerProperties collection,
+            CollectionRoutingMap routingMap,
+            out PartitionKeyRange targetRange)
+        {
+            targetRange = ThinClientStoreModel.ResolveTargetRange(request, collection, routingMap);
+            if (targetRange != null)
+            {
+                // Keeps the proxy's EPK routing on the range the token is scoped to; SessionTokenHelper also reads
+                // the range's parents from here.
+                request.RequestContext.ResolvedPartitionKeyRange = targetRange;
+            }
+
+            ISessionToken scopedToken = SessionTokenHelper.GetLocalSessionToken(request, compoundSessionToken, targetRange?.Id ?? string.Empty);
+            if (targetRange == null || !ThinClientStoreModel.AreSessionTokenRangesKnown(compoundSessionToken, routingMap))
+            {
+                return false;
+            }
+
+            if (scopedToken == null)
+            {
+                request.Headers.Remove(HttpConstants.HttpHeaders.SessionToken);
+            }
+            else
+            {
+                request.Headers[HttpConstants.HttpHeaders.SessionToken] = SessionTokenHelper.SerializeSessionToken(targetRange.Id, scopedToken);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Resolves the request's target range against <paramref name="routingMap"/>: the explicit range identity if
+        /// present, otherwise the already-resolved range if it is still current, otherwise the partition key's range.
+        /// </summary>
+        private static PartitionKeyRange ResolveTargetRange(
+            DocumentServiceRequest request,
+            ContainerProperties collection,
+            CollectionRoutingMap routingMap)
+        {
+            if (request.PartitionKeyRangeIdentity != null)
+            {
+                return routingMap.TryGetRangeByPartitionKeyRangeId(request.PartitionKeyRangeIdentity.PartitionKeyRangeId);
+            }
+
+            string resolvedRangeId = request.RequestContext.ResolvedPartitionKeyRange?.Id;
+            PartitionKeyRange currentRange = resolvedRangeId == null ? null : routingMap.TryGetRangeByPartitionKeyRangeId(resolvedRangeId);
+            if (currentRange != null)
+            {
+                return currentRange;
+            }
+
+            string partitionKeyString = request.Headers[HttpConstants.HttpHeaders.PartitionKey];
+            return partitionKeyString == null
+                ? null
+                : AddressResolver.TryResolveServerPartitionByPartitionKey(
+                    request,
+                    partitionKeyString,
+                    collectionCacheUptoDate: false,
+                    collection,
+                    routingMap);
+        }
+
+        /// <summary>
+        /// True when every segment of the compound token names a current range of <paramref name="routingMap"/> or one
+        /// the map knows has split. An unknown range means the cached map may be older than the token (or the token
+        /// belongs to another container).
+        /// </summary>
+        private static bool AreSessionTokenRangesKnown(string compoundSessionToken, CollectionRoutingMap routingMap)
+        {
+            foreach (string segment in compoundSessionToken.Split(SessionTokenHelper.CharArrayWithComma, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string rangeId = segment.Split(SessionTokenHelper.CharArrayWithColon, StringSplitOptions.RemoveEmptyEntries)[0];
+                if (routingMap.TryGetRangeByPartitionKeyRangeId(rangeId) == null && !routingMap.IsGone(rangeId))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private async Task<DocumentServiceResponse> InvokeThinClientAsync(
+            DocumentServiceRequest request,
+            Uri physicalAddress,
+            Uri thinClientEndpoint,
+            CancellationToken cancellationToken)
+        {
             AccountProperties account = await this.GetDatabaseAccountPropertiesAsync();
 
             return await this.thinClientStoreClient.InvokeAsync(
@@ -109,6 +278,51 @@ namespace Microsoft.Azure.Cosmos
                 account.Id,
                 this.clientCollectionCache,
                 cancellationToken);
+        }
+
+        /// <summary>
+        /// Single source of truth for the per-request thin-client-vs-gateway routing decision. Returns true, and
+        /// the resolved healthy thin-client endpoint, only when the request will actually be dispatched through the
+        /// thin-client proxy; otherwise the request transparently falls back to the inherited gateway HTTP path.
+        /// Both <see cref="DispatchAsync"/> and the transport diagnostics label consult this method so the reported
+        /// store model always matches the path actually taken. Side-effect-free: only reads live routing state.
+        /// </summary>
+        internal bool TryGetHealthyThinClientEndpoint(DocumentServiceRequest request, out Uri thinClientEndpoint)
+        {
+            thinClientEndpoint = null;
+
+            if (this.thinClientStoreClient == null
+                || !ThinClientStoreModel.IsThinClientRoutable(this.endpointManager, request))
+            {
+                return false;
+            }
+
+            // Compute the candidate endpoint without pinning it onto the request (RouteToLocation). Pinning is
+            // owned by ClientRetryPolicy.OnBeforeSendRequest, which validates probe health before it commits an
+            // endpoint. Keeping this method side-effect-free means a failed probe here can never leave a proxy
+            // endpoint pinned for a request that then falls back to Gateway V1, and the diagnostics-label call
+            // (WillRouteToThinClient) can safely evaluate routability without mutating the request.
+            Uri candidate = this.endpointManager.GetThinClientEndpointCandidate(request);
+
+            // Per-region probe gate: route to the proxy only when this request's candidate regional endpoint has
+            // been confirmed healthy. An un-probed or failed region falls back to Gateway V1.
+            if (!this.endpointManager.IsProxyEndpointHealthy(candidate))
+            {
+                return false;
+            }
+
+            thinClientEndpoint = candidate;
+            return true;
+        }
+
+        /// <summary>
+        /// True when the given request will be dispatched through the thin-client proxy on this instance, false when
+        /// it will transparently fall back to the inherited gateway HTTP path. Used by the transport layer to label
+        /// diagnostics with the store model that actually serves the request.
+        /// </summary>
+        internal bool WillRouteToThinClient(DocumentServiceRequest request)
+        {
+            return this.TryGetHealthyThinClientEndpoint(request, out _);
         }
 
         internal static bool IsOperationSupportedByThinClient(DocumentServiceRequest request)
