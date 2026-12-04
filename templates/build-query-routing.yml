@@ -33,7 +33,10 @@ jobs:
   pool:
     name: OneES
   variables:
-    QueryRoutingResultsDirectory: '$(Agent.TempDirectory)\QueryRouting\$(Build.BuildId)\$(System.JobAttempt)\${{ parameters.Mode }}'
+    ${{ if eq(parameters.Mode, 'emulator') }}:
+      QueryRoutingTestFilter: TestCategory=QueryRoutingEmulator
+    ${{ if eq(parameters.Mode, 'live') }}:
+      QueryRoutingTestFilter: TestCategory=QueryRoutingLive&TestCategory!=QueryRoutingCalibration
   steps:
   - checkout: self
     clean: true
@@ -60,27 +63,28 @@ jobs:
       projects: 'Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.EmulatorTests\Microsoft.Azure.Cosmos.EmulatorTests.csproj'
       arguments: '--configuration ${{ parameters.BuildConfiguration }} --framework net6.0 /p:OS=Windows --verbosity minimal'
 
-  - task: PowerShell@2
-    displayName: Run and verify query-routing tests
+  - task: DotNetCoreCLI@2
+    displayName: Run query-routing tests
     inputs:
-      targetType: filePath
-      filePath: 'tools\Run-QueryRoutingTests.ps1'
-      arguments: '-Mode ${{ parameters.Mode }} -Configuration ${{ parameters.BuildConfiguration }} -ResultsDirectory "$(QueryRoutingResultsDirectory)"'
-      pwsh: true
-    ${{ if eq(parameters.Mode, 'live') }}:
-      env:
+      command: test
+      projects: 'Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.EmulatorTests\Microsoft.Azure.Cosmos.EmulatorTests.csproj'
+      arguments: '--no-build --no-restore --framework net6.0 --configuration ${{ parameters.BuildConfiguration }} /p:OS=Windows --filter "$(QueryRoutingTestFilter)" --logger "console;verbosity=detailed" --verbosity normal -- RunConfiguration.MaxCpuCount=1 MSTest.Parallelize.Workers=1'
+      publishTestResults: true
+      testRunTitle: Query routing - ${{ parameters.Mode }} / ${{ parameters.BuildConfiguration }}
+    env:
+      AZURE_COSMOS_QUERY_ROUTING_TEST_MODE: ${{ parameters.Mode }}
+      AZURE_COSMOS_QUERY_ROUTING_REQUIRED: 'true'
+      ${{ if eq(parameters.Mode, 'live') }}:
         AZURE_COSMOS_QUERY_ROUTING_V1_EPK_OFF_CONNECTION_STRING: ${{ parameters.V1EpkOffConnectionString }}
         AZURE_COSMOS_QUERY_ROUTING_V1_EPK_ON_CONNECTION_STRING: ${{ parameters.V1EpkOnConnectionString }}
         AZURE_COSMOS_QUERY_ROUTING_V2_EPK_OFF_CONNECTION_STRING: ${{ parameters.V2EpkOffConnectionString }}
         AZURE_COSMOS_QUERY_ROUTING_V2_EPK_ON_CONNECTION_STRING: ${{ parameters.V2EpkOnConnectionString }}
 
-  - task: PublishTestResults@2
-    displayName: Publish query-routing results
-    condition: always()
+  - task: PowerShell@2
+    displayName: Verify query-routing case results
+    condition: succeededOrFailed()
     inputs:
-      testResultsFormat: VSTest
-      searchFolder: '$(QueryRoutingResultsDirectory)'
-      testResultsFiles: '**\query-routing.trx'
-      testRunTitle: Query routing - ${{ parameters.Mode }} / ${{ parameters.BuildConfiguration }}
-      failTaskOnFailedTests: true
-      failTaskOnMissingResultsFile: true
+      targetType: filePath
+      filePath: 'tools\Verify-QueryRoutingTestResults.ps1'
+      arguments: '-Mode ${{ parameters.Mode }} -ResultsDirectory "$(Agent.TempDirectory)"'
+      pwsh: true

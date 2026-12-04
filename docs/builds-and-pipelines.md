@@ -317,7 +317,11 @@ See [CONTRIBUTING → Tests](../CONTRIBUTING.md#tests) for the unit vs emulator 
 
 [`build-query-routing.yml`](../templates/build-query-routing.yml) builds the existing
 `net6.0` emulator-test project with the standard .NET 6 runtime / .NET 8 SDK setup,
-then invokes [`Run-QueryRoutingTests.ps1`](../tools/Run-QueryRoutingTests.ps1).
+then runs tests directly through `DotNetCoreCLI@2`. Native test publishing supplies
+the Azure DevOps Tests tab with per-case results and TRX attachments, while the
+detailed console logger exposes test output in the job log, including failures.
+[`Verify-QueryRoutingTestResults.ps1`](../tools/Verify-QueryRoutingTestResults.ps1)
+only checks the generated results; it does not execute tests or capture console output.
 
 - **PR emulator job:** reuses `emulator-setup.yml`, requires eight passing cases, and needs
   only the existing `EMULATORMSIURL` pipeline variable. No query-routing credentials are mapped
@@ -328,8 +332,9 @@ then invokes [`Run-QueryRoutingTests.ps1`](../tools/Run-QueryRoutingTests.ps1).
   does not install the emulator, and does not retry failed RU assertions. The existing
   `/azp run dotnet-v3-ci` PR-comment command can rerun CI subject to its normal trigger and
   permission rules; it does not bypass the non-fork safeguard.
-- **Result gate:** every run writes into a fresh directory and must return the exact case
-  matrix plus a successful test-command exit code. Live CI selects 37 cases (calibration is
+- **Result gate:** the native task clears old TRX files from its job's temporary directory,
+  publishes the current TRX even when tests fail, and fails on a nonzero test-command exit.
+  The separate verifier requires one TRX and the exact case matrix. Live CI selects 37 cases (calibration is
   separate): currently 34 pass and three named Gateway V2 HPK rows are disabled for the known
   proxy filter-rewriting bug. Only those exact identities with that exact service-bug reason
   may be inconclusive. Failed cases, missing/duplicate cases, unexpected skips, and stale or
@@ -364,17 +369,22 @@ or `EMULATORMSIURL` is needed for the live job.
 
 ### Local reproduction
 
-Use the same commands as the job; the runner sets strict mode and restores its opt-in
-environment variables afterward. Existing local emulator endpoint overrides remain local.
+The native task sets strict opt-in through its step environment. Locally, set the same
+variables and select either the emulator filter below or the live filter
+`TestCategory=QueryRoutingLive&TestCategory!=QueryRoutingCalibration`. Use a fresh results
+directory for each run. Existing local emulator endpoint overrides remain local.
 
 ```powershell
 dotnet build Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.EmulatorTests\Microsoft.Azure.Cosmos.EmulatorTests.csproj --configuration Release --framework net6.0 /p:OS=Windows --verbosity minimal
-.\tools\Run-QueryRoutingTests.ps1 -Mode emulator -Configuration Release -ResultsDirectory "$env:TEMP\QueryRoutingEmulator"
-.\tools\Run-QueryRoutingTests.ps1 -Mode live -Configuration Release -ResultsDirectory "$env:TEMP\QueryRoutingLive"
+$env:AZURE_COSMOS_QUERY_ROUTING_TEST_MODE = 'emulator' # or live
+$env:AZURE_COSMOS_QUERY_ROUTING_REQUIRED = 'true'
+$results = Join-Path $env:TEMP ([Guid]::NewGuid().ToString('N'))
+dotnet test Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.EmulatorTests\Microsoft.Azure.Cosmos.EmulatorTests.csproj --no-build --no-restore --framework net6.0 --configuration Release /p:OS=Windows --filter 'TestCategory=QueryRoutingEmulator' --logger trx --results-directory $results --logger 'console;verbosity=detailed' --verbosity normal -- RunConfiguration.MaxCpuCount=1 MSTest.Parallelize.Workers=1
+.\tools\Verify-QueryRoutingTestResults.ps1 -Mode emulator -ResultsDirectory $results
 ```
 
 Set the four connection-string variables in the local process before the live command. The
-runner's fresh run directory contains `query-routing.trx`; CI publishes it even on failure.
+results directory contains the TRX; CI's native test task publishes it even on failure.
 RU calibration is deliberately not automatic: use `TestCategory=QueryRoutingCalibration`
 only when explicitly recalibrating the prepared fixture.
 
