@@ -10,7 +10,8 @@ namespace Microsoft.Azure.Documents.Collections
     using System.Collections.Specialized;
 
     /// <summary>
-    /// Dictionary-backed collection. Concurrent reads are supported only when no thread is modifying the collection.
+    /// Dictionary-backed collection. Single-key reads and writes and snapshots are synchronized.
+    /// Enumeration and bulk operations require external coordination for a consistent view.
     /// </summary>
     internal sealed class DictionaryNameValueCollection: INameValueCollection
     {
@@ -42,7 +43,7 @@ namespace Microsoft.Azure.Documents.Collections
 
         public DictionaryNameValueCollection(int capacity) : this(capacity, defaultStringComparer) { }
 
-        private DictionaryNameValueCollection(int capacity, StringComparer comparer)
+        private DictionaryNameValueCollection(int capacity, IEqualityComparer<string> comparer)
         {
             this.dictionary = new Dictionary<string, CompositeValue>(capacity, comparer == null ? defaultStringComparer : comparer);
         }
@@ -83,29 +84,32 @@ namespace Microsoft.Azure.Documents.Collections
 
         public void Add(string key, string value)
         {
-            if (key == null)
+            lock (this.dictionary)
             {
-                CompositeValue nullValueSnapshot;
-                if ((nullValueSnapshot = this.nullValue) == null)
+                if (key == null)
                 {
-                    this.nullValue = new CompositeValue(value);
+                    CompositeValue nullValueSnapshot;
+                    if ((nullValueSnapshot = this.nullValue) == null)
+                    {
+                        this.nullValue = new CompositeValue(value);
+                    }
+                    else
+                    {
+                        nullValueSnapshot.Add(value);
+                    }
+                    return;
+                }
+
+                CompositeValue compositeValue;
+                this.dictionary.TryGetValue(key, out compositeValue);
+                if (compositeValue != null)
+                {
+                    compositeValue.Add(value);
                 }
                 else
                 {
-                    nullValueSnapshot.Add(value);
+                    this.dictionary.Add(key, new CompositeValue(value));
                 }
-                return;
-            }
-
-            CompositeValue compositeValue;
-            this.dictionary.TryGetValue(key, out compositeValue);
-            if (compositeValue != null)
-            {
-                compositeValue.Add(value);
-            }
-            else
-            {
-                this.dictionary.Add(key, new CompositeValue(value));
             }
         }
 
@@ -119,24 +123,28 @@ namespace Microsoft.Azure.Documents.Collections
             DictionaryNameValueCollection dictionaryNvc = c as DictionaryNameValueCollection;
             if (dictionaryNvc != null)
             {
-                foreach (string key in dictionaryNvc.dictionary.Keys)
+                dictionaryNvc = dictionaryNvc.Snapshot();
+                lock (this.dictionary)
                 {
-                    if (!this.dictionary.ContainsKey(key))
+                    foreach (string key in dictionaryNvc.dictionary.Keys)
                     {
-                        this.dictionary[key] = new CompositeValue();
+                        if (!this.dictionary.ContainsKey(key))
+                        {
+                            this.dictionary[key] = new CompositeValue();
+                        }
+                        this.dictionary[key].Add(dictionaryNvc.dictionary[key]);
                     }
-                    this.dictionary[key].Add(dictionaryNvc.dictionary[key]);
-                }
 
-                CompositeValue dictionaryNvcNullValueSnapshot;
-                if ((dictionaryNvcNullValueSnapshot = dictionaryNvc.nullValue) != null)
-                {
-                    CompositeValue thisNullValueSnapshot;
-                    if ((thisNullValueSnapshot = this.nullValue) == null)
+                    CompositeValue dictionaryNvcNullValueSnapshot;
+                    if ((dictionaryNvcNullValueSnapshot = dictionaryNvc.nullValue) != null)
                     {
-                        thisNullValueSnapshot = this.nullValue = new CompositeValue();
+                        CompositeValue thisNullValueSnapshot;
+                        if ((thisNullValueSnapshot = this.nullValue) == null)
+                        {
+                            thisNullValueSnapshot = this.nullValue = new CompositeValue();
+                        }
+                        thisNullValueSnapshot.Add(dictionaryNvcNullValueSnapshot);
                     }
-                    thisNullValueSnapshot.Add(dictionaryNvcNullValueSnapshot);
                 }
             }
             else
@@ -153,77 +161,93 @@ namespace Microsoft.Azure.Documents.Collections
 
         public void Set(string key, string value)
         {
-            if (key == null)
+            lock (this.dictionary)
             {
-                CompositeValue nullValueSnapshot;
-                if ((nullValueSnapshot = this.nullValue) == null)
+                if (key == null)
                 {
-                    this.nullValue = new CompositeValue(value);
-                } else
-                {
-                    nullValueSnapshot.Reset(value);
+                    CompositeValue nullValueSnapshot;
+                    if ((nullValueSnapshot = this.nullValue) == null)
+                    {
+                        this.nullValue = new CompositeValue(value);
+                    }
+                    else
+                    {
+                        nullValueSnapshot.Reset(value);
+                    }
+                    return;
                 }
-                return;
-            }
 
-            CompositeValue compositeValue;
-            this.dictionary.TryGetValue(key, out compositeValue);
-            if (compositeValue != null)
-            {
-                compositeValue.Reset(value);
-            }
-            else
-            {
-                this.dictionary.Add(key, new CompositeValue(value));
+                CompositeValue compositeValue;
+                this.dictionary.TryGetValue(key, out compositeValue);
+                if (compositeValue != null)
+                {
+                    compositeValue.Reset(value);
+                }
+                else
+                {
+                    this.dictionary.Add(key, new CompositeValue(value));
+                }
             }
         }
 
         public string Get(string key)
         {
-            CompositeValue value = null;
-            if (key == null)
+            lock (this.dictionary)
             {
-                value = nullValue;
-            }
-            else
-            {
-                this.dictionary.TryGetValue(key, out value);
-            }
+                CompositeValue value = null;
+                if (key == null)
+                {
+                    value = nullValue;
+                }
+                else
+                {
+                    this.dictionary.TryGetValue(key, out value);
+                }
 
-            return value == null ? null : value.Value;
+                return value == null ? null : value.Value;
+            }
         }
 
         public string[] GetValues(string key)
         {
-            CompositeValue value = null;
-            if (key == null)
+            lock (this.dictionary)
             {
-                value = nullValue;
-            }
-            else
-            {
-                this.dictionary.TryGetValue(key, out value);
-            }
+                CompositeValue value = null;
+                if (key == null)
+                {
+                    value = nullValue;
+                }
+                else
+                {
+                    this.dictionary.TryGetValue(key, out value);
+                }
 
-            return value == null ? null : value.Values;
+                return value == null ? null : value.Values;
+            }
         }
 
         public void Remove(string key)
         {
-            if (key == null)
+            lock (this.dictionary)
             {
-                nullValue = null;
-            }
-            else
-            {
-                this.dictionary.Remove(key);
+                if (key == null)
+                {
+                    nullValue = null;
+                }
+                else
+                {
+                    this.dictionary.Remove(key);
+                }
             }
         }
 
         public void Clear()
         {
-            nullValue = null;
-            this.dictionary.Clear();
+            lock (this.dictionary)
+            {
+                nullValue = null;
+                this.dictionary.Clear();
+            }
         }
 
         public IEnumerable<string> Keys
@@ -243,7 +267,10 @@ namespace Microsoft.Azure.Documents.Collections
 
         public int Count()
         {
-            return this.dictionary.Count + (nullValue != null ? 1 : 0);
+            lock (this.dictionary)
+            {
+                return this.dictionary.Count + (nullValue != null ? 1 : 0);
+            }
         }
 
         public string this[string key]
@@ -268,19 +295,44 @@ namespace Microsoft.Azure.Documents.Collections
             return new DictionaryNameValueCollection(this);
         }
 
+        internal DictionaryNameValueCollection Snapshot()
+        {
+            lock (this.dictionary)
+            {
+                DictionaryNameValueCollection clone = new DictionaryNameValueCollection(this.dictionary.Count, this.dictionary.Comparer);
+                foreach (KeyValuePair<string, CompositeValue> entry in this.dictionary)
+                {
+                    CompositeValue value = new CompositeValue();
+                    value.Add(entry.Value);
+                    clone.dictionary.Add(entry.Key, value);
+                }
+
+                if (this.nullValue != null)
+                {
+                    clone.nullValue = new CompositeValue();
+                    clone.nullValue.Add(this.nullValue);
+                }
+
+                return clone;
+            }
+        }
+
         public string[] AllKeys()
         {
-            string[] keys = new string[this.Count()];
-            int keyIndex = 0;
-            foreach (string key in this.dictionary.Keys)
+            lock (this.dictionary)
             {
-                keys[keyIndex++] = key;
+                string[] keys = new string[this.Count()];
+                int keyIndex = 0;
+                foreach (string key in this.dictionary.Keys)
+                {
+                    keys[keyIndex++] = key;
+                }
+                if (this.nullValue != null)
+                {
+                    keys[keyIndex++] = null;
+                }
+                return keys;
             }
-            if (this.nullValue != null)
-            {
-                keys[keyIndex++] = null;
-            }
-            return keys;
         }
 
         IEnumerable<string> INameValueCollection.Keys()
@@ -290,32 +342,32 @@ namespace Microsoft.Azure.Documents.Collections
 
         public NameValueCollection ToNameValueCollection()
         {
-            if (this.nvc == null)
+            lock (this.dictionary)
             {
-                lock (this)
+                if (this.nvc == null)
                 {
-                    if (this.nvc == null)
+                    NameValueCollection snapshot = new NameValueCollection(this.dictionary.Count, (StringComparer)this.dictionary.Comparer);
+                    foreach (string key in this)
                     {
-                        this.nvc = new NameValueCollection(this.dictionary.Count, (StringComparer)this.dictionary.Comparer);
-                        foreach (string key in this)
+                        string[] values = this.GetValues(key);
+                        if (values == null)
                         {
-                            string[] values = this.GetValues(key);
-                            if (values == null)
+                            snapshot.Add(key, null);
+                        }
+                        else
+                        {
+                            foreach (string value in values)
                             {
-                                this.nvc.Add(key, null);
-                            }
-                            else
-                            {
-                                foreach (string value in this.GetValues(key))
-                                {
-                                    this.nvc.Add(key, value);
-                                }
+                                snapshot.Add(key, value);
                             }
                         }
                     }
+
+                    this.nvc = snapshot;
                 }
+
+                return this.nvc;
             }
-            return this.nvc;
         }
 
         /// <summary>
