@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Breaking Changes
 
 #### Bugs Fixed
+- [6173](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6173) Distributed Transactions (preview): Fixes invalid request JSON for Create, Replace, Upsert, and Patch when using binary encoding with `CosmosClientOptions.SerializerOptions`, custom binary serializers, or supplied binary streams, including values such as `short` numbers.
+- [6173](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6173) Distributed Transactions (preview): Fixes a resource leak when serializing Create, Replace, Upsert, and Patch requests with a custom serializer.
 
 - [6230](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6230) Direct mode: When refreshing replica addresses still finds no primary for a write, the SDK stops retrying in that region. It can then retry in another eligible write region or return HTTP 503 with substatus 21015 (primary not found).
 - [6225](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6225) Query: Prevents hierarchical-partition-key queries from failing when a query plan contains redundant ranges fully covered by another range, including equivalent zero-padded boundaries when length-aware comparison is enabled. Errors for remaining invalid overlaps now identify the conflicting ranges.
