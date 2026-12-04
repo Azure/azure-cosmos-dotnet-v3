@@ -1317,7 +1317,11 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 (new[] { new[] { 100.0, 0.0 }, new[] { 2.0, 3.0 }, new[] { 1.0, 2.0 } }, null, new[] { 0, 1, 2 }),
                 (new[] { new[] { 3.0, 10.0 }, new[] { 2.0, 1.0 } }, new[] { 2.0, -1.0 }, new[] { 1, 0 }),
                 (new[] { new[] { 3.0, 10.0 }, new[] { 2.0, 1.0 } }, new[] { 1.0, 0.0 }, new[] { 0, 1 }),
+                (new[] { new[] { 3.0, double.PositiveInfinity }, new[] { 2.0, double.NaN } }, new[] { 1.0, 0.0 }, new[] { 0, 1 }),
                 (new[] { new[] { 3.0, 10.0 }, new[] { 2.0, 1.0 } }, new[] { 0.0, 0.0 }, new[] { 1, 0 }),
+                (new[] { new[] { 3.0, 1.79769e308 }, new[] { 2.0, 1.0 } }, new[] { 1.0, -1.0 }, new[] { 1, 0 }),
+                (new[] { new[] { 1e308, -1e308 }, new[] { 1.0, 0.0 } }, null, new[] { 1, 0 }),
+                (new[] { new[] { double.MaxValue / 2, double.MaxValue / 2 }, new[] { 1.0, 1.0 } }, null, new[] { 0, 1 }),
                 (new[] { new[] { 4.0, 4.0 }, new[] { 3.0, 3.0 } }, new[] { 1.0, 2.0 }, new[] { 0, 1 }),
                 (new[] { new[] { 5.0, 1.0 }, new[] { 4.0, 2.0 }, new[] { 3.0, 3.0 },
                     new[] { 2.0, 4.0 }, new[] { 1.0, 5.0 } }, null, new[] { 4, 3, 2, 1, 0 }),
@@ -1345,6 +1349,58 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 CollectionAssert.AreEqual(expected,
                     results.Select(result => (int)Number64.ToLong(((CosmosNumber)((CosmosObject)result)[Index]).Value)).ToArray());
                 Assert.AreEqual(container.TotalRequestCharge, charge);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task CombinedScoreNonFiniteArithmeticFails(bool skipOrderByRewrite)
+        {
+            IReadOnlyList<FeedRangeEpk> ranges = new[] { FeedRangeEpk.FullRange };
+            (double[] Scores, double[] Weights)[] cases =
+            {
+                (new[] { 1.79769e308, 1.0 }, new[] { 2.0, 1.0 }),
+                (new[] { 1.79769e308, 1.0 }, new[] { -2.0, 1.0 }),
+                (new[] { 1e308, 1e308 }, new[] { 1.0, 1.0 }),
+                (new[] { 1e308, 1e308 }, new[] { -1.0, -1.0 }),
+                (new[] { 1.79769e308, 1.79769e308 }, new[] { 2.0, -2.0 }),
+                (new[] { double.PositiveInfinity, 1.0 }, new[] { 1.0, 1.0 }),
+                (new[] { double.NaN, 1.0 }, new[] { 1.0, 1.0 }),
+            };
+
+            foreach ((double[] scores, double[] weights) in cases)
+            {
+                MockDocumentContainer container = MockDocumentContainer.CreateHybridSearchContainer(
+                    ranges,
+                    new[] { PartitionedFeedMode.NonStreamingReversed, PartitionedFeedMode.NonStreamingReversed },
+                    leafPageCount: 1,
+                    backendPageSize: 1,
+                    returnEmptyGlobalStatistics: false,
+                    skipOrderByRewrite: skipOrderByRewrite,
+                    calculateScores: (_, __) => scores
+                        .Select((score, component) => skipOrderByRewrite && weights[component] < 0 ? -score : score)
+                        .ToArray());
+                HybridSearchQueryInfo queryInfo = skipOrderByRewrite
+                    ? Create2ItemHybridSearchSkipOrderByRewriteQueryInfo(false, null, null, weights.ToArray())
+                    : Create2ItemHybridSearchQueryInfo(false, null, null, weights.ToArray());
+                queryInfo.ScoreCombinationKind = ScoreCombinationKind.CombinedScore;
+
+                TryCatch<IQueryPipelineStage> tryCreatePipeline = PipelineFactory.MonadicCreate(
+                    container, Create2ItemSqlQuerySpec(), ranges, partitionKey: null, queryInfo: null,
+                    hybridSearchQueryInfo: queryInfo, maxItemCount: 1, new ContainerQueryProperties(), ranges,
+                    isContinuationExpected: true, maxConcurrency: MaxConcurrency,
+                    fullTextScoreScope: FullTextScoreScope.Local, requestContinuationToken: null,
+                    statisticsCacheFactory: HybridSearchStatisticsCacheFactory.Create(null, 0));
+                Assert.IsTrue(tryCreatePipeline.Succeeded);
+                await using IQueryPipelineStage stage = tryCreatePipeline.Result;
+                Assert.IsTrue(await stage.MoveNextAsync(NoOpTrace.Singleton, default));
+                Assert.IsTrue(stage.Current.Failed, "Unrepresentable scores must not produce a successful page.");
+                Assert.IsTrue(ExceptionToCosmosException.TryCreateFromException(
+                    stage.Current.Exception, NoOpTrace.Singleton, out CosmosException exception));
+                Assert.AreEqual(System.Net.HttpStatusCode.InternalServerError, exception.StatusCode);
+                StringAssert.Contains(exception.Message, "finite doubles");
+                Assert.IsFalse(await stage.MoveNextAsync(NoOpTrace.Singleton, default));
             }
         }
 
