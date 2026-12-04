@@ -18,6 +18,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
     [TestClass]
     public class CompatibilityMatrixInfrastructureTests
     {
+        [TestMethod]
+        public void BuiltWorkerManifest_PinsReleasedPackageAndCurrentProject()
+        {
+            IReadOnlyDictionary<string, string> workers = CompatibilityMatrixWorkerRunner.LoadWorkers();
+
+            CompatibilityMatrixWorkerRunner.ValidateDependencyClosure(workers["released"], "package", "1.0.0-preview07");
+            CompatibilityMatrixWorkerRunner.ValidateDependencyClosure(workers["current"], "project", expectedVersion: null);
+        }
+
         [DataTestMethod]
         [DataRow("https://127.0.0.1:8081", "127.0.0.1")]
         [DataRow("https://localhost:8081", "127.0.0.1")]
