@@ -187,10 +187,14 @@ namespace Microsoft.Azure.Cosmos.Tests
         [DataRow(ConnectionMode.Gateway, 2, (int)OperationType.Query)]
         [DataRow(ConnectionMode.Gateway, 3, (int)OperationType.Query)]
         [DataRow(ConnectionMode.Gateway, 4, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Direct, 5, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, 5, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Direct, 6, (int)OperationType.Query)]
+        [DataRow(ConnectionMode.Gateway, 6, (int)OperationType.Query)]
         [DataRow(ConnectionMode.Gateway, 0, (int)OperationType.ReadFeed)]
         [DataRow(ConnectionMode.Gateway, 1, (int)OperationType.ReadFeed)]
         [DataRow(ConnectionMode.Gateway, 0, (int)OperationType.QueryPlan)]
-        public async Task RoutingPrefixKeepsOnlyNecessaryBackendEpkFilterAsync(ConnectionMode mode, int rangeRelation, int operation)
+        public async Task RoutingPrefixPreservesFallbackAndNecessarySlicesAsync(ConnectionMode mode, int rangeRelation, int operation)
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(builder =>
             {
@@ -211,12 +215,22 @@ namespace Microsoft.Azure.Cosmos.Tests
                 2 => new Documents.Routing.Range<string>("", prefixRange.Max + "FF", true, false),
                 3 => new Documents.Routing.Range<string>(prefixRange.Min + "80", prefixRange.Max + "FF", true, false),
                 4 => new Documents.Routing.Range<string>("", prefixRange.Min, true, false),
+                5 => new Documents.Routing.Range<string>(prefixRange.Min + "80", prefixRange.Max, true, false),
+                6 => new Documents.Routing.Range<string>(prefixRange.Min + "40", prefixRange.Min + "80", true, false),
                 _ => throw new ArgumentOutOfRangeException(nameof(rangeRelation)),
             };
             Mock.Get(await client.DocumentClient.GetPartitionKeyRangeCacheAsync(NoOpTrace.Singleton))
                 .Setup(cache => cache.TryGetOverlappingRangesAsync(
                     It.IsAny<string>(), It.IsAny<Documents.Routing.Range<string>>(), It.IsAny<ITrace>(), It.IsAny<bool>()))
-                .ReturnsAsync(new[] { new PartitionKeyRange { Id = "7", MinInclusive = "", MaxExclusive = "FF" } });
+                .ReturnsAsync(new[]
+                {
+                    new PartitionKeyRange
+                    {
+                        Id = "7",
+                        MinInclusive = rangeRelation is 5 or 6 ? requested.Min : "",
+                        MaxExclusive = rangeRelation == 6 ? requested.Max : "FF",
+                    },
+                });
             Mock<ContainerInternal> container = MockCosmosUtil.CreateMockContainer("testDb", "testColl");
             container.Setup(value => value.GetCachedContainerPropertiesAsync(
                 It.IsAny<bool>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).ReturnsAsync(properties);
@@ -231,12 +245,13 @@ namespace Microsoft.Azure.Cosmos.Tests
                     sent = true;
                     bool isPlan = (OperationType)operation == OperationType.QueryPlan;
                     bool isQuery = (OperationType)operation == OperationType.Query;
-                    bool needsEpk = !isPlan && (!isQuery || rangeRelation is 1 or 3 or 4);
+                    bool needsEpk = !isPlan;
+                    Documents.Routing.Range<string> expectedRange = isQuery && rangeRelation is 0 or 2 or 5 or 6 ? prefixRange : requested;
                     Assert.AreEqual(isPlan ? null : "7", request.PartitionKeyRangeId?.PartitionKeyRangeId);
                     Assert.IsNull(request.Headers.PartitionKey);
                     Assert.AreEqual(isQuery ? "[\"abc\"]" : null, request.Headers["x-ms-documentdb-partialpartitionkey"]);
-                    Assert.AreEqual(needsEpk ? requested.Min : null, request.Headers.StartEpk);
-                    Assert.AreEqual(needsEpk ? requested.Max : null, request.Headers.EndEpk);
+                    Assert.AreEqual(needsEpk ? expectedRange.Min : null, request.Headers.StartEpk);
+                    Assert.AreEqual(needsEpk ? expectedRange.Max : null, request.Headers.EndEpk);
                     Assert.AreEqual(needsEpk ? "EffectivePartitionKeyRange" : null, request.Headers.ReadFeedKeyType);
                     return TestHandler.ReturnSuccess();
                 }),
@@ -273,13 +288,21 @@ namespace Microsoft.Azure.Cosmos.Tests
                 }
             });
 
+            ContainerProperties properties = ContainerProperties.CreateWithResourceId("testCollRid");
+            properties.Id = "testColl";
+            properties.PartitionKeyPaths = new[] { "/tenant", "/user", "/session" };
+            Assert.IsTrue(Cosmos.PartitionKey.TryParseJsonString(prefixJson, out Cosmos.PartitionKey partitionKey));
+            Documents.Routing.Range<string> prefixRange = partitionKey.InternalKey.GetEPKRangeForPrefixPartitionKey(properties.PartitionKey);
+            Documents.Routing.Range<string> requested = exactRange
+                ? prefixRange
+                : new Documents.Routing.Range<string>(prefixRange.Min + "40", prefixRange.Min + "80", true, false);
             IReadOnlyList<PartitionKeyRange> overlappingRanges = new[]
             {
                 new PartitionKeyRange
                 {
                     Id = "1",
-                    MinInclusive = exactRange ? "10" : "00",
-                    MaxExclusive = exactRange ? "20" : "FF"
+                    MinInclusive = exactRange ? requested.Min : "",
+                    MaxExclusive = exactRange ? requested.Max : "FF"
                 }
             };
 
@@ -288,9 +311,6 @@ namespace Microsoft.Azure.Cosmos.Tests
                     It.IsAny<string>(), It.IsAny<Documents.Routing.Range<string>>(), It.IsAny<ITrace>(), It.IsAny<bool>()))
                 .ReturnsAsync(overlappingRanges);
             Mock<ContainerInternal> container = MockCosmosUtil.CreateMockContainer("testDb", "testColl");
-            ContainerProperties properties = ContainerProperties.CreateWithResourceId("testCollRid");
-            properties.Id = "testColl";
-            properties.PartitionKeyPaths = new[] { "/tenant", "/user", "/session" };
             container.Setup(c => c.GetCachedContainerPropertiesAsync(
                 It.IsAny<bool>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).ReturnsAsync(properties);
             Mock<Cosmos.Database> database = new Mock<Cosmos.Database>();
@@ -308,13 +328,13 @@ namespace Microsoft.Azure.Cosmos.Tests
                     string expectedHeader = (OperationType)operation == OperationType.Query ? prefixJson : null;
                     Assert.AreEqual(expectedHeader, request.Headers["x-ms-documentdb-partialpartitionkey"]);
                     Assert.AreEqual(expectedHeader, request.ToDocumentServiceRequest().Headers["x-ms-documentdb-partialpartitionkey"]);
-                    Assert.AreEqual(exactRange ? null : "10", request.Headers.StartEpk);
-                    Assert.AreEqual(exactRange ? null : "20", request.Headers.EndEpk);
+                    bool needsEpk = !exactRange || expectedHeader != null;
+                    Assert.AreEqual(needsEpk ? requested.Min : null, request.Headers.StartEpk);
+                    Assert.AreEqual(needsEpk ? requested.Max : null, request.Headers.EndEpk);
                     return TestHandler.ReturnSuccess();
                 })
             };
 
-            Assert.IsTrue(Cosmos.PartitionKey.TryParseJsonString(prefixJson, out Cosmos.PartitionKey partitionKey));
             using ResponseMessage response = await invoker.SendAsync(
                 "dbs/testDb/colls/testColl",
                 ResourceType.Document,
@@ -324,7 +344,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                     PartitionKey = partitionKey
                 },
                 container.Object,
-                new FeedRangeEpk(new Documents.Routing.Range<string>("10", "20", true, false)),
+                new FeedRangeEpk(requested),
                 streamPayload: null,
                 requestEnricher: null,
                 NoOpTrace.Singleton,

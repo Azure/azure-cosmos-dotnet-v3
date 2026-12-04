@@ -277,20 +277,45 @@ namespace Microsoft.Azure.Cosmos.Tests
             }
         }
 
-        [TestMethod]
-        public async Task RoutingPartialKeyPreservesPpkAndProxyHashesWithoutBackendRangeAsync()
+        [DataTestMethod]
+        [DataRow(0)]
+        [DataRow(1)]
+        [DataRow(2)]
+        public async Task RoutingPartialKeyPreservesPpkFallbackAndProxyHashesAsync(int physicalRelation)
         {
             ContainerProperties properties = this.GetMockContainerProperties();
             properties.PartitionKeyPaths = new[] { "/tenantId", "/id" };
+            Documents.Routing.Range<string> prefix = new PartitionKeyBuilder().Add("abc").Build()
+                .InternalKey.GetEPKRangeForPrefixPartitionKey(properties.PartitionKey);
+            string physicalMin = physicalRelation == 1 ? prefix.Min : "";
+            string physicalMax = physicalRelation switch
+            {
+                1 => prefix.Max,
+                2 => prefix.Min + "80",
+                _ => "FF",
+            };
             ProxyRequestTokens tokens = await this.SerializeRangeFeedAsync(
-                new Dictionary<string, string> { { "x-ms-documentdb-partialpartitionkey", "[\"abc\"]" } },
-                properties, physicalMin: "", physicalMax: "FF");
+                new Dictionary<string, string>
+                {
+                    { "x-ms-documentdb-partialpartitionkey", "[\"abc\"]" },
+                    { HttpConstants.HttpHeaders.StartEpk, prefix.Min },
+                    { HttpConstants.HttpHeaders.EndEpk, prefix.Max },
+                    { HttpConstants.HttpHeaders.ReadFeedKeyType, "EffectivePartitionKeyRange" },
+                },
+                properties, physicalMin, physicalMax);
             CollectionAssert.AreEqual(Encoding.UTF8.GetBytes("[\"abc\"]"),
                 tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x0108));
             tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x002C);
-            tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x00D2);
-            tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x00D3);
-            foreach (ushort absent in new ushort[] { 0x002B, 0x005A, 0x0062, 0x0063, 0x0064 })
+            CollectionAssert.AreEqual(Convert.FromHexString(physicalMin),
+                tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x00D2));
+            CollectionAssert.AreEqual(Convert.FromHexString(physicalMax),
+                tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x00D3));
+            CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(prefix.Min),
+                tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x0062));
+            CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(prefix.Max),
+                tokens.GetRequiredBytes((RntbdConstants.RequestIdentifiers)0x0063));
+            Assert.AreEqual((byte)3, tokens.Get((RntbdConstants.RequestIdentifiers)0x0064).value.valueByte);
+            foreach (ushort absent in new ushort[] { 0x002B, 0x005A })
             {
                 Assert.IsFalse(tokens.Get((RntbdConstants.RequestIdentifiers)absent).isPresent, $"Unexpected token 0x{absent:X4}.");
             }
