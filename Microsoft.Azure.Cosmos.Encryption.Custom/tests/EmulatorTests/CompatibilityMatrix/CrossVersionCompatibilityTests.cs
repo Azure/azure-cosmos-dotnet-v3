@@ -180,8 +180,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                     };
             foreach ((string family, string writeProcessor, string readProcessor) in combinations)
             {
-                scenarios.Add(
-                    $"read:{writer}->{reader}:{family}:{writeProcessor}->{GetRequestedProcessorLabel(readProcessor)}:point");
+                foreach (string path in new[] { "point", "query", "feed" })
+                {
+                    scenarios.Add(
+                        $"read:{writer}->{reader}:{family}:{writeProcessor}->{GetRequestedProcessorLabel(readProcessor)}:{path}");
+                }
             }
 
             return scenarios;

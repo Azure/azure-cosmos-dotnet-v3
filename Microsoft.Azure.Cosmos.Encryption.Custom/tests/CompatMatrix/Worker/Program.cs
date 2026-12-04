@@ -204,7 +204,8 @@ namespace CompatMatrix
                     string actualReadProcessor = EnsureDecryptProcessorScopes(
                         selfReadScopes,
                         scenario.Family,
-                        scenario.Processor);
+                        scenario.Processor,
+                        allowNewtonsoftFallback: false);
 
                     EnsureRawEncrypted(await ReadRawAsync(plain, documentId), scenario.Family);
                     EmitObservation(
@@ -244,55 +245,71 @@ namespace CompatMatrix
             int failures = 0;
             foreach (ReadScenario scenario in GetReadScenarios(writer))
             {
-                string scenarioId =
-                    $"read:{writer}->{WorkerRole}:{scenario.Family}:{scenario.WriteProcessor}->{GetRequestedProcessorLabel(scenario.ReadProcessor)}:point";
-                try
+                foreach (string path in GetReadPaths())
                 {
-                    string documentId = GetDocumentId(writer, scenario.Family, scenario.WriteProcessor);
-                    EnsureRawEncrypted(await ReadRawAsync(plain, documentId), scenario.Family);
-
-                    Doc document = null;
-                    List<string> typedReadScopes = await CaptureScopesAsync(async () =>
+                    string scenarioId =
+                        $"read:{writer}->{WorkerRole}:{scenario.Family}:{scenario.WriteProcessor}->{GetRequestedProcessorLabel(scenario.ReadProcessor)}:{path}";
+                    try
                     {
-                        document = (await encrypted.ReadItemAsync<Doc>(
-                            documentId,
-                            new PartitionKey(PartitionKeyValue),
-                            WithProcessor(new ItemRequestOptions(), scenario.ReadProcessor))).Resource;
-                    });
-                    EnsureDocumentMatches(document, documentId);
-                    string typedActualProcessor = EnsureDecryptProcessorScopes(
-                        typedReadScopes, scenario.Family, scenario.ReadProcessor);
+                        string documentId = GetDocumentId(writer, scenario.Family, scenario.WriteProcessor);
+                        EnsureRawEncrypted(await ReadRawAsync(plain, documentId), scenario.Family);
 
-                    List<string> streamReadScopes = await CaptureScopesAsync(async () =>
+                        Doc document = null;
+                        List<string> typedReadScopes = await CaptureScopesAsync(async () =>
+                        {
+                            document = await ReadDocumentAsync(encrypted, documentId, path, scenario.ReadProcessor);
+                        });
+                        EnsureDocumentMatches(document, documentId);
+                        string typedActualProcessor = EnsureDecryptProcessorScopes(
+                            typedReadScopes,
+                            scenario.Family,
+                            scenario.ReadProcessor,
+                            allowNewtonsoftFallback:
+                                scenario.ReadProcessor == StreamProcessor &&
+                                path == "query");
+
+                        List<string> streamReadScopes = await CaptureScopesAsync(async () =>
+                        {
+                            await EnsureDecryptedJsonFidelityAsync(
+                                encrypted,
+                                documentId,
+                                path,
+                                scenario.ReadProcessor);
+                        });
+                        string streamActualProcessor = EnsureDecryptProcessorScopes(
+                            streamReadScopes,
+                            scenario.Family,
+                            scenario.ReadProcessor,
+                            allowNewtonsoftFallback:
+                                scenario.ReadProcessor == StreamProcessor &&
+                                path == "query");
+                        string actualProcessors =
+                            $"typed={typedActualProcessor},stream={streamActualProcessor}";
+
+                        EmitObservation(
+                            scenarioId,
+                            "pass",
+                            $"peer document decrypted exactly; requested={scenario.ReadProcessor}; {actualProcessors}",
+                            scenario.ReadProcessor,
+                            actualProcessors,
+                            typedReadScopes.Concat(streamReadScopes).ToList());
+                    }
+                    catch (Exception exception)
                     {
-                        using ResponseMessage response = await encrypted.ReadItemStreamAsync(
-                            documentId,
-                            new PartitionKey(PartitionKeyValue),
-                            WithProcessor(new ItemRequestOptions(), scenario.ReadProcessor));
-                        response.EnsureSuccessStatusCode();
-                        using JsonDocument payload = await JsonDocument.ParseAsync(response.Content);
-                        EnsureDecryptedJsonFidelity(payload.RootElement, documentId);
-                    });
-                    string streamActualProcessor = EnsureDecryptProcessorScopes(
-                        streamReadScopes, scenario.Family, scenario.ReadProcessor);
-                    string actualProcessors = $"typed={typedActualProcessor},stream={streamActualProcessor}";
-
-                    EmitObservation(
-                        scenarioId,
-                        "pass",
-                        $"peer document decrypted exactly; requested={scenario.ReadProcessor}; {actualProcessors}",
-                        scenario.ReadProcessor,
-                        actualProcessors,
-                        typedReadScopes.Concat(streamReadScopes).ToList());
-                }
-                catch (Exception exception)
-                {
-                    failures++;
-                    EmitObservation(scenarioId, "fail", Describe(exception), scenario.ReadProcessor, null, null);
+                        failures++;
+                        EmitObservation(scenarioId, "fail", Describe(exception), scenario.ReadProcessor, null, null);
+                    }
                 }
             }
 
             return failures;
+        }
+
+        private static IEnumerable<string> GetReadPaths()
+        {
+            yield return "point";
+            yield return "query";
+            yield return "feed";
         }
 
         private static IEnumerable<WriteScenario> GetWriteScenarios()
@@ -378,6 +395,105 @@ namespace CompatMatrix
                 [StreamPropertyName] = processor,
             };
             return requestOptions;
+        }
+
+        private static async Task<Doc> ReadDocumentAsync(
+            Container encrypted,
+            string documentId,
+            string path,
+            string processor)
+        {
+            if (path == "point")
+            {
+                return (await encrypted.ReadItemAsync<Doc>(
+                    documentId,
+                    new PartitionKey(PartitionKeyValue),
+                    WithProcessor(new ItemRequestOptions(), processor))).Resource;
+            }
+
+            QueryDefinition query = path == "query"
+                ? new QueryDefinition("SELECT * FROM c WHERE c.id = @id").WithParameter("@id", documentId)
+                : null;
+            QueryRequestOptions requestOptions = WithProcessor(
+                new QueryRequestOptions
+                {
+                    PartitionKey = new PartitionKey(PartitionKeyValue),
+                    MaxItemCount = 1,
+                },
+                processor);
+            using FeedIterator<Doc> iterator = encrypted.GetItemQueryIterator<Doc>(
+                queryDefinition: query,
+                continuationToken: null,
+                requestOptions: requestOptions);
+            while (iterator.HasMoreResults)
+            {
+                foreach (Doc document in await iterator.ReadNextAsync())
+                {
+                    if (document.id == documentId)
+                    {
+                        return document;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static async Task EnsureDecryptedJsonFidelityAsync(
+            Container encrypted,
+            string documentId,
+            string path,
+            string processor)
+        {
+            if (path == "point")
+            {
+                using ResponseMessage response = await encrypted.ReadItemStreamAsync(
+                    documentId,
+                    new PartitionKey(PartitionKeyValue),
+                    WithProcessor(new ItemRequestOptions(), processor));
+                response.EnsureSuccessStatusCode();
+                using JsonDocument payload = await JsonDocument.ParseAsync(response.Content);
+                EnsureDecryptedJsonFidelity(payload.RootElement, documentId);
+                return;
+            }
+
+            QueryDefinition query = path == "query"
+                ? new QueryDefinition("SELECT * FROM c WHERE c.id = @id").WithParameter("@id", documentId)
+                : null;
+            QueryRequestOptions requestOptions = WithProcessor(
+                new QueryRequestOptions
+                {
+                    PartitionKey = new PartitionKey(PartitionKeyValue),
+                    MaxItemCount = 1,
+                },
+                processor);
+            using FeedIterator iterator = encrypted.GetItemQueryStreamIterator(
+                queryDefinition: query,
+                continuationToken: null,
+                requestOptions: requestOptions);
+            while (iterator.HasMoreResults)
+            {
+                using ResponseMessage response = await iterator.ReadNextAsync();
+                response.EnsureSuccessStatusCode();
+                using JsonDocument payload = await JsonDocument.ParseAsync(response.Content);
+                if (!payload.RootElement.TryGetProperty("Documents", out JsonElement documents) ||
+                    documents.ValueKind != JsonValueKind.Array)
+                {
+                    throw new CompatibilityOracleException("Decrypted feed response did not contain a Documents array.");
+                }
+
+                foreach (JsonElement document in documents.EnumerateArray())
+                {
+                    if (document.TryGetProperty("id", out JsonElement id) &&
+                        string.Equals(id.GetString(), documentId, StringComparison.Ordinal))
+                    {
+                        EnsureDecryptedJsonFidelity(document, documentId);
+                        return;
+                    }
+                }
+            }
+
+            throw new CompatibilityOracleException($"Decrypted stream response did not contain document {documentId}.");
         }
 
         private static void EnsureDecryptedJsonFidelity(JsonElement document, string documentId)
@@ -584,10 +700,43 @@ namespace CompatMatrix
         private static string EnsureDecryptProcessorScopes(
             IReadOnlyCollection<string> scopes,
             string family,
-            string requestedProcessor)
+            string requestedProcessor,
+            bool allowNewtonsoftFallback)
         {
-            EnsureProcessorScopes(scopes, family, DecryptOperation, requestedProcessor);
+#if COMPAT_CURRENT
+            if (family != MdeFamily)
+            {
+                return requestedProcessor;
+            }
+
+            string streamScope = "EncryptionProcessor.Decrypt.Mde." + StreamProcessor;
+            string newtonsoftScope = "EncryptionProcessor.Decrypt.Mde." + NewtonsoftProcessor;
+            bool streamObserved = scopes.Contains(streamScope, StringComparer.Ordinal);
+            bool newtonsoftObserved = scopes.Contains(newtonsoftScope, StringComparer.Ordinal);
+            if (requestedProcessor == NewtonsoftProcessor)
+            {
+                EnsureProcessorScopes(scopes, family, DecryptOperation, NewtonsoftProcessor);
+                return NewtonsoftProcessor;
+            }
+
+            if (streamObserved && !newtonsoftObserved)
+            {
+                return StreamProcessor;
+            }
+
+            if (allowNewtonsoftFallback && newtonsoftObserved)
+            {
+                return NewtonsoftProcessor;
+            }
+
+            throw new InvalidOperationException(
+                $"Requested {requestedProcessor} decrypt processor was not observed without an unexpected fallback. Scopes=[{string.Join(", ", scopes)}]");
+#else
+            _ = scopes;
+            _ = family;
+            _ = allowNewtonsoftFallback;
             return requestedProcessor;
+#endif
         }
 
         private static Doc BuildDocument(string documentId)
