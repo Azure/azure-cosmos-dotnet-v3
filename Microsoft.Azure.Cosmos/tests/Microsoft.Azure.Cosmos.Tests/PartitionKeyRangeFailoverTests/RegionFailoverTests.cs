@@ -108,11 +108,11 @@ namespace Microsoft.Azure.Cosmos.Tests
                    count++;
                    if (count < 2)
                    {
-                       return Task.FromResult(MockSetupsHelper.CreateStrongAccount(accountName, writeRegion, readRegions, shouldEnablePPAF: true));
+                       return Task.FromResult(MockSetupsHelper.CreateAccount(accountName, writeRegion, readRegions, shouldEnablePPAF: true));
                    }
                    else
                    {
-                       return Task.FromResult(MockSetupsHelper.CreateStrongAccount(accountName, writeRegionFailedOver, readRegionsFailedOver, shouldEnablePPAF: true));
+                       return Task.FromResult(MockSetupsHelper.CreateAccount(accountName, writeRegionFailedOver, readRegionsFailedOver, shouldEnablePPAF: true));
                    }
                });
 
@@ -301,7 +301,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                            }
                        }
 
-                       return Task.FromResult(MockSetupsHelper.CreateStrongAccount(accountName, writeRegion, readRegions, shouldEnableThinClient: true, shouldEnablePPAF: enablePartitionLevelFailover));
+                       return Task.FromResult(MockSetupsHelper.CreateAccount(accountName, writeRegion, readRegions, shouldEnableThinClient: true, shouldEnablePPAF: enablePartitionLevelFailover));
                    });
 
                 MockSetupsHelper.SetupContainerProperties(
@@ -466,7 +466,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                            }
                        }
 
-                       return Task.FromResult(MockSetupsHelper.CreateStrongAccount(accountName, writeRegion, readRegions, shouldEnableThinClient: true, shouldEnablePPAF: false));
+                       return Task.FromResult(MockSetupsHelper.CreateAccount(accountName, writeRegion, readRegions, shouldEnableThinClient: true, shouldEnablePPAF: false));
                    });
 
                 MockSetupsHelper.SetupContainerProperties(
@@ -631,7 +631,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                            }
                        }
 
-                       return Task.FromResult(MockSetupsHelper.CreateStrongAccount(accountName, writeRegion, readRegions, shouldEnableThinClient: true, shouldEnablePPAF: enablePartitionLevelFailover));
+                       return Task.FromResult(MockSetupsHelper.CreateAccount(accountName, writeRegion, readRegions, shouldEnableThinClient: true, shouldEnablePPAF: enablePartitionLevelFailover));
                    });
 
                 MockSetupsHelper.SetupContainerProperties(

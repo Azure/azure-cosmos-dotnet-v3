@@ -24,7 +24,6 @@ namespace Microsoft.Azure.Cosmos.Handlers
     internal class RequestInvokerHandler : RequestHandler
     {
         private static readonly HttpMethod httpPatchMethod = new HttpMethod(HttpConstants.HttpMethods.Patch);
-        private static readonly string BinarySerializationFormat = SupportedSerializationFormats.CosmosBinary.ToString();
         private static (bool, ResponseMessage) clientIsValid = (false, null);
 
         private readonly CosmosClient client;
@@ -76,7 +75,7 @@ namespace Microsoft.Azure.Cosmos.Handlers
             if (ConfigurationManager.IsBinaryEncodingEnabled()
                 && RequestInvokerHandler.IsPointOperationSupportedForBinaryEncoding(request))
             {
-                request.Headers.Add(HttpConstants.HttpHeaders.SupportedSerializationFormats, RequestInvokerHandler.BinarySerializationFormat);
+                request.Headers.Add(HttpConstants.HttpHeaders.SupportedSerializationFormats, SerializationFormatUtil.BinaryFormatWithSupportedFeatures);
             }
 
             await this.ValidateAndSetConsistencyLevelAsync(request);
@@ -305,6 +304,11 @@ namespace Microsoft.Azure.Cosmos.Handlers
                             {
                                 return ex.ToCosmosResponseMessage(request);
                             }
+
+                            RequestInvokerHandler.PopulatePartialPartitionKeyHeader(
+                                request,
+                                requestOptions,
+                                collectionFromCache.PartitionKey);
 
                             PartitionKeyRangeCache routingMapProvider = await this.client.DocumentClient.GetPartitionKeyRangeCacheAsync(childTrace);
                             IReadOnlyList<PartitionKeyRange> overlappingRanges = await routingMapProvider.TryGetOverlappingRangesAsync(
@@ -698,6 +702,28 @@ namespace Microsoft.Azure.Cosmos.Handlers
             return clientOptions != null
                 && clientOptions.EnableContentResponseOnWrite.HasValue
                 && RequestInvokerHandler.IsItemNoRepsonseSet(clientOptions.EnableContentResponseOnWrite.Value, operationType);
+        }
+
+        internal static void PopulatePartialPartitionKeyHeader(
+            RequestMessage request,
+            RequestOptions requestOptions,
+            PartitionKeyDefinition partitionKeyDefinition)
+        {
+            Cosmos.PartitionKey? partitionKey = (requestOptions as QueryRequestOptions)?.PartitionKey;
+
+            if (request.ResourceType == ResourceType.Document
+                && request.OperationType == OperationType.Query
+                && partitionKey.HasValue
+                && !partitionKey.Value.IsNone
+                && partitionKeyDefinition.Kind == PartitionKind.MultiHash
+                && partitionKey.Value.InternalKey.Components.Count > 0
+                && partitionKey.Value.InternalKey.Components.Count < partitionKeyDefinition.Paths.Count)
+            {
+                // The partition key and partial partition key headers are mutually exclusive.
+                Debug.Assert(string.IsNullOrEmpty(request.Headers.PartitionKey));
+
+                request.Headers["x-ms-documentdb-partialpartitionkey"] = partitionKey.Value.ToJsonString();
+            }
         }
 
         internal static async Task<FeedRange> ResolveFeedRangeBasedOnPrefixContainerAsync(

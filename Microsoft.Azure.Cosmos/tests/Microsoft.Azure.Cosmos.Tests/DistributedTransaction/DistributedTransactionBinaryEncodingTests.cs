@@ -565,7 +565,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     Assert.AreEqual(operationType, request.OperationType);
                     byte[] body = ReadAll(request.Content);
                     Assert.AreEqual(BinaryFormatSignature, body[0]);
-                    Assert.AreEqual(SupportedSerializationFormats.CosmosBinary.ToString(),
+                    Assert.AreEqual(SerializationFormatUtil.BinaryFormatWithSupportedFeatures,
                         request.Headers[HttpConstants.HttpHeaders.SupportedSerializationFormats]);
                     Assert.IsTrue(CosmosSerializationUtil.TryConvertBinaryToText(body, out byte[] text));
                     using JsonDocument document = JsonDocument.Parse(text);
