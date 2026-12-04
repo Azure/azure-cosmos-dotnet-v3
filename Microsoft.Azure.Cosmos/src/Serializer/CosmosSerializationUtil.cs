@@ -98,7 +98,8 @@ namespace Microsoft.Azure.Cosmos
         }
 
         /// <summary>
-        /// Converts binary encoded JSON content to text JSON, for payloads that are embedded in a text JSON envelope.
+        /// Converts binary encoded JSON content to standard JSON, for payloads embedded in a text JSON envelope.
+        /// Extended scalar types are written as JSON numbers or strings, not Cosmos extended-text tokens.
         /// The input memory is never modified or disposed.
         /// </summary>
         /// <param name="content">The serialized JSON content, in text or binary format.</param>
@@ -114,11 +115,27 @@ namespace Microsoft.Azure.Cosmos
                 return false;
             }
 
-            using (Stream converted = CosmosSerializationUtil.ConvertToStreamUsingJsonSerializationFormat(
-                content,
-                JsonSerializationFormat.Text))
+            using (MemoryStream buffer = new MemoryStream())
+            using (StreamWriter textWriter = new StreamWriter(buffer, new UTF8Encoding(false), 1024, leaveOpen: true))
+            using (Newtonsoft.Json.JsonTextWriter jsonWriter = new Newtonsoft.Json.JsonTextWriter(textWriter))
             {
-                textContent = ((MemoryStream)converted).ToArray();
+                IJsonReader reader = JsonReader.Create(content);
+                IJsonWriter writer = Json.Interop.NewtonsoftToCosmosDBWriter.CreateFromWriter(jsonWriter);
+                while (reader.Read())
+                {
+                    if (reader.CurrentTokenType == JsonTokenType.Binary)
+                    {
+                        // The shared writer adapter does not implement binary values.
+                        jsonWriter.WriteValue(reader.GetBinaryValue().ToArray());
+                    }
+                    else
+                    {
+                        reader.WriteCurrentToken(writer);
+                    }
+                }
+
+                jsonWriter.Flush();
+                textContent = buffer.ToArray();
                 return true;
             }
         }

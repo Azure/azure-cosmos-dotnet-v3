@@ -7,6 +7,7 @@ namespace Microsoft.Azure.Cosmos.Tests
     using System;
     using System.IO;
     using System.Text;
+    using System.Text.Json;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Json;
     using Microsoft.Azure.Documents;
@@ -83,6 +84,59 @@ namespace Microsoft.Azure.Cosmos.Tests
         public void ReadStreamAsTextJson_RejectsNullStream()
         {
             Assert.ThrowsException<ArgumentNullException>(() => CosmosSerializationUtil.ReadStreamAsTextJson(null));
+        }
+
+        [TestMethod]
+        public void TryConvertBinaryToText_ExtendedScalars_ProducesStandardJson()
+        {
+            (Action<IJsonWriter> Write, string ExpectedJson)[] values =
+            {
+                (writer => writer.WriteInt8Value(sbyte.MinValue), "-128"),
+                (writer => writer.WriteInt16Value(7), "7"),
+                (writer => writer.WriteInt16Value(short.MinValue), "-32768"),
+                (writer => writer.WriteInt16Value(short.MaxValue), "32767"),
+                (writer => writer.WriteInt32Value(int.MinValue), "-2147483648"),
+                (writer => writer.WriteInt64Value(long.MinValue), "-9223372036854775808"),
+                (writer => writer.WriteInt64Value(long.MaxValue), "9223372036854775807"),
+                (writer => writer.WriteUInt32Value(uint.MaxValue), "4294967295"),
+                (writer => writer.WriteNumberValue(ulong.MaxValue), "18446744073709551615"),
+                (writer => writer.WriteFloat32Value(1.5F), "1.5"),
+                (writer => writer.WriteFloat64Value(-1.25), "-1.25"),
+                (writer => writer.WriteGuidValue(Guid.Parse("01234567-89ab-cdef-0123-456789abcdef")), "\"01234567-89ab-cdef-0123-456789abcdef\""),
+                (writer => writer.WriteBinaryValue(new byte[] { 0, 1, 254, 255 }), "\"AAH+/w==\""),
+            };
+            IJsonWriter binaryWriter = JsonWriter.Create(JsonSerializationFormat.Binary, writeOptions: JsonWriteOptions.EnableUInt64Values);
+            binaryWriter.WriteArrayStart();
+            foreach ((Action<IJsonWriter> write, string _) in values)
+            {
+                write(binaryWriter);
+            }
+
+            binaryWriter.WriteArrayEnd();
+            ReadOnlyMemory<byte> binary = binaryWriter.GetResult();
+            byte[] original = binary.ToArray();
+
+            Assert.IsTrue(CosmosSerializationUtil.TryConvertBinaryToText(binary, out byte[] text));
+            CollectionAssert.AreEqual(original, binary.ToArray(), "Normalization must not modify the supplied binary bytes.");
+            using JsonDocument document = JsonDocument.Parse(text);
+            Assert.AreEqual(values.Length, document.RootElement.GetArrayLength());
+            for (int i = 0; i < values.Length; i++)
+            {
+                Assert.AreEqual(values[i].ExpectedJson, document.RootElement[i].GetRawText(), $"Scalar at index {i} must use its standard JSON representation.");
+            }
+        }
+
+        [TestMethod]
+        public void ConvertToStreamUsingJsonSerializationFormat_PreservesExtendedTextSemantics()
+        {
+            IJsonWriter binaryWriter = JsonWriter.Create(JsonSerializationFormat.Binary);
+            binaryWriter.WriteInt16Value(7);
+            using Stream converted = CosmosSerializationUtil.ConvertToStreamUsingJsonSerializationFormat(
+                binaryWriter.GetResult(),
+                JsonSerializationFormat.Text);
+            using StreamReader reader = new StreamReader(converted);
+
+            Assert.AreEqual("H7", reader.ReadToEnd());
         }
 
         [TestMethod]

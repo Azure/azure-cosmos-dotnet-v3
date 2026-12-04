@@ -386,6 +386,79 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         }
 
         [TestMethod]
+        [DataRow("Create")]
+        [DataRow("Replace")]
+        [DataRow("Upsert")]
+        [DataRow("Patch")]
+        public async Task CustomBinarySerializer_Int16Value_IsStandardJsonNumber(string operationName)
+        {
+            TrackingSerializer serializer = new TrackingSerializer(new CosmosJsonDotNetSerializer(binaryEncodingEnabled: true));
+            CosmosSerializerCore serializerCore = new CosmosSerializerCore(serializer);
+            OperationType operationType = (OperationType)Enum.Parse(typeof(OperationType), operationName);
+            DistributedTransactionOperation operation = operationType == OperationType.Patch
+                ? new DistributedTransactionOperation<PatchSpec>(
+                    operationType, 0, "db", "container", new PartitionKey("pk1"), "doc1",
+                    new PatchSpec(new List<PatchOperation> { PatchOperation.Set("/value", (short)7) }, new PatchItemRequestOptions()))
+                : new DistributedTransactionOperation<object>(
+                    operationType, 0, "db", "container", new PartitionKey("pk1"), "doc1",
+                    new { id = "doc1", pk = "pk1", value = (short)7 });
+
+            JsonElement serialized = await SerializeSingleOperationAsync(serializerCore, operation);
+            JsonElement body = serialized.GetProperty("resourceBody");
+            JsonElement value = operationType == OperationType.Patch
+                ? body.GetProperty("operations")[0].GetProperty("value")
+                : body.GetProperty("value");
+
+            Assert.AreEqual(JsonValueKind.Number, value.ValueKind);
+            Assert.AreEqual(7, value.GetInt32());
+            Assert.IsTrue(serializer.Streams.TrueForAll(stream => stream.IsDisposed));
+        }
+
+        [TestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task SuppliedBinaryStream_Int16Value_IsStandardJsonNumber(bool patchValue, bool seekable)
+        {
+            CosmosJsonDotNetSerializer serializer = new CosmosJsonDotNetSerializer(binaryEncodingEnabled: true);
+            using Stream binary = patchValue
+                ? serializer.ToStream((short)7)
+                : serializer.ToStream(new { id = "doc1", pk = "pk1", nested = new { value = (short)7 } });
+            byte[] payload = ReadAll(binary);
+            using Stream stream = seekable ? new MemoryStream(payload) : new TrackingNonSeekableStream(payload);
+            DistributedTransactionOperation operation = patchValue
+                ? new DistributedTransactionOperation<PatchSpec>(
+                    OperationType.Patch, 0, "db", "container", new PartitionKey("pk1"), "doc1",
+                    new PatchSpec(new List<PatchOperation> { PatchOperation.Set("/value", stream) }, new PatchItemRequestOptions()))
+                : new DistributedTransactionOperation(
+                    OperationType.Create, 0, "db", "container", new PartitionKey("pk1"), "doc1")
+                {
+                    ResourceStream = stream,
+                };
+            CosmosSerializerCore serializerCore = new CosmosSerializerCore();
+
+            await operation.MaterializeResourceAsync(serializerCore, CancellationToken.None);
+            if (stream is TrackingNonSeekableStream tracked)
+            {
+                Assert.AreEqual(patchValue, tracked.IsDisposed, "Only patch value streams transfer ownership to the SDK.");
+            }
+            else
+            {
+                Assert.AreEqual(!patchValue, stream.CanRead, "Only patch value streams transfer ownership to the SDK.");
+            }
+
+            JsonElement serialized = await SerializeSingleOperationAsync(serializerCore, operation);
+            JsonElement body = serialized.GetProperty("resourceBody");
+            JsonElement value = patchValue
+                ? body.GetProperty("operations")[0].GetProperty("value")
+                : body.GetProperty("nested").GetProperty("value");
+
+            Assert.AreEqual(JsonValueKind.Number, value.ValueKind);
+            Assert.AreEqual(7, value.GetInt32());
+        }
+
+        [TestMethod]
         [DataRow(false)]
         [DataRow(true)]
         public async Task DistributedTransaction_InvalidBinary_DisposesOwnedSerializerStream(bool patch)
