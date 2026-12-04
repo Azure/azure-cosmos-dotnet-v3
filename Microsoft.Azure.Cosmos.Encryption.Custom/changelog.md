@@ -48,7 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [#5428](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/5428) Adds `ConfigureAwait(false)` on all asynchronous awaits inside `DekCache` to reduce sync-context-capture deadlock risk for callers that bridge sync-over-async.
 
 #### Breaking changes
-- [#4740](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/4740) The public abstract classes `DataEncryptionKey` and `Encryptor` gained new `abstract` members — buffer/offset-based `EncryptData`/`DecryptData` plus `GetEncryptByteCount`/`GetDecryptByteCount` on `DataEncryptionKey`, and `GetEncryptionKeyAsync` on `Encryptor` — that back the non-allocating encrypt/decrypt path. Consumers who authored a **custom subclass** of either type must implement the new members; consumers using the built-in `CosmosEncryptor` / `CosmosDataEncryptionKeyProvider` are unaffected.
+- [#4740](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/4740) Custom `Encryptor` subclasses must implement the new abstract `GetEncryptionKeyAsync` method. The built-in `CosmosEncryptor` is unaffected.
 
 #### Updates
 - [#4753](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/4753), [#5418](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/5418) Updates `Microsoft.Data.Encryption.Cryptography` to `2.0.0-pre015` — a major bump from the `0.2.0-pre` referenced by `1.0.0-preview07` — and moves the internal MDE crypto calls to their async equivalents; `System.Threading.Tasks.Extensions` moves to `4.6.3`. Consumers that reference MDE directly should align to the 2.0 line to avoid a version conflict.
