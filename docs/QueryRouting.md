@@ -23,6 +23,8 @@ of explicit scopes and continuation boundaries. This document covers .NET specif
 
 ## Validation
 
+- See [CI setup and local commands](./builds-and-pipelines.md#query-routing-tests)
+  for pipeline ownership and secret-variable preparation.
 - MSTest categories: `QueryRoutingEmulator`, `QueryRoutingLive`, and the separately
   selectable `QueryRoutingCalibration`. Set `AZURE_COSMOS_QUERY_ROUTING_TEST_MODE`
   to `emulator` or `live`; `AZURE_COSMOS_QUERY_ROUTING_REQUIRED=true` makes missing
