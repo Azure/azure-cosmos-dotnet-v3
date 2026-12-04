@@ -9,6 +9,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
     using System.Linq;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.CosmosElements;
+    using Microsoft.Azure.Cosmos.CosmosElements.Numbers;
     using Microsoft.Azure.Cosmos.Pagination;
     using Microsoft.Azure.Cosmos.Query.Core;
     using Microsoft.Azure.Cosmos.Query.Core.Exceptions;
@@ -246,6 +247,13 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             }
 
             Assert.AreEqual(numItems, documents.Count);
+
+            // Count alone would pass if one item were lost and another duplicated; assert the exact pk set.
+            List<long> pks = documents
+                .Select(document => Number64.ToLong(((CosmosNumber)((CosmosObject)document)["pk"]).Value))
+                .ToList();
+            Assert.AreEqual(numItems, pks.Distinct().Count(), "Split/merge drain returned duplicate items");
+            CollectionAssert.AreEquivalent(Enumerable.Range(0, numItems).Select(i => (long)i).ToList(), pks, "Split/merge drain lost or invented items");
         }
 
         private static async Task<IDocumentContainer> CreateDocumentContainerAsync(

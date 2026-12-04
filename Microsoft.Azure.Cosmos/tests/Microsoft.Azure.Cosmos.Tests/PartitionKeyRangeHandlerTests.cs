@@ -621,9 +621,11 @@ namespace Microsoft.Azure.Cosmos.Tests
             Assert.AreEqual(TimeSpan.FromDays(1), exceptionResult.BackoffTime);
 
             ShouldRetryResult messageResult = await retryPolicy.ShouldRetryAsync(new ResponseMessage(), CancellationToken.None);
-            Assert.IsNotNull(exceptionResult);
-            Assert.IsTrue(exceptionResult.ShouldRetry);
-            Assert.AreEqual(TimeSpan.FromDays(1), exceptionResult.BackoffTime);
+            Assert.IsNotNull(messageResult);
+            Assert.IsTrue(messageResult.ShouldRetry);
+            Assert.AreEqual(TimeSpan.FromDays(1), messageResult.BackoffTime);
+            nextRetryPolicyMock.Verify(m => m.ShouldRetryAsync(It.IsAny<ResponseMessage>(), It.IsAny<CancellationToken>()), Times.Once);
+            nextRetryPolicyMock.Verify(m => m.ShouldRetryAsync(It.IsAny<Exception>(), It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [TestMethod]
@@ -634,9 +636,9 @@ namespace Microsoft.Azure.Cosmos.Tests
             ShouldRetryResult exceptionResult = await retryPolicy.ShouldRetryAsync(new Exception("", null), CancellationToken.None);
             Assert.IsNotNull(exceptionResult);
             Assert.IsFalse(exceptionResult.ShouldRetry);
-            _ = await retryPolicy.ShouldRetryAsync(new ResponseMessage(), CancellationToken.None);
-            Assert.IsNotNull(exceptionResult);
-            Assert.IsFalse(exceptionResult.ShouldRetry);
+            ShouldRetryResult messageResult = await retryPolicy.ShouldRetryAsync(new ResponseMessage(), CancellationToken.None);
+            Assert.IsNotNull(messageResult);
+            Assert.IsFalse(messageResult.ShouldRetry);
         }
 
         [TestMethod]
@@ -714,9 +716,11 @@ namespace Microsoft.Azure.Cosmos.Tests
             Assert.AreEqual(TimeSpan.FromDays(1), exceptionResult.BackoffTime);
 
             ShouldRetryResult messageResult = await retryPolicyMock.ShouldRetryAsync(new ResponseMessage(), CancellationToken.None);
-            Assert.IsNotNull(exceptionResult);
-            Assert.IsTrue(exceptionResult.ShouldRetry);
-            Assert.AreEqual(TimeSpan.FromDays(1), exceptionResult.BackoffTime);
+            Assert.IsNotNull(messageResult);
+            Assert.IsTrue(messageResult.ShouldRetry);
+            Assert.AreEqual(TimeSpan.FromDays(1), messageResult.BackoffTime);
+            nextRetryPolicyMock.Verify(m => m.ShouldRetryAsync(It.IsAny<ResponseMessage>(), It.IsAny<CancellationToken>()), Times.Once);
+            nextRetryPolicyMock.Verify(m => m.ShouldRetryAsync(It.IsAny<Exception>(), It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [TestMethod]
@@ -731,8 +735,8 @@ namespace Microsoft.Azure.Cosmos.Tests
             Assert.IsFalse(exceptionResult.ShouldRetry);
 
             ShouldRetryResult messageResult = await retryPolicyMock.ShouldRetryAsync(new ResponseMessage(), CancellationToken.None);
-            Assert.IsNotNull(exceptionResult);
-            Assert.IsFalse(exceptionResult.ShouldRetry);
+            Assert.IsNotNull(messageResult);
+            Assert.IsFalse(messageResult.ShouldRetry);
         }
 
         private Mock<PartitionRoutingHelper> GetPartitionRoutingHelperMock()
