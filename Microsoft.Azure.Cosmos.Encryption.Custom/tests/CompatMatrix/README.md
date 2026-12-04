@@ -29,3 +29,11 @@ try {
 ```
 
 Building or running the offline infrastructure tests verifies the harness, not emulator compatibility.
+
+## Worker transport design
+
+Keep the released package and current source in separate processes so version-specific types and dependencies cannot mix. The fork spike compared long-lived workers over stdio/NDJSON and loopback HTTP. It reported the same 42 console cells through either path and chose stdio: no Kestrel, listening ports or health polling, and it could expose individual cells in MSTest. HTTP only earns that cost if an independently callable shim is needed. A single-process AssemblyLoadContext loses the clean process boundary and needs reflective access to version-specific values; per-version containers add overhead without a demonstrated need. Long-lived stdio was a maintainability and test-granularity experiment, not a correctness prerequisite. The upstream matrix keeps process isolation with one invocation per worker action and aggregates named scenario results in its emulator test. Revisit long-lived workers or individually selectable cells only if we can show a need.
+
+Build the Current worker from the source under test; do not use a fixed local preview package as evidence about HEAD. The spike recorded 24 failed and 21 passed when it packed its own historical source: the hardened Stream cases exposed a double-escape regression that a locally patched preview01 package masked. That is a historical negative control, not a result for the current upstream draft. Preserve the escaped plaintext fixture and strict version/assembly and processor checks. Only claim compatibility after an actual released-versus-source run on a verified isolated local emulator with the exact feed prerequisites; a build, skipped run or green lint is not runtime proof.
+
+Source: [transport decision](https://github.com/adamnova/azure-cosmos-dotnet-v3/blob/09d4a1e47bb5cae9536883e00ed2806950198996/Microsoft.Azure.Cosmos.Encryption.Custom/tests/CompatMatrix.Server/EXPLORATION.md#L156-L174) and [source-built negative control](https://github.com/adamnova/azure-cosmos-dotnet-v3/blob/09d4a1e47bb5cae9536883e00ed2806950198996/Microsoft.Azure.Cosmos.Encryption.Custom/tests/CompatMatrix.Server/EXPLORATION.md#L203-L211).
