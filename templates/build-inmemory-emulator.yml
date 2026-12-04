@@ -18,7 +18,7 @@ jobs:
     demands:
     - ImageOverride -equals ${{ parameters.PoolImage }}
   variables:
-    EmulatorSourceRevision: '13b9707cf9a73d274c6e2309321d4b0e92b52375'
+    EmulatorSourceRevision: '1c4f7fa58dd644899b2857c250b4567595045cc9'
     EmulatorRustVersion: '1.95.0'
     EmulatorCargoHome: '$(Agent.TempDirectory)/cosmos-emulator-cargo'
     EmulatorTarget: '$(Agent.TempDirectory)/cosmos-emulator-target'
@@ -48,7 +48,7 @@ jobs:
       echo "##vso[task.prependpath]$HOME/.cargo/bin"
       source="$(Agent.TempDirectory)/cosmos-emulator-source"
       git init --quiet "$source"
-      git -C "$source" fetch --depth=1 https://github.com/Azure/azure-sdk-for-rust.git \
+      git -C "$source" fetch --depth=1 https://github.com/kushagraThapar/azure-sdk-for-rust.git \
         "$(EmulatorSourceRevision)"
       git -C "$source" checkout --detach FETCH_HEAD
       test "$(git -C "$source" rev-parse HEAD)" = "$(EmulatorSourceRevision)"

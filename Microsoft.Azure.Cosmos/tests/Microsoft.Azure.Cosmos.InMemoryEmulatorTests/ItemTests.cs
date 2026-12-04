@@ -214,6 +214,43 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             }
         }
 
+        // G-BATCH-012-1
+        [TestMethod]
+        [Timeout(60000)]
+        public async Task PatchWithStaleIfMatchReturns412()
+        {
+            string id = Guid.NewGuid().ToString();
+            PartitionKey key = new PartitionKey(id);
+            JObject item = new JObject { ["id"] = id, ["pk"] = id, ["n"] = 0, ["rev"] = 0 };
+            try
+            {
+                ItemResponse<JObject> created = await this.container.CreateItemAsync(item, key);
+                item["rev"] = 1;
+                ItemResponse<JObject> replaced = await this.container.ReplaceItemAsync(item, id, key);
+                Assert.AreNotEqual(created.ETag, replaced.ETag, "The replace must advance the etag.");
+
+                PatchOperation[] set = new[] { PatchOperation.Set("/n", 1) };
+                CosmosException stale = await Assert.ThrowsExceptionAsync<CosmosException>(
+                    () => this.container.PatchItemAsync<JObject>(id, key, set,
+                        new PatchItemRequestOptions { IfMatchEtag = created.ETag }));
+                Assert.AreEqual(HttpStatusCode.PreconditionFailed, stale.StatusCode);
+                ItemResponse<JObject> unchanged = await this.container.ReadItemAsync<JObject>(id, key);
+                Assert.AreEqual(0, (int)unchanged.Resource["n"], "A rejected patch must not be applied.");
+                Assert.AreEqual(replaced.ETag, unchanged.ETag);
+
+                ItemResponse<JObject> patched = await this.container.PatchItemAsync<JObject>(id, key, set,
+                    new PatchItemRequestOptions { IfMatchEtag = replaced.ETag });
+                Assert.AreEqual(HttpStatusCode.OK, patched.StatusCode);
+                Assert.AreEqual(1, (int)patched.Resource["n"]);
+                Assert.AreNotEqual(replaced.ETag, patched.ETag);
+                Assert.AreEqual(1, (int)(await this.container.ReadItemAsync<JObject>(id, key)).Resource["n"]);
+            }
+            finally
+            {
+                await this.DeleteIfPresentAsync(id, key);
+            }
+        }
+
         [TestMethod]
         [Timeout(60000)]
         public async Task InvalidConfigurationReportsStartupFailure()
