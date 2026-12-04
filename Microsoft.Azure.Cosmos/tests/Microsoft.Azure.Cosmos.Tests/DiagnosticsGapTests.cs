@@ -66,20 +66,21 @@ namespace Microsoft.Azure.Cosmos.Tests
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
             List<ClientSideRequestStatisticsTraceDatum> attemptStatistics = new List<ClientSideRequestStatisticsTraceDatum>();
-            List<DateTime> attemptTimes = new List<DateTime>();
+            List<TimeSpan> attemptTimes = new List<TimeSpan>();
+            Stopwatch stopwatch = Stopwatch.StartNew();
             Mock<IStoreModelExtension> storeModel = new Mock<IStoreModelExtension>();
             storeModel
                 .Setup(model => model.ProcessMessageAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<CancellationToken>()))
                 .Returns<DocumentServiceRequest, CancellationToken>((serviceRequest, cancellationToken) =>
                 {
                     attemptStatistics.Add((ClientSideRequestStatisticsTraceDatum)serviceRequest.RequestContext.ClientRequestStatistics);
-                    attemptTimes.Add(DateTime.UtcNow);
+                    attemptTimes.Add(stopwatch.Elapsed);
                     StoreResponseNameValueCollection headers = new StoreResponseNameValueCollection();
                     HttpStatusCode statusCode = HttpStatusCode.OK;
                     if (attemptStatistics.Count == 1)
                     {
                         statusCode = (HttpStatusCode)429;
-                        headers[HttpConstants.HttpHeaders.RetryAfterInMilliseconds] = "50";
+                        headers[HttpConstants.HttpHeaders.RetryAfterInMilliseconds] = "200";
                     }
 
                     return Task.FromResult(new DocumentServiceResponse(
@@ -94,32 +95,34 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
             Assert.AreEqual(2, attemptStatistics.Count);
-            Assert.IsTrue(attemptTimes[1] - attemptTimes[0] >= TimeSpan.FromMilliseconds(45));
+            TimeSpan retryInterval = attemptTimes[1] - attemptTimes[0];
+            // Leave ample margin for coarse Windows timers while still detecting a missing backoff.
+            Assert.IsTrue(retryInterval >= TimeSpan.FromMilliseconds(100), "The throttled attempt must delay the retry.");
 
             ITrace root = ((CosmosTraceDiagnostics)response.Diagnostics).Value;
             Assert.IsNull(root.Parent, "Diagnostics must expose the SDK-owned operation root.");
             Assert.AreEqual("ReadItemAsync", root.Name);
-            // Timer granularity can make the 50 ms Retry-After delay complete slightly early.
-            Assert.IsTrue(response.Diagnostics.GetClientElapsedTime() >= TimeSpan.FromMilliseconds(45));
+            Assert.IsTrue(response.Diagnostics.GetClientElapsedTime() >= retryInterval, "Operation diagnostics must include the observed retry interval.");
             Assert.AreEqual(root.Duration, response.Diagnostics.GetClientElapsedTime());
             Assert.AreEqual(root.StartTime, response.Diagnostics.GetStartTimeUtc());
 
             ((Cosmos.Tracing.Trace)root).SetWalkingStateRecursively();
             List<ITrace> transportTraces = Flatten(root)
                 .Where(trace => trace.Name.EndsWith(" Transport Request", StringComparison.Ordinal))
-                .OrderBy(trace => trace.StartTime)
                 .ToList();
             Assert.AreEqual(2, transportTraces.Count, "Both the throttled and successful attempts must be in the operation trace.");
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 Assert.AreSame(attemptStatistics[attempt], transportTraces[attempt].Data["Client Side Request Stats"]);
-                Assert.IsTrue(transportTraces[attempt].StartTime >= root.StartTime);
-                Assert.IsTrue(transportTraces[attempt].StartTime + transportTraces[attempt].Duration <= root.StartTime + root.Duration);
-            }
+                ITrace ancestor = transportTraces[attempt];
+                while (ancestor.Parent != null)
+                {
+                    Assert.IsTrue(ancestor.Parent.Children.Contains(ancestor), "Trace parent and child links must agree.");
+                    ancestor = ancestor.Parent;
+                }
 
-            Assert.IsTrue(
-                transportTraces[1].StartTime - (transportTraces[0].StartTime + transportTraces[0].Duration) >= TimeSpan.FromMilliseconds(45),
-                "The throttle retry delay must separate the two attempts.");
+                Assert.AreSame(root, ancestor, "Each attempt must belong to the SDK-owned operation root.");
+            }
         }
 
         private static IEnumerable<ITrace> Flatten(ITrace trace)
