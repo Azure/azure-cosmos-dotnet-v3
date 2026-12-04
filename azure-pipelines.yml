@@ -14,6 +14,9 @@ pr:
     - 'docs/**/*'
     - 'Microsoft.Azure.Cosmos/contracts/**/*'
 
+pool:
+  name: OneES-Linux
+
 variables:
   DebugArguments: ' --filter "TestCategory!=Flaky & TestCategory!=Quarantine & TestCategory!=Functional & TestCategory!=Ignore" --verbosity normal '
   ReleaseArguments: ' --filter "TestCategory!=Quarantine & TestCategory!=Ignore" --verbosity normal '
@@ -21,6 +24,8 @@ variables:
 
 
 jobs:
+- template: templates/build-inmemory-emulator.yml
+
 - template:  templates/build-linux-queryplaninterop.yml
   parameters:
     BuildConfiguration: Release
@@ -80,8 +85,8 @@ jobs:
     VmImage:  $(VmImage)
 
 # FaultInjection compiles against Microsoft.Azure.Cosmos.Direct internals, so a
-# $(DirectVersion) bump can break it while the main SDK still builds. Keep this
-# gate on the PR pipeline; the live-account tests stay in the release pipeline.
+# Direct source or assembly identity change can break it while the SDK still builds.
+# Keep this gate on the PR pipeline; live-account tests stay in the release pipeline.
 - template:  templates/build-fault-injection.yml
   parameters:
     BuildConfiguration: Release

@@ -239,6 +239,7 @@ namespace Microsoft.Azure.Cosmos
         /// <para>
         /// When set to <see cref="FullTextScoreScope.Global"/>, BM25 statistics (term frequency, inverse document frequency,
         /// and document length) are computed across all documents in the container, including all physical and logical partitions.
+        /// These statistics can be reused across queries by setting <see cref="CosmosClientOptions.FullTextStatisticsCacheMaxAge"/>.
         /// </para>
         /// <para>
         /// When set to <see cref="FullTextScoreScope.Local"/>, statistics are computed only over the subset of documents
@@ -259,6 +260,12 @@ namespace Microsoft.Azure.Cosmos
         internal CosmosSerializationFormatOptions CosmosSerializationFormatOptions { get; set; }
 
         internal SupportedSerializationFormats? SupportedSerializationFormats { get; set; }
+
+        /// <summary>
+        /// Gets or sets the binary serialization features advertised for query responses.
+        /// Null advertises all supported features; None disables feature extensions.
+        /// </summary>
+        internal SupportedSerializationFeatures? SupportedSerializationFeatures { get; set; }
 
         internal bool? ReturnResultsInDeterministicOrder { get; set; }
 
@@ -323,7 +330,9 @@ namespace Microsoft.Azure.Cosmos
             //  for OperationType Query but has a bug where it returns a binary response for ReadFeed API when partition key is also specified in the request.
             if (request.OperationType == OperationType.Query)
             {
-                request.Headers.CosmosMessageHeaders.SupportedSerializationFormats = this.SupportedSerializationFormats?.ToString() ?? DocumentQueryExecutionContextBase.DefaultSupportedSerializationFormats;
+                request.Headers.CosmosMessageHeaders.SupportedSerializationFormats = SerializationFormatUtil.GetSupportedSerializationFormatsAndFeatures(
+                    this.SupportedSerializationFormats,
+                    this.SupportedSerializationFeatures);
             }
 
             if (this.StartId != null)

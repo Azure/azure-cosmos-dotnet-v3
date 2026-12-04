@@ -24,19 +24,21 @@ namespace Microsoft.Azure.Cosmos.Tests
 
     public static class MockSetupsHelper
     {
-        public static void SetupStrongAccountProperties(
+        public static void SetupAccountProperties(
             Mock<IHttpHandler> mockHttpClientHandler,
             string accountName,
             string endpoint,
             IList<AccountRegion> writeRegions,
             IList<AccountRegion> readRegions,
-            bool? shouldEnablePPAF)
+            bool? shouldEnablePPAF,
+            Cosmos.ConsistencyLevel consistencyLevel)
         {
-            HttpResponseMessage httpResponseMessage = MockSetupsHelper.CreateStrongAccount(
+            HttpResponseMessage httpResponseMessage = MockSetupsHelper.CreateAccount(
                 accountName,
                 writeRegions,
                 readRegions,
-                shouldEnablePPAF: shouldEnablePPAF);
+                shouldEnablePPAF: shouldEnablePPAF,
+                consistencyLevel: consistencyLevel);
 
             Uri endpointUri = new Uri(endpoint);
             mockHttpClientHandler.Setup(x => x.SendAsync(
@@ -105,12 +107,13 @@ namespace Microsoft.Azure.Cosmos.Tests
             return endpointUri;
         }
 
-        public static HttpResponseMessage CreateStrongAccount(
+        public static HttpResponseMessage CreateAccount(
             string accountName,
             IList<AccountRegion> writeRegions,
             IList<AccountRegion> readRegions,
             bool shouldEnableThinClient = false,
-            bool? shouldEnablePPAF = null)
+            bool? shouldEnablePPAF = null,
+            Cosmos.ConsistencyLevel consistencyLevel = Cosmos.ConsistencyLevel.Strong)
         {
             AccountProperties accountProperties = new AccountProperties()
             {
@@ -121,7 +124,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 EnablePartitionLevelFailover = shouldEnablePPAF,
                 Consistency = new AccountConsistency()
                 {
-                    DefaultConsistencyLevel = Cosmos.ConsistencyLevel.Strong
+                    DefaultConsistencyLevel = consistencyLevel
                 },
                 SystemReplicationPolicy = new ReplicationPolicy()
                 {
@@ -349,7 +352,9 @@ namespace Microsoft.Azure.Cosmos.Tests
             string regionEndpoint,
             string regionName,
             ResourceId containerResourceId,
-            out TransportAddressUri primaryReplicaUri)
+            out TransportAddressUri primaryReplicaUri,
+            bool includePrimary = true,
+            Action onForcedRefresh = null)
         {
             string basePhysicalUri = $"rntbd://cdb-ms-prod-{regionName}-fd4.documents.azure.com:14382/apps/9dc0394e-d25f-4c98-baa5-72f1c700bf3e/services/060067c7-a4e9-4465-a412-25cb0104cb58/partitions/2cda760c-f81f-4094-85d0-7bcfb2acc4e6/replicas/";
 
@@ -390,7 +395,12 @@ namespace Microsoft.Azure.Cosmos.Tests
                 }
             };
 
-            primaryReplicaUri = new TransportAddressUri(new Uri(addresses.First(x => x.IsPrimary).PhysicalUri));
+            if (!includePrimary)
+            {
+                addresses.RemoveAll(address => address.IsPrimary);
+            }
+
+            primaryReplicaUri = includePrimary ? new TransportAddressUri(new Uri(addresses[0].PhysicalUri)) : null;
 
             string databaseRid = containerResourceId.DatabaseId.ToString();
             string containerRid = containerResourceId.DocumentCollectionId.ToString();
@@ -403,6 +413,13 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             Uri addressUri = new Uri($"{regionEndpoint}//addresses/?$resolveFor=dbs{HttpUtility.UrlEncode($"/{databaseRid}/colls/{containerRid}/docs")}&$filter=protocol eq rntbd&$partitionKeyRangeIds={partitionKeyRangeId}");
             mockHttpHandler.Setup(x => x.SendAsync(It.Is<HttpRequestMessage>(x => x.RequestUri == addressUri), It.IsAny<CancellationToken>()))
+               .Callback<HttpRequestMessage, CancellationToken>((request, _) =>
+               {
+                   if (request.Headers.Contains(HttpConstants.HttpHeaders.ForceRefresh))
+                   {
+                       onForcedRefresh?.Invoke();
+                   }
+               })
                .Returns(() => Task.FromResult(new HttpResponseMessage()
                {
                    StatusCode = HttpStatusCode.OK,
