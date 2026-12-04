@@ -6,6 +6,8 @@ namespace Microsoft.Azure.Documents
 {
     using System;
     using System.Collections.Generic;
+    using System.Diagnostics;
+    using System.Reflection;
     using System.Threading.Tasks;
     using Microsoft.Azure.Documents.Collections;
     using Microsoft.Azure.Documents.Rntbd;
@@ -19,9 +21,20 @@ namespace Microsoft.Azure.Documents
         private const int RetryWaitTimeMilliseconds = 2000;
 
         [TestMethod]
-        public async Task Gone410_BackoffProgression_AndDefaultBudget()
+        public void Gone410_BackoffProgression_AndDefaultBudget()
         {
             GoneAndRetryWithRequestRetryPolicy<StoreResponse> policy = new(false);
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> shortBudget = new(false, waitTimeInSecondsOverride: 1);
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> exhaustedBudget = new(false, waitTimeInSecondsOverride: 0);
+            FieldInfo durationTimer = typeof(GoneAndRetryWithRequestRetryPolicy<StoreResponse>)
+                .GetField("durationTimer", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.IsNotNull(durationTimer);
+            // Stopped timers keep the remaining budget independent of runner scheduling.
+            foreach (GoneAndRetryWithRequestRetryPolicy<StoreResponse> retryPolicy in new[] { policy, shortBudget, exhaustedBudget })
+            {
+                durationTimer.SetValue(retryPolicy, new Stopwatch());
+            }
+
             Assert.AreEqual(TimeSpan.FromSeconds(30), policy.ExecuteContext.RemainingTimeInMsOnClientRequest);
             using DocumentServiceRequest request = DocumentServiceRequest.Create(
                 OperationType.Read, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
@@ -31,24 +44,31 @@ namespace Microsoft.Azure.Documents
                     request, null, new GoneException("gone"), out ShouldRetryResult result));
                 Assert.IsTrue(result.ShouldRetry);
                 Assert.AreEqual(TimeSpan.FromSeconds(seconds), result.BackoffTime);
-                Assert.IsTrue(policy.ExecuteContext.RemainingTimeInMsOnClientRequest <= TimeSpan.FromSeconds(30 - seconds));
+                Assert.AreEqual(TimeSpan.FromSeconds(30 - seconds), policy.ExecuteContext.RemainingTimeInMsOnClientRequest);
                 Assert.IsTrue(policy.ExecuteContext.RemainingTimeInMsOnClientRequest > TimeSpan.Zero);
             }
 
-            GoneAndRetryWithRequestRetryPolicy<StoreResponse> shortBudget = new(false, waitTimeInSecondsOverride: 1);
             Assert.IsTrue(shortBudget.TryHandleResponseSynchronously(
                 request, null, new GoneException("gone"), out ShouldRetryResult first));
+            Assert.IsTrue(first.ShouldRetry);
             Assert.AreEqual(TimeSpan.Zero, first.BackoffTime);
-            await Task.Delay(100);
-            Assert.IsTrue(shortBudget.TryHandleResponseSynchronously(
-                request, null, new GoneException("gone"), out ShouldRetryResult bounded));
-            Assert.IsTrue(bounded.ShouldRetry);
-            Assert.IsTrue(bounded.BackoffTime > TimeSpan.Zero && bounded.BackoffTime < TimeSpan.FromSeconds(1),
-                "The next nominal one-second backoff must be clipped to the remaining budget.");
-            await Task.Delay(TimeSpan.FromSeconds(1));
-            Assert.IsTrue(shortBudget.TryHandleResponseSynchronously(
+            foreach (int nominalSeconds in new[] { 1, 2, 4 })
+            {
+                Assert.IsTrue(shortBudget.TryHandleResponseSynchronously(
+                    request, null, new GoneException("gone"), out ShouldRetryResult bounded));
+                Assert.IsTrue(bounded.ShouldRetry);
+                Assert.AreEqual(TimeSpan.FromSeconds(1), bounded.BackoffTime,
+                    $"The nominal {nominalSeconds}-second backoff must not exceed the one-second remaining budget.");
+            }
+
+            Assert.IsTrue(exhaustedBudget.TryHandleResponseSynchronously(
+                request, null, new GoneException("gone"), out ShouldRetryResult immediate));
+            Assert.IsTrue(immediate.ShouldRetry, "The first retry is allowed even at the budget boundary.");
+            Assert.AreEqual(TimeSpan.Zero, immediate.BackoffTime);
+            Assert.IsTrue(exhaustedBudget.TryHandleResponseSynchronously(
                 request, null, new GoneException("gone"), out ShouldRetryResult exhausted));
             Assert.IsFalse(exhausted.ShouldRetry);
+            Assert.IsInstanceOfType(exhausted.ExceptionToThrow, typeof(ServiceUnavailableException));
         }
 
         [TestMethod]

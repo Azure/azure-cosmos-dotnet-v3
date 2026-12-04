@@ -75,7 +75,7 @@ namespace Microsoft.Azure.Cosmos
         public async Task SuboptimalPartition_TriggersSingleRefresh_Deterministic(int replicaSetSize)
         {
             this.ConfigureReplicationPolicy(replicaSetSize);
-            using FakeMessageHandler handler = new FakeMessageHandler(replicaSetSize);
+            using FakeMessageHandler handler = new FakeMessageHandler(replicaSetSize, blockSecondRequest: true);
             using HttpClient httpClient = new HttpClient(handler);
             using GatewayAddressCache cache = new GatewayAddressCache(
                 new Uri(DatabaseAccountApiEndpoint), Documents.Client.Protocol.Tcp,
@@ -92,13 +92,36 @@ namespace Microsoft.Azure.Cosmos
             Assert.AreEqual(1, handler.RequestCount);
             await Task.Delay(TimeSpan.FromMilliseconds(1100));
 
-            Task<PartitionAddressInformation>[] resolutions = Enumerable.Range(0, 10)
-                .Select(_ => cache.TryGetAddressesAsync(
-                    request, this.testPartitionKeyRangeIdentity, this.serviceIdentity, false, CancellationToken.None))
-                .ToArray();
-            await handler.SecondRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            PartitionAddressInformation[] refreshed = await Task.WhenAll(resolutions);
-            Assert.IsTrue(refreshed.All(addresses => addresses.AllAddresses.Count() == replicaSetSize));
+            Task<PartitionAddressInformation> refresh = cache.TryGetAddressesAsync(
+                request, this.testPartitionKeyRangeIdentity, this.serviceIdentity, false, CancellationToken.None);
+            try
+            {
+                await handler.SecondRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsFalse(refresh.IsCompleted, "The refresh must remain in flight during concurrent lookups.");
+
+                Task<PartitionAddressInformation>[] resolutions = Enumerable.Range(0, 9)
+                    .Select(_ => cache.TryGetAddressesAsync(
+                        request, this.testPartitionKeyRangeIdentity, this.serviceIdentity, false, CancellationToken.None))
+                    .ToArray();
+                PartitionAddressInformation[] concurrent = await Task.WhenAll(resolutions).WaitAsync(TimeSpan.FromSeconds(5));
+                foreach (PartitionAddressInformation addresses in concurrent)
+                {
+                    Assert.AreSame(initial, addresses, "Concurrent lookups must return the cached addresses without waiting for the refresh.");
+                }
+
+                Assert.IsFalse(refresh.IsCompleted);
+                Assert.AreEqual(2, handler.RequestCount, "Concurrent lookups must not start another refresh.");
+            }
+            finally
+            {
+                handler.SecondResponseGate.TrySetResult(true);
+            }
+
+            PartitionAddressInformation refreshed = await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(replicaSetSize, refreshed.AllAddresses.Count());
+            PartitionAddressInformation cached = await cache.TryGetAddressesAsync(
+                request, this.testPartitionKeyRangeIdentity, this.serviceIdentity, false, CancellationToken.None);
+            Assert.AreSame(refreshed, cached, "Subsequent lookups must return the refreshed addresses.");
             Assert.AreEqual(2, handler.RequestCount, "Concurrent lookups must coalesce into one refresh.");
         }
 
@@ -2038,25 +2061,32 @@ namespace Microsoft.Azure.Cosmos
             private int requestCount;
             public int RequestCount => this.requestCount;
             public TaskCompletionSource<bool> SecondRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource<bool> SecondResponseGate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly bool blockSecondRequest;
             private bool returnFullReplicaSet;
             private bool returnUpdatedAddresses;
             private readonly int targetReplicaSetSize;
 
             public Dictionary<string, string> Headers { get; set; }
 
-            public FakeMessageHandler(int targetReplicaSetSize = 4)
+            public FakeMessageHandler(int targetReplicaSetSize = 4, bool blockSecondRequest = false)
             {
+                this.blockSecondRequest = blockSecondRequest;
                 this.returnFullReplicaSet = false;
                 this.returnUpdatedAddresses = false;
                 this.targetReplicaSetSize = targetReplicaSetSize;
                 this.Headers = new Dictionary<string, string>();
             }
 
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
                 if (Interlocked.Increment(ref this.requestCount) == 2)
                 {
                     this.SecondRequest.TrySetResult(true);
+                    if (this.blockSecondRequest)
+                    {
+                        await this.SecondResponseGate.Task.WaitAsync(cancellationToken);
+                    }
                 }
 
                 // Secondary replica address pool, large enough for the maximum supported replica set size.
@@ -2119,7 +2149,7 @@ namespace Microsoft.Azure.Cosmos
                     }
                 }
 
-                return Task.FromResult<HttpResponseMessage>(responseMessage);
+                return responseMessage;
             }
         }
 
