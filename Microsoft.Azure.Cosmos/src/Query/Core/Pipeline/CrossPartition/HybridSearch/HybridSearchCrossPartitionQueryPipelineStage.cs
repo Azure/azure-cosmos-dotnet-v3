@@ -484,7 +484,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
             TryCatch<(List<HybridSearchQueryResult> queryResults, QueryPage emptyPage)> tryGetResults = await PrefetchInParallelAsync(
                 queryPipelineStages,
-                scoreCombinationKind == ScoreCombinationKind.CombinedScore ? componentRankingInfos : null,
                 maxConcurrency,
                 trace,
                 cancellationToken);
@@ -511,13 +510,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 for (int index = 0; index < queryResults.Count; ++index)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    TryCatch<HybridSearchQueryResult> tryScore = ComputeCombinedScore(queryResults[index], componentRankingInfos);
-                    if (tryScore.Failed)
-                    {
-                        return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryScore.Exception);
-                    }
-
-                    queryResults[index] = tryScore.Result;
+                    queryResults[index] = ComputeCombinedScore(queryResults[index], componentRankingInfos);
                 }
             }
             else
@@ -564,7 +557,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
         private static async ValueTask<TryCatch<(List<HybridSearchQueryResult> queryResults, QueryPage emptyPage)>> PrefetchInParallelAsync(
             IReadOnlyList<IQueryPipelineStage> queryPipelineStages,
-            IReadOnlyList<ComponentRankingInfo> combinedScoreWeights,
             int maxConcurrency,
             ITrace trace,
             CancellationToken cancellationToken)
@@ -612,26 +604,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                     requestCharge += queryPage.RequestCharge;
                     foreach (CosmosElement document in queryPage.Documents)
                     {
-                        HybridSearchQueryResult hybridSearchQueryResult;
-                        try
-                        {
-                            hybridSearchQueryResult = HybridSearchQueryResult.Create(document);
-                        }
-                        catch (ArgumentException exception) when (combinedScoreWeights != null)
-                        {
-                            return TryCatch<(List<HybridSearchQueryResult>, QueryPage)>.FromException(
-                                new InternalServerErrorException("Invalid CombinedScore result envelope.", exception));
-                        }
-
-                        if (combinedScoreWeights != null)
-                        {
-                            TryCatch tryValidateScores = ValidateCombinedScoreComponents(hybridSearchQueryResult, combinedScoreWeights);
-                            if (tryValidateScores.Failed)
-                            {
-                                return TryCatch<(List<HybridSearchQueryResult>, QueryPage)>.FromException(tryValidateScores.Exception);
-                            }
-                        }
-
+                        HybridSearchQueryResult hybridSearchQueryResult = HybridSearchQueryResult.Create(document);
                         queryResults.Add(hybridSearchQueryResult);
                     }
                 }
@@ -728,36 +701,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             }
         }
 
-        private static TryCatch ValidateCombinedScoreComponents(
-            HybridSearchQueryResult queryResult,
-            IReadOnlyList<ComponentRankingInfo> componentRankingInfos)
-        {
-            if (queryResult.ComponentScores.Count != componentRankingInfos.Count)
-            {
-                return TryCatch.FromException(
-                    new InternalServerErrorException("CombinedScore requires one score per component query."));
-            }
-
-            for (int index = 0; index < componentRankingInfos.Count; ++index)
-            {
-                if (!(queryResult.ComponentScores[index] is CosmosNumber number))
-                {
-                    return TryCatch.FromException(
-                        new InternalServerErrorException("componentScores must be an array of numbers."));
-                }
-
-                double score = Number64.ToDouble(number.Value);
-                if (componentRankingInfos[index].Weight != 0 && (double.IsNaN(score) || double.IsInfinity(score)))
-                {
-                    return TryCatch.FromException(
-                        new InternalServerErrorException("CombinedScore requires finite component scores for non-zero weights."));
-                }
-            }
-
-            return TryCatch.FromResult();
-        }
-
-        private static TryCatch<HybridSearchQueryResult> ComputeCombinedScore(
+        private static HybridSearchQueryResult ComputeCombinedScore(
             HybridSearchQueryResult queryResult,
             IReadOnlyList<ComponentRankingInfo> componentRankingInfos)
         {
@@ -775,17 +719,9 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 double componentScore = Number64.ToDouble(((CosmosNumber)queryResult.ComponentScores[index]).Value);
                 double adjustedScore = component.SortOrder == SortOrder.Ascending ? -componentScore : componentScore;
                 score += component.Weight * adjustedScore;
-
-                // Preserve missing-score sentinels. Reject unrepresentable products or partial sums
-                // instead of clamping them or allowing infinity/NaN to determine the ordering.
-                if (double.IsNaN(score) || double.IsInfinity(score))
-                {
-                    return TryCatch<HybridSearchQueryResult>.FromException(
-                        new InternalServerErrorException("CombinedScore requires finite scores and a weighted sum representable as a finite double."));
-                }
             }
 
-            return TryCatch<HybridSearchQueryResult>.FromResult(queryResult.WithScore(score));
+            return queryResult.WithScore(score);
         }
 
         private static QueryInfo RewriteOrderByQueryInfo(QueryInfo queryInfo, GlobalFullTextSearchStatistics statistics)
