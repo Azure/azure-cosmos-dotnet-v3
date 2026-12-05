@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
-- Diagnostics: `GetFailedRequestCount()` now includes failed Gateway HTTP attempts and recorded HTTP transport exceptions instead of reporting zero. Response counting uses the same success and substatus exclusions as Direct mode.
+- [6276](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6276) Diagnostics: `GetFailedRequestCount()` now includes failed Gateway HTTP attempts and recorded HTTP transport exceptions instead of reporting zero. Response counting uses the same success and substatus exclusions as Direct mode.
 - [6230](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6230) Direct mode: When refreshing replica addresses still finds no primary for a write, the SDK stops retrying in that region. It can then retry in another eligible write region or return HTTP 503 with substatus 21015 (primary not found).
 - [6225](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6225) Query: Prevents hierarchical-partition-key queries from failing when a query plan contains redundant ranges fully covered by another range, including equivalent zero-padded boundaries when length-aware comparison is enabled. Errors for remaining invalid overlaps now identify the conflicting ranges.
 - [6214](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6214) Gateway V2 (thin client): Fixes requests that set an explicit session token covering multiple partition key ranges failing with 400 "Session token specified is invalid.". The token is now narrowed to the target partition key range.
