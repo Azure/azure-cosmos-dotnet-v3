@@ -494,7 +494,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             }
 
             (List<HybridSearchQueryResult> queryResults, QueryPage emptyPage) = tryGetResults.Result;
-            if (queryResults.Count == 0 || (queryResults.Count == 1 && scoreCombinationKind == ScoreCombinationKind.Rrf))
+            if (queryResults.Count == 0 || queryResults.Count == 1)
             {
                 return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage emptyPage)>.FromResult((queryResults, emptyPage));
             }
@@ -507,15 +507,10 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
             if (scoreCombinationKind == ScoreCombinationKind.CombinedScore)
             {
-                for (int index = 0; index < queryResults.Count; ++index)
+                TryCatch tryComputeScores = ComputeCombinedScores(componentRankingInfos, queryResults);
+                if (tryComputeScores.Failed)
                 {
-                    TryCatch<HybridSearchQueryResult> tryScore = ComputeCombinedScore(queryResults[index], componentRankingInfos);
-                    if (tryScore.Failed)
-                    {
-                        return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryScore.Exception);
-                    }
-
-                    queryResults[index] = tryScore.Result;
+                    return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryComputeScores.Exception);
                 }
             }
             else
@@ -706,37 +701,43 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             }
         }
 
-        private static TryCatch<HybridSearchQueryResult> ComputeCombinedScore(
-            HybridSearchQueryResult queryResult,
-            IReadOnlyList<ComponentRankingInfo> componentRankingInfos)
+        private static TryCatch ComputeCombinedScores(
+            IReadOnlyList<ComponentRankingInfo> componentRankingInfos,
+            List<HybridSearchQueryResult> queryResults)
         {
-            Debug.Assert(
-                componentRankingInfos.Count == queryResult.ComponentScores.Count,
-                "The number of component ranking infos should match the number of score components.");
-
-            double score = 0;
-            for (int index = 0; index < componentRankingInfos.Count; ++index)
+            for (int index = 0; index < queryResults.Count; ++index)
             {
-                if (!(queryResult.ComponentScores[index] is CosmosNumber cosmosNumber))
+                CosmosArray componentScores = queryResults[index].ComponentScores;
+                Debug.Assert(
+                    componentRankingInfos.Count == componentScores.Count,
+                    "The number of component ranking infos should match the number of score components.");
+
+                double score = 0;
+                for (int componentIndex = 0; componentIndex < componentRankingInfos.Count; ++componentIndex)
                 {
-                    return TryCatch<HybridSearchQueryResult>.FromException(
-                        new InternalServerErrorException("componentScores must be an array of numbers."));
+                    if (!(componentScores[componentIndex] is CosmosNumber cosmosNumber))
+                    {
+                        return TryCatch.FromException(
+                            new InternalServerErrorException("componentScores must be an array of numbers."));
+                    }
+
+                    ComponentRankingInfo component = componentRankingInfos[componentIndex];
+                    double componentScore = Number64.ToDouble(cosmosNumber.Value);
+                    double adjustedScore = component.SortOrder == SortOrder.Ascending ? -componentScore : componentScore;
+                    score += component.Weight * adjustedScore;
+
+                    // Reject non-finite products or partial sums
+                    if (double.IsNaN(score) || double.IsInfinity(score))
+                    {
+                        return TryCatch.FromException(
+                            new InternalServerErrorException("CombinedScore weighted products and partial sums must be representable as finite doubles."));
+                    }
                 }
 
-                ComponentRankingInfo component = componentRankingInfos[index];
-                double componentScore = Number64.ToDouble(cosmosNumber.Value);
-                double adjustedScore = component.SortOrder == SortOrder.Ascending ? -componentScore : componentScore;
-                score += component.Weight * adjustedScore;
-
-                // Reject non-finite products or partial sums
-                if (double.IsNaN(score) || double.IsInfinity(score))
-                {
-                    return TryCatch<HybridSearchQueryResult>.FromException(
-                        new InternalServerErrorException("CombinedScore weighted products and partial sums must be representable as finite doubles."));
-                }
+                queryResults[index] = queryResults[index].WithScore(score);
             }
 
-            return TryCatch<HybridSearchQueryResult>.FromResult(queryResult.WithScore(score));
+            return TryCatch.FromResult();
         }
 
         private static QueryInfo RewriteOrderByQueryInfo(QueryInfo queryInfo, GlobalFullTextSearchStatistics statistics)
@@ -1175,7 +1176,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                         builder.Append("\t");
                     }
 
-                    builder.Append("RRFScore");
+                    builder.Append("Score");
                     builder.Append("\t");
 
                     builder.Remove(builder.Length - 1, 1); // remove extra tab

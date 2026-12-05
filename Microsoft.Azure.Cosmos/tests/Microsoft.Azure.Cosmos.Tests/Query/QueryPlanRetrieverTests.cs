@@ -330,30 +330,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             TestCase[] testCases = new TestCase[]
             {
                 MakeTest(
-                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'))",
-                    expected: combinedScorePlan),
-                MakeTest(
-                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), 3)",
-                    expected: combinedScorePlan),
-                MakeHybridSearchOptimizationTest(
-                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), [2, -1])",
-                    expected: optimizedWeightedCombinedScorePlan),
-                MakeHybridSearchOptimizationTest(
-                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), [2, -1], 3)",
-                    expected: optimizedWeightedCombinedScorePlan),
-                new TestCase(
-                    query: new SqlQuerySpec(
-                        "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), @weights, @multiplier)",
-                        new SqlParameterCollection
-                        {
-                            new SqlParameter("@weights", new[] { 2, -1 }),
-                            new SqlParameter("@multiplier", 3),
-                        }),
-                    hasLogicalPartitionKey: false,
-                    vectorEmbeddingPolicy: null,
-                    hybridSearchQueryPlanOptimizationDisabled: false,
-                    expectedQueryPlan: optimizedWeightedCombinedScorePlan),
-                MakeTest(
                     query: "SELECT * FROM c ORDER BY c.id",
                     expected: @"{""distinctType"":""None"",""top"":null,""offset"":null,""limit"":null,""orderBy"":[""Ascending""],""orderByExpressions"":[""c.id""],""groupByExpressions"":[],""groupByAliases"":[],""aggregates"":[],""groupByAliasToAggregateType"":{},""rewrittenQuery"":""SELECT c._rid, [{\""item\"": c.id}] AS orderByItems, c AS payload\nFROM c\nWHERE ({documentdb-formattableorderbyquery-filter})\nORDER BY c.id"",""hasSelectValue"":false,""dCountInfo"":null,""hasNonStreamingOrderBy"":false}"),
                 MakeTest(
@@ -501,6 +477,30 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 MakeHybridSearchOptimizationTest(
                     query: "SELECT TOP 10 * FROM c ORDER BY RANK RRF(VectorDistance(c.backup_image, [0.5, 0.2, 0.33]), VectorDistance(c.image, [1, 2, 3]), [1, -0.3])",
                     expected: @"{""globalStatisticsQuery"":""SELECT COUNT(1) AS documentCount, [] AS fullTextStatistics\nFROM c"",""componentQueryInfos"":[{""distinctType"":""None"",""top"":null,""offset"":null,""limit"":null,""orderBy"":[],""orderByExpressions"":[],""groupByExpressions"":[],""groupByAliases"":[],""aggregates"":[],""groupByAliasToAggregateType"":{},""rewrittenQuery"":""SELECT TOP 120 c._rid, c AS payload, [(_VectorScore(c.backup_image, [0.5, 0.2, 0.33]) ?? -1.79769e+308), (-1 * (_VectorScore(c.image, [1, 2, 3]) ?? 1.79769e+308))] AS componentScores\nFROM c\nORDER BY _VectorScore(c.backup_image, [0.5, 0.2, 0.33])"",""hasSelectValue"":false,""dCountInfo"":null,""hasNonStreamingOrderBy"":false},{""distinctType"":""None"",""top"":null,""offset"":null,""limit"":null,""orderBy"":[],""orderByExpressions"":[],""groupByExpressions"":[],""groupByAliases"":[],""aggregates"":[],""groupByAliasToAggregateType"":{},""rewrittenQuery"":""SELECT TOP 120 c._rid, c AS payload, [(_VectorScore(c.backup_image, [0.5, 0.2, 0.33]) ?? -1.79769e+308), (-1 * (_VectorScore(c.image, [1, 2, 3]) ?? 1.79769e+308))] AS componentScores\nFROM c\nORDER BY _VectorScore(c.image, [1, 2, 3]) ASC"",""hasSelectValue"":false,""dCountInfo"":null,""hasNonStreamingOrderBy"":false}],""componentWithoutPayloadQueryInfos"":[],""projectionQueryInfo"":null,""componentWeights"":[1.0,0.3],""skip"":null,""take"":10,""requiresGlobalStatistics"":false,""fullTextSearchTerms"":[]}"),
+                MakeTest(
+                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'))",
+                    expected: combinedScorePlan),
+                MakeTest(
+                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), 3)",
+                    expected: combinedScorePlan),
+                MakeHybridSearchOptimizationTest(
+                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), [2, -1])",
+                    expected: optimizedWeightedCombinedScorePlan),
+                MakeHybridSearchOptimizationTest(
+                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), [2, -1], 3)",
+                    expected: optimizedWeightedCombinedScorePlan),
+                new TestCase(
+                    query: new SqlQuerySpec(
+                        "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), @weights, @multiplier)",
+                        new SqlParameterCollection
+                        {
+                            new SqlParameter("@weights", new[] { 2, -1 }),
+                            new SqlParameter("@multiplier", 3),
+                        }),
+                    hasLogicalPartitionKey: false,
+                    vectorEmbeddingPolicy: null,
+                    hybridSearchQueryPlanOptimizationDisabled: false,
+                    expectedQueryPlan: optimizedWeightedCombinedScorePlan),
             };
 
             QueryPartitionProvider queryPartitionProvider = new QueryPartitionProvider(DefaultQueryEngineConfiguration);
