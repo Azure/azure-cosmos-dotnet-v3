@@ -42,7 +42,7 @@ else {
     $expected.Add('AggregateRoutingAsync ("V1_EPK_OFF","HPK",0,True)')
     $expected.Add('AggregateRoutingAsync ("V1_EPK_OFF","HPK",1,True)')
     $expected.Add('AggregateRoutingAsync ("V2_EPK_OFF","HPK",2,True)')
-    # Remove this allowlist when the Gateway V2 backend-filter rewriting bug is fixed.
+    # Remove this allowlist when the service-side EPK-bound handling issue is fixed.
     $approvedSkips = @(
         'AggregateRoutingAsync ("V2_EPK_OFF","HPK",2,False)',
         'AggregateRoutingAsync ("V2_EPK_ON","HPK",2,False)',
@@ -84,9 +84,9 @@ foreach ($result in $results) {
 
     $reason = $result.SelectSingleNode('*[local-name()="Output"]/*[local-name()="ErrorInfo"]/*[local-name()="Message"]')
     if ($outcome -eq 'NotExecuted' -and $approvedSkips -ccontains $name -and $null -ne $reason -and
-        $reason.InnerText.Contains('Disabled for a known Gateway V2 service bug: the proxy rewrites backend EPK filters.')) {
+        $reason.InnerText.Contains('Disabled for a known service issue in backend EPK-bound handling.')) {
         $knownSkips++
-        Write-Host "Approved Gateway V2 service skip: $name"
+        Write-Host "Approved service-issue skip: $name"
     }
     else {
         $problems.Add("Unexpected query-routing outcome: $name [$outcome]. See the TRX.")

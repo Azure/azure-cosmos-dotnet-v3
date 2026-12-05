@@ -335,8 +335,8 @@ only checks the generated results; it does not execute tests or capture console 
 - **Result gate:** the native task clears old TRX files from its job's temporary directory,
   publishes the current TRX even when tests fail, and fails on a nonzero test-command exit.
   The separate verifier requires one TRX and the exact case matrix. Live CI selects 37 cases (calibration is
-  separate): currently 34 pass and three named Gateway V2 HPK rows are disabled for the known
-  proxy filter-rewriting bug. Only those exact identities with that exact service-bug reason
+  separate): currently 34 pass and three named HPK rows are disabled for the known
+  service issue in backend EPK-bound handling. Only those exact identities with that exact service-issue reason
   may be inconclusive. Failed cases, missing/duplicate cases, unexpected skips, and stale or
   missing TRX files fail the job. Re-enabled rows may pass; remove the skip allowlist when the
   service fix is deployed.

@@ -74,6 +74,7 @@ jobs:
     env:
       AZURE_COSMOS_QUERY_ROUTING_TEST_MODE: ${{ parameters.Mode }}
       AZURE_COSMOS_QUERY_ROUTING_REQUIRED: 'true'
+      AZURE_COSMOS_QUERY_ROUTING_RUN_KNOWN_SVC_ISSUE: 'false'
       ${{ if eq(parameters.Mode, 'live') }}:
         AZURE_COSMOS_QUERY_ROUTING_V1_EPK_OFF_CONNECTION_STRING: ${{ parameters.V1EpkOffConnectionString }}
         AZURE_COSMOS_QUERY_ROUTING_V1_EPK_ON_CONNECTION_STRING: ${{ parameters.V1EpkOnConnectionString }}

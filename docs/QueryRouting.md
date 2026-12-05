@@ -35,6 +35,14 @@ of explicit scopes and continuation boundaries. This document covers .NET specif
   Gateway V1/V2, fixed total-query RU limits, and exact-result assertions.
 - Live connection strings use
   `AZURE_COSMOS_QUERY_ROUTING_{V1,V2}_EPK_{OFF,ON}_CONNECTION_STRING`.
-- Three Gateway V2 HPK live cases are temporarily disabled because the proxy
-  rewrites backend filters. Their comments identify the service bug; re-enable
+- Three HPK live cases are temporarily disabled by a known service issue in
+  backend EPK-bound handling. Their comments identify the issue; re-enable
   them after its deployment. All other cases retain their assertions.
+  To run only those cases locally, set
+  `AZURE_COSMOS_QUERY_ROUTING_RUN_KNOWN_SVC_ISSUE=true` with live opt-in and
+  filter `FullyQualifiedName~QueryRoutingLiveTests.AggregateRoutingAsync`.
+  CI forces this diagnostic opt-in off. Failures retain their assertions and
+  report activity IDs and page diagnostics; outgoing wire logs contain routing
+  headers/tokens, never authorization metadata.
+  Activity IDs and transport/planning checks use internal trace objects, not
+  JSON parsed from rendered diagnostics.

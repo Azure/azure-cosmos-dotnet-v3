@@ -17,10 +17,20 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
     [DoNotParallelize]
     public sealed class QueryRoutingLiveTests
     {
+        private const string RunKnownServiceIssueVariable = "AZURE_COSMOS_QUERY_ROUTING_RUN_KNOWN_SVC_ISSUE";
+
         public TestContext TestContext { get; set; }
 
         public static IEnumerable<object[]> GetCases()
         {
+            if (Environment.GetEnvironmentVariable(RunKnownServiceIssueVariable) == "true")
+            {
+                yield return new object[] { "V2_EPK_OFF", "HPK", 2, false };
+                yield return new object[] { "V2_EPK_ON", "HPK", 2, false };
+                yield return new object[] { "V2_EPK_OFF", "HPK", 2, true };
+                yield break;
+            }
+
             foreach (string profile in QueryRoutingTestSupport.Profiles)
             {
                 foreach (string shape in QueryRoutingTestSupport.ContainerNames)
@@ -66,11 +76,12 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 List<double> samples = new List<double>();
                 for (int sample = -3; sample < 10; sample++)
                 {
-                    QueryRoutingTestSupport.QueryResult result = await support.QueryAsync(container, sql);
-                    Assert.AreEqual(1, result.Values.Count);
-                    Assert.AreEqual(scenario == "all" ? 200000L : 100000L, (long)result.Values.Single());
-                    Assert.IsTrue(result.MetricsAvailable, "Missing query metrics cannot qualify an index-only control.");
-                    Assert.AreEqual(0L, result.Retrieved, "The efficient control must not load documents.");
+                    QueryRoutingTestSupport.QueryResult result = await support.QueryAsync(
+                        container, sql, scenario: $"{profile}/{shape}/calibration/{scenario}/sample={sample}");
+                    Assert.AreEqual(1, result.Values.Count, result.FailureContext);
+                    Assert.AreEqual(scenario == "all" ? 200000L : 100000L, (long)result.Values.Single(), result.FailureContext);
+                    Assert.IsTrue(result.MetricsAvailable, $"Missing query metrics cannot qualify an index-only control. {result.FailureContext}");
+                    Assert.AreEqual(0L, result.Retrieved, $"The efficient control must not load documents. {result.FailureContext}");
                     if (sample >= 0)
                     {
                         samples.Add(result.Charge);
@@ -89,14 +100,14 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
         [DynamicData(nameof(GetCases), DynamicDataSourceType.Method)]
         public async Task AggregateRoutingAsync(string profile, string shape, int transport, bool gatewayPlan)
         {
-            // Gateway V2 rewrites backend EPK filters, defeating the full-prefix PPK fallback.
-            // Re-enable these three rows after the Gateway V2 service fix is deployed.
-            if ((profile, shape, transport, gatewayPlan) is
+            // A service-side EPK-bound handling issue defeats the full-prefix PPK fallback.
+            // Re-enable these three rows after the service fix is deployed.
+            if (Environment.GetEnvironmentVariable(RunKnownServiceIssueVariable) != "true" && (profile, shape, transport, gatewayPlan) is
                 ("V2_EPK_OFF", "HPK", 2, false) or
                 ("V2_EPK_ON", "HPK", 2, false) or
                 ("V2_EPK_OFF", "HPK", 2, true))
             {
-                Assert.Inconclusive("Disabled for a known Gateway V2 service bug: the proxy rewrites backend EPK filters. Re-enable after the service fix is deployed.");
+                Assert.Inconclusive("Disabled for a known service issue in backend EPK-bound handling. Re-enable after the service fix is deployed.");
             }
 
             using QueryRoutingTestSupport support = QueryRoutingTestSupport.Live(profile, transport, gatewayPlan);
@@ -124,14 +135,14 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 : null;
             foreach ((string scenario, QueryRoutingTestSupport.QueryResult result) in results)
             {
+                int previousDefects = defects.Count;
                 // Efficient controls: ten identical samples, p95 <= 8.68/11.67 (all)
                 // and 3.09/5.89 (tenant). Fixed rounded limits allow at least 25% margin.
                 double maximum = scenario == "all" ? (shape == "HPK" ? 15 : 11) : (shape == "HPK" ? 8 : 4);
                 if (result.Charge > maximum)
                 {
-                    defects.Add($"{scenario}: {result.Charge:F3} RU exceeds fixed maximum {maximum:F3}.");
+                    defects.Add($"{scenario}: {result.Charge:F3} RU exceeds fixed maximum {maximum:F3}. ActivityIds=[{string.Join(",", result.ActivityIds)}]");
                 }
-
                 foreach (QueryRoutingTestSupport.WireRequest request in result.Requests)
                 {
                     bool scoped = scenario is "scope" or "matching" or "disjoint";
@@ -180,6 +191,10 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                             defects.Add($"{scenario}: required proxy routing metadata is absent.");
                         }
                     }
+                    if (defects.Count != previousDefects)
+                    {
+                        defects.Add(result.FailureContext);
+                    }
                 }
             }
 
@@ -201,16 +216,16 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 .InternalKey.GetEPKRangeForPrefixPartitionKey(properties.PartitionKey));
             await Task.Delay(TimeSpan.FromSeconds(2));
             QueryRoutingTestSupport.QueryResult result = await support.QueryAsync(
-                container, "SELECT VALUE COUNT(1) FROM c", feedRange: prefix);
-            Assert.AreEqual(1, result.Values.Count);
-            Assert.AreEqual(100000L, (long)result.Values.Single());
+                container, "SELECT VALUE COUNT(1) FROM c", feedRange: prefix, scenario: $"{profile}/HPK/explicit-prefix-control");
+            Assert.AreEqual(1, result.Values.Count, result.FailureContext);
+            Assert.AreEqual(100000L, (long)result.Values.Single(), result.FailureContext);
             Assert.IsTrue(result.Requests.All(request => request.Has(0x0063, "x-ms-end-epk")),
-                "A caller-supplied strict prefix FeedRange still requires filtering.");
+                $"A caller-supplied strict prefix FeedRange still requires filtering. {result.FailureContext}");
             Assert.IsTrue(result.Charge > 32,
-                "The expensive control no longer distinguishes the calibrated workload; investigate instead of moving optimized limits.");
-            Assert.IsTrue(result.MetricsAvailable, "Query metrics are required to qualify the EPK-index control.");
+                $"The expensive control no longer distinguishes the calibrated workload; investigate instead of moving optimized limits. {result.FailureContext}");
+            Assert.IsTrue(result.MetricsAvailable, $"Query metrics are required to qualify the EPK-index control. {result.FailureContext}");
             Assert.AreEqual(profile.EndsWith("_ON", StringComparison.Ordinal), result.Retrieved == 0,
-                "The EPK-index control does not match the prepared account role.");
+                $"The EPK-index control does not match the prepared account role. {result.FailureContext}");
             this.TestContext.WriteLine($"EXPENSIVE_CONTROL {profile} ru={result.Charge:F3} retrieved={result.Retrieved}");
         }
 
@@ -227,19 +242,21 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
             long expected)
         {
             await Task.Delay(TimeSpan.FromSeconds(2));
-            QueryRoutingTestSupport.QueryResult result = await support.QueryAsync(container, sql, scope);
-            Assert.AreEqual(1, result.Values.Count, $"{scenario}: aggregate must return exactly one scalar.");
-            Assert.AreEqual(expected, (long)result.Values.Single(), $"{scenario}: wrong count.");
-            Assert.IsTrue(result.MetricsAvailable, $"{scenario}: query metrics are unavailable.");
+            QueryRoutingTestSupport.QueryResult result = await support.QueryAsync(
+                container, sql, scope, scenario: $"{profile}/{shape}/{transport}/{gatewayPlan}/{scenario}",
+                logDiagnostics: Environment.GetEnvironmentVariable(RunKnownServiceIssueVariable) == "true");
+            Assert.AreEqual(1, result.Values.Count, $"{scenario}: aggregate must return exactly one scalar. {result.FailureContext}");
+            Assert.AreEqual(expected, (long)result.Values.Single(), $"{scenario}: wrong count. {result.FailureContext}");
+            Assert.IsTrue(result.MetricsAvailable, $"{scenario}: query metrics are unavailable. {result.FailureContext}");
             if (scenario == "all")
             {
-                Assert.IsTrue(result.PlannerObserved, "The requested native/gateway planner was not observed.");
+                Assert.IsTrue(result.PlannerObserved, $"The requested native/gateway planner was not observed. {result.FailureContext}");
             }
             this.TestContext.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                "MEASURE profile={0} shape={1} transport={2} gatewayPlan={3} scenario={4} ru={5:F3} retrieved={6} pages={7} requests={8} elapsedMs={9:F1} epkFilters={10}",
+                "MEASURE profile={0} shape={1} transport={2} gatewayPlan={3} scenario={4} ru={5:F3} retrieved={6} pages={7} requests={8} elapsedMs={9:F1} epkFilters={10} activityIds={11}",
                 profile, shape, transport, gatewayPlan, scenario, result.Charge, result.Retrieved, result.Pages,
                 result.Requests.Length, result.Elapsed.TotalMilliseconds,
-                result.Requests.Count(request => request.Has(0x0063, "x-ms-end-epk"))));
+                result.Requests.Count(request => request.Has(0x0063, "x-ms-end-epk")), string.Join(",", result.ActivityIds)));
             this.TestContext.WriteLine($"AUXILIARY_CHARGE plan={result.PlanningCharge?.ToString(CultureInfo.InvariantCulture) ?? "unavailable"} metadata={result.MetadataCharge?.ToString(CultureInfo.InvariantCulture) ?? "unavailable"}");
             this.TestContext.WriteLine($"SERVER_METRICS {string.Join(";", result.ServerMetrics)}");
             this.TestContext.WriteLine($"INDEX_METRICS {(result.IndexMetrics.Count == 0 ? "not returned" : string.Join(";", result.IndexMetrics))}");
