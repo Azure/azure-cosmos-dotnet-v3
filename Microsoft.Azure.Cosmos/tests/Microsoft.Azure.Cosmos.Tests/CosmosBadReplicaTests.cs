@@ -31,6 +31,30 @@ namespace Microsoft.Azure.Cosmos.Tests
             bool useEnvironmentVariable,
             bool useCosmosClientOptions)
         {
+            await this.RunGoneFromServiceScenarioAsync(
+                enableReplicaValidation, useEnvironmentVariable, useCosmosClientOptions, stopBeforeRefresh: false);
+        }
+
+        [TestMethod]
+        [Timeout(60000)]
+        public async Task TestGoneFromServiceScenario_Deterministic()
+        {
+            for (int iteration = 0; iteration < 20; iteration++)
+            {
+                await this.RunGoneFromServiceScenarioAsync(
+                    enableReplicaValidation: false,
+                    useEnvironmentVariable: false,
+                    useCosmosClientOptions: true,
+                    stopBeforeRefresh: true);
+            }
+        }
+
+        private async Task RunGoneFromServiceScenarioAsync(
+            bool enableReplicaValidation,
+            bool useEnvironmentVariable,
+            bool useCosmosClientOptions,
+            bool stopBeforeRefresh)
+        {
             try
             {
                 if (useEnvironmentVariable)
@@ -186,6 +210,11 @@ namespace Microsoft.Azure.Cosmos.Tests
                             enableReplicaValidation
                                 ? urisVisited.Any(x => x.Equals(failedReplica))
                                 : urisVisited.Count(x => x.Equals(failedReplica)) == 1);
+
+                        if (stopBeforeRefresh)
+                        {
+                            return;
+                        }
 
                         urisVisited.Clear();
                         releaseCacheRefresh.TrySetResult(true);
