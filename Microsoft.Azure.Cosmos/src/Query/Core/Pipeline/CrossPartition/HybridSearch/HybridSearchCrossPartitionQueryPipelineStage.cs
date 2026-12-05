@@ -479,7 +479,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             // This index can be used as the key for the ranking array.
             // For RRF, create an array (per dimension) of tuples (score, index) and sort it by score.
             // Use these sorted arrays to compute ordinal ranks, then use the ranks to compute RRF scores.
-            // For CombinedScore, compute the direction-adjusted weighted sum directly, without ranking arrays.
+            // For CombinedScore, compute the direction-adjusted weighted sum directly.
             // Sort the results by the combined scores, breaking ties by decoded document RID descending.
 
             TryCatch<(List<HybridSearchQueryResult> queryResults, QueryPage emptyPage)> tryGetResults = await PrefetchInParallelAsync(
