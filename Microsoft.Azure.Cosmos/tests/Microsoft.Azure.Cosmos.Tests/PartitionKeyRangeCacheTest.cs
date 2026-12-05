@@ -33,6 +33,64 @@ namespace Microsoft.Azure.Cosmos.Tests
     [TestClass]
     public class PartitionKeyRangeCacheTest
     {
+        [TestMethod]
+        [Timeout(30000)]
+        public async Task TryLookupAsync_ConcurrentForceRefresh_Coalesces()
+        {
+            Mock<IStoreModel> store = new Mock<IStoreModel>();
+            Mock<ICosmosAuthorizationTokenProvider> authorization = new Mock<ICosmosAuthorizationTokenProvider>();
+            authorization.Setup(provider => provider.GetUserAuthorizationTokenAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<INameValueCollection>(),
+                It.IsAny<AuthorizationTokenType>(), It.IsAny<ITrace>()))
+                .Returns(new ValueTask<string>("token"));
+            Mock<IDocumentClientInternal> client = new Mock<IDocumentClientInternal>();
+            client.Setup(c => c.ServiceEndpoint).Returns(new Uri("https://foo"));
+            using GlobalEndpointManager endpoints = new GlobalEndpointManager(client.Object, new ConnectionPolicy());
+            TaskCompletionSource<bool> refreshStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> releaseRefresh = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int sends = 0;
+            store.Setup(s => s.ProcessMessageAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<CancellationToken>()))
+                .Returns(async (DocumentServiceRequest request, CancellationToken token) =>
+                {
+                    int send = Interlocked.Increment(ref sends);
+                    if (send == 3)
+                    {
+                        refreshStarted.SetResult(true);
+                        await releaseRefresh.Task;
+                    }
+
+                    string etag = send <= 2 ? "etag-1" : "etag-2";
+                    bool hasChanges = send == 1 || send == 3;
+                    string json = send == 1
+                        ? "{\"PartitionKeyRanges\":[{\"id\":\"0\",\"minInclusive\":\"\",\"maxExclusive\":\"FF\"}],\"_count\":1}"
+                        : "{\"PartitionKeyRanges\":[{\"id\":\"1\",\"minInclusive\":\"\",\"maxExclusive\":\"80\",\"parents\":[\"0\"]},{\"id\":\"2\",\"minInclusive\":\"80\",\"maxExclusive\":\"FF\",\"parents\":[\"0\"]}],\"_count\":2}";
+                    return new DocumentServiceResponse(
+                        hasChanges ? new MemoryStream(Encoding.UTF8.GetBytes(json)) : null,
+                        new StoreResponseNameValueCollection { ETag = etag },
+                        hasChanges ? HttpStatusCode.OK : HttpStatusCode.NotModified);
+                });
+            PartitionKeyRangeCache cache = new PartitionKeyRangeCache(
+                authorization.Object, store.Object, new Mock<CollectionCache>(false).Object, endpoints, false, false);
+            CollectionRoutingMap original = await cache.TryLookupAsync("OVJwAOcMtA0=", null, null, NoOpTrace.Singleton);
+            Assert.AreEqual(2, sends);
+            Task<CollectionRoutingMap>[] refreshes = Enumerable.Range(0, 10)
+                .Select(_ => cache.TryLookupAsync("OVJwAOcMtA0=", original, null, NoOpTrace.Singleton)).ToArray();
+            await refreshStarted.Task;
+            Assert.AreEqual(3, sends);
+            releaseRefresh.SetResult(true);
+            CollectionRoutingMap[] maps = await Task.WhenAll(refreshes);
+            Assert.AreEqual(4, sends, "One change page plus its terminal 304, not ten independent drains.");
+            Assert.AreNotSame(original, maps[0]);
+            CollectionAssert.AreEqual(new[] { "1", "2" }, maps[0].OrderedPartitionKeyRanges.Select(r => r.Id).ToArray());
+            foreach (CollectionRoutingMap map in maps)
+            {
+                Assert.AreSame(maps[0], map);
+            }
+
+            Assert.AreSame(maps[0], await cache.TryLookupAsync("OVJwAOcMtA0=", original, null, NoOpTrace.Singleton));
+            Assert.AreEqual(4, sends);
+        }
+
         /// <summary>
         /// Gets and Sets the current <see cref="TestContext"/>.
         /// </summary>

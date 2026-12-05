@@ -324,6 +324,82 @@ namespace Microsoft.Azure.Cosmos.Tests
             }
         }
 
+        [DataTestMethod]
+        [DataRow(null, false, "[]")]
+        [DataRow("/_partitionKey", true, "[]")]
+        [DataRow("/pk", false, "[{}]")]
+        public async Task PartitionKeyNone_SerializesHeaderPerContainerShape(string path, bool systemKey, string expected)
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+            ContainerProperties properties = ContainerProperties.CreateWithResourceId("testRid");
+            properties.Id = "c";
+            properties.PartitionKey = new PartitionKeyDefinition { IsSystemKey = systemKey };
+            if (path != null)
+            {
+                properties.PartitionKey.Paths.Add(path);
+            }
+
+            Mock.Get(await client.DocumentClient.GetCollectionCacheAsync(NoOpTrace.Singleton))
+                .Setup(cache => cache.ResolveByNameAsync(
+                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<ITrace>(),
+                    It.IsAny<IClientSideRequestStatistics>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(properties);
+            bool sent = false;
+            client.RequestHandler.InnerHandler = new TestHandler((request, token) =>
+            {
+                sent = true;
+                Assert.AreEqual(expected, request.Headers.PartitionKey);
+                return TestHandler.ReturnSuccess();
+            });
+            using Stream payload = new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"id\"}"));
+            using ResponseMessage response = await client.GetContainer("db", "c")
+                .CreateItemStreamAsync(payload, Cosmos.PartitionKey.None);
+            Assert.IsTrue(sent);
+            Assert.IsTrue(response.IsSuccessStatusCode);
+        }
+
+        [DataTestMethod]
+        [DataRow(Cosmos.ConsistencyLevel.Strong, false, false)]
+        [DataRow(Cosmos.ConsistencyLevel.BoundedStaleness, false, false)]
+        [DataRow(Cosmos.ConsistencyLevel.Strong, true, false)]
+        [DataRow(Cosmos.ConsistencyLevel.BoundedStaleness, true, false)]
+        [DataRow(Cosmos.ConsistencyLevel.Strong, false, true)]
+        [DataRow(Cosmos.ConsistencyLevel.Strong, true, true)]
+        public async Task StrongerThanAccountConsistency_IsValidatedBeforeTransport(
+            Cosmos.ConsistencyLevel requested, bool clientLevel, bool localQuorum)
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
+            client.ClientOptions.EnableUpgradeConsistencyToLocalQuorum = localQuorum;
+            int calls = 0;
+            RequestInvokerHandler invoker = new RequestInvokerHandler(client, clientLevel ? requested : null, null, null, null)
+            {
+                InnerHandler = new TestHandler((request, token) =>
+                {
+                    calls++;
+                    Assert.AreEqual("Strong", request.Headers.ConsistencyLevel);
+                    return TestHandler.ReturnSuccess();
+                })
+            };
+            using RequestMessage message = new RequestMessage(HttpMethod.Get, new Uri("dbs/db/colls/c/docs/id", UriKind.Relative))
+            {
+                ResourceType = ResourceType.Document,
+                OperationType = OperationType.Read,
+                RequestOptions = clientLevel ? null : new ItemRequestOptions { ConsistencyLevel = requested }
+            };
+            message.Headers.PartitionKey = "[\"pk\"]";
+            if (localQuorum)
+            {
+                using ResponseMessage response = await invoker.SendAsync(message, CancellationToken.None);
+                Assert.IsTrue(response.IsSuccessStatusCode);
+                Assert.AreEqual(1, calls);
+            }
+            else
+            {
+                await Assert.ThrowsExceptionAsync<ArgumentException>(() => invoker.SendAsync(message, CancellationToken.None));
+                Assert.AreEqual(0, calls);
+            }
+        }
+
         [TestMethod]
         public async Task QueryRequestOptionsDedicatedGatewayRequestOptions()
         {

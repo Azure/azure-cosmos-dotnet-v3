@@ -19,6 +19,30 @@ namespace Microsoft.Azure.Cosmos.Tests.Routing
     [TestClass]
     public class PartitionKeyInternalTest
     {
+        [TestMethod]
+        public void PrefixPartitionKey_MultiHash_EpkRangeLiteral()
+        {
+            PartitionKeyDefinition definition = new PartitionKeyDefinition
+            {
+                Kind = PartitionKind.MultiHash,
+                Version = PartitionKeyDefinitionVersion.V2
+            };
+            definition.Paths.Add("/a");
+            definition.Paths.Add("/b");
+            definition.Paths.Add("/c");
+            Cosmos.PartitionKey prefix = new PartitionKeyBuilder().Add("tenant").Build();
+            Range<string> range = prefix.InternalKey.GetEPKRangeForPrefixPartitionKey(definition);
+            const string tenantHash = "3B67F777541374F849FC7793DE5DF915";
+            Assert.AreEqual(tenantHash, range.Min);
+            Assert.AreEqual(tenantHash + "FF", range.Max);
+            Assert.IsTrue(range.IsMinInclusive);
+            Assert.IsFalse(range.IsMaxInclusive);
+            string full = new PartitionKeyBuilder().Add("tenant").Add("user").Add("session")
+                .Build().InternalKey.GetEffectivePartitionKeyString(definition);
+            StringAssert.StartsWith(full, tenantHash);
+            Assert.IsTrue(range.Contains(full));
+        }
+
         /// <summary>
         /// Tests deserialization of string which contains pattern recognizable as date by Json.Net.
         /// </summary>
@@ -90,15 +114,24 @@ namespace Microsoft.Azure.Cosmos.Tests.Routing
         /// Tests JsonConvert.DefaultSettings that could cause indentation.
         /// </summary>
         [TestMethod]
+        [DoNotParallelize]
         public void TestJsonConvertDefaultSettings()
         {
-            JsonConvert.DefaultSettings = () => new JsonSerializerSettings
+            Func<JsonSerializerSettings> originalSettings = JsonConvert.DefaultSettings;
+            try
             {
-                Formatting = Formatting.Indented,
-            };
-            string json = @"[123.0]";
-            PartitionKeyInternal partitionKey = PartitionKeyInternal.FromJsonString(json);
-            Assert.AreEqual(json, partitionKey.ToJsonString());
+                JsonConvert.DefaultSettings = () => new JsonSerializerSettings
+                {
+                    Formatting = Formatting.Indented,
+                };
+                string json = @"[123.0]";
+                PartitionKeyInternal partitionKey = PartitionKeyInternal.FromJsonString(json);
+                Assert.AreEqual(json, partitionKey.ToJsonString());
+            }
+            finally
+            {
+                JsonConvert.DefaultSettings = originalSettings;
+            }
         }
 
         /// <summary>
@@ -561,7 +594,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Routing
 #pragma warning restore 0612
 
             Assert.AreEqual(partitionKey, partitionKeyRoundTrip);
-            StringAssert.Equals(hexEncodedEffectivePartitionKey, expectedHexEncoding);
+            Assert.AreEqual(expectedHexEncoding, hexEncodedEffectivePartitionKey);
         }
 
         private void VerifyComparison(string leftKey, string rightKey, int result)
