@@ -509,7 +509,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             {
                 for (int index = 0; index < queryResults.Count; ++index)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
                     TryCatch<HybridSearchQueryResult> tryScore = ComputeCombinedScore(queryResults[index], componentRankingInfos);
                     if (tryScore.Failed)
                     {
@@ -725,19 +724,11 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 }
 
                 ComponentRankingInfo component = componentRankingInfos[index];
-
-                // A zero weight contributes zero even when the projected score is non-finite.
-                if (component.Weight == 0)
-                {
-                    continue;
-                }
-
                 double componentScore = Number64.ToDouble(cosmosNumber.Value);
                 double adjustedScore = component.SortOrder == SortOrder.Ascending ? -componentScore : componentScore;
                 score += component.Weight * adjustedScore;
 
-                // Reject non-finite products or partial sums, even if later components could cancel overflow.
-                // Missing-score sentinels retain their numeric value rather than being clamped or treated as zero.
+                // Reject non-finite products or partial sums
                 if (double.IsNaN(score) || double.IsInfinity(score))
                 {
                     return TryCatch<HybridSearchQueryResult>.FromException(

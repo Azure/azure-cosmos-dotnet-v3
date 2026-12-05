@@ -19,7 +19,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
     using Microsoft.Azure.Cosmos.Query.Core.Exceptions;
     using Microsoft.Azure.Cosmos.Query.Core.Monads;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch;
-    using Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.OrderBy;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.Pagination;
     using Microsoft.Azure.Cosmos.Query.Core.QueryClient;
     using Microsoft.Azure.Cosmos.Query.Core.QueryPlan;
@@ -322,49 +321,38 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             CollectionAssert.AreEqual((List<string>)expectedExcludeRegions, (List<string>)actualExcludeRegions);
         }
 
-        [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task CombinedScoreNativeQueryPlan(bool disableOptimization)
-        {
-            using QueryPartitionProvider provider = new QueryPartitionProvider(DefaultQueryEngineConfiguration);
-            MockCosmosQueryClient client = new MockCosmosQueryClient(provider);
-            foreach (string suffix in new[] { "", ", [2, -1]", ", 3", ", @weights, @multiplier" })
-            {
-                SqlQuerySpec query = new SqlQuerySpec(
-                    "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(" +
-                    "FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy')" + suffix + ")",
-                    new SqlParameterCollection
-                    {
-                        new SqlParameter("@weights", new[] { 2, -1 }),
-                        new SqlParameter("@multiplier", 3),
-                    });
-                PartitionedQueryExecutionInfo plan = await QueryPlanRetriever.GetQueryPlanWithServiceInteropAsync(
-                    client, query, ResourceType.Document, PartitionKeyDefinition, vectorEmbeddingPolicy: null,
-                    hasLogicalPartitionKey: false, geospatialType: Cosmos.GeospatialType.Geography,
-                    useSystemPrefix: false, isHybridSearchQueryPlanOptimizationDisabled: disableOptimization,
-                    trace: NoOpTrace.Singleton);
-                Assert.AreEqual(ScoreCombinationKind.CombinedScore, plan.HybridSearchQueryInfo.ScoreCombinationKind);
-                Assert.AreEqual(2, plan.HybridSearchQueryInfo.ComponentQueryInfos.Count);
-                Assert.AreEqual(10U, plan.HybridSearchQueryInfo.Take);
-                Assert.IsTrue(plan.HybridSearchQueryInfo.ComponentQueryInfos.All(component => component.HasOrderBy == disableOptimization));
-                if (suffix.Contains("-1") || suffix.Contains("@weights"))
-                {
-                    CollectionAssert.AreEqual(new[] { 2.0, 1.0 }, plan.HybridSearchQueryInfo.ComponentWeights);
-                    Assert.IsTrue(plan.HybridSearchQueryInfo.ComponentQueryInfos[1].RewrittenQuery.TrimEnd().EndsWith("ASC", StringComparison.Ordinal));
-                    if (disableOptimization)
-                    {
-                        Assert.AreEqual(SortOrder.Ascending, plan.HybridSearchQueryInfo.ComponentQueryInfos[1].OrderBy[0]);
-                    }
-                }
-            }
-        }
-
         [TestMethod]
         public async Task SanityTests()
         {
+            const string combinedScorePlan = @"{""globalStatisticsQuery"":""SELECT COUNT(1) AS documentCount, [{\""totalWordCount\"": SUM(_FullTextWordCount(c.text)), \""hitCounts\"": [COUNTIF(FullTextContains(c.text, \""swim\""))]}, {\""totalWordCount\"": SUM(_FullTextWordCount(c.abstract)), \""hitCounts\"": [COUNTIF(FullTextContains(c.abstract, \""energy\""))]}] AS fullTextStatistics\nFROM c"",""componentQueryInfos"":[{""distinctType"":""None"",""top"":120,""offset"":null,""limit"":null,""orderBy"":[""Descending""],""orderByExpressions"":[""_FullTextScore(c.text, [\""swim\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-0}, {documentdb-formattablehybridsearchquery-hitcountsarray-0})""],""groupByExpressions"":[],""groupByAliases"":[],""aggregates"":[],""groupByAliasToAggregateType"":{},""rewrittenQuery"":""SELECT TOP 120 c._rid, [{\""item\"": _FullTextScore(c.text, [\""swim\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-0}, {documentdb-formattablehybridsearchquery-hitcountsarray-0})}] AS orderByItems, {\""payload\"": {\""text\"": c.text}, \""componentScores\"": [(_FullTextScore(c.text, [\""swim\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-0}, {documentdb-formattablehybridsearchquery-hitcountsarray-0}) ?? -1), (_FullTextScore(c.abstract, [\""energy\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-1}, {documentdb-formattablehybridsearchquery-hitcountsarray-1}) ?? -1)]} AS payload\nFROM c\nWHERE ({documentdb-formattableorderbyquery-filter})\nORDER BY _FullTextScore(c.text, [\""swim\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-0}, {documentdb-formattablehybridsearchquery-hitcountsarray-0}) DESC"",""hasSelectValue"":false,""dCountInfo"":null,""hasNonStreamingOrderBy"":true},{""distinctType"":""None"",""top"":120,""offset"":null,""limit"":null,""orderBy"":[""Descending""],""orderByExpressions"":[""_FullTextScore(c.abstract, [\""energy\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-1}, {documentdb-formattablehybridsearchquery-hitcountsarray-1})""],""groupByExpressions"":[],""groupByAliases"":[],""aggregates"":[],""groupByAliasToAggregateType"":{},""rewrittenQuery"":""SELECT TOP 120 c._rid, [{\""item\"": _FullTextScore(c.abstract, [\""energy\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-1}, {documentdb-formattablehybridsearchquery-hitcountsarray-1})}] AS orderByItems, {\""payload\"": {\""text\"": c.text}, \""componentScores\"": [(_FullTextScore(c.text, [\""swim\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-0}, {documentdb-formattablehybridsearchquery-hitcountsarray-0}) ?? -1), (_FullTextScore(c.abstract, [\""energy\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-1}, {documentdb-formattablehybridsearchquery-hitcountsarray-1}) ?? -1)]} AS payload\nFROM c\nWHERE ({documentdb-formattableorderbyquery-filter})\nORDER BY _FullTextScore(c.abstract, [\""energy\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-1}, {documentdb-formattablehybridsearchquery-hitcountsarray-1}) DESC"",""hasSelectValue"":false,""dCountInfo"":null,""hasNonStreamingOrderBy"":true}],""componentWithoutPayloadQueryInfos"":[],""projectionQueryInfo"":null,""componentWeights"":[],""skip"":null,""take"":10,""requiresGlobalStatistics"":true,""fullTextSearchTerms"":[{""path"":[""text""],""terms"":[{""term"":""swim""}]},{""path"":[""abstract""],""terms"":[{""term"":""energy""}]}],""scoreCombinationKind"":""CombinedScore""}";
+            const string optimizedWeightedCombinedScorePlan = @"{""globalStatisticsQuery"":""SELECT COUNT(1) AS documentCount, [{\""totalWordCount\"": SUM(_FullTextWordCount(c.text)), \""hitCounts\"": [COUNTIF(FullTextContains(c.text, \""swim\""))]}, {\""totalWordCount\"": SUM(_FullTextWordCount(c.abstract)), \""hitCounts\"": [COUNTIF(FullTextContains(c.abstract, \""energy\""))]}] AS fullTextStatistics\nFROM c"",""componentQueryInfos"":[{""distinctType"":""None"",""top"":null,""offset"":null,""limit"":null,""orderBy"":[],""orderByExpressions"":[],""groupByExpressions"":[],""groupByAliases"":[],""aggregates"":[],""groupByAliasToAggregateType"":{},""rewrittenQuery"":""SELECT TOP 120 c._rid, {\""text\"": c.text} AS payload, [(_FullTextScore(c.text, [\""swim\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-0}, {documentdb-formattablehybridsearchquery-hitcountsarray-0}) ?? -1), (-1 * (_FullTextScore(c.abstract, [\""energy\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-1}, {documentdb-formattablehybridsearchquery-hitcountsarray-1}) ?? 1.79769e+308))] AS componentScores\nFROM c\nORDER BY _FullTextScore(c.text, [\""swim\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-0}, {documentdb-formattablehybridsearchquery-hitcountsarray-0}) DESC"",""hasSelectValue"":false,""dCountInfo"":null,""hasNonStreamingOrderBy"":false},{""distinctType"":""None"",""top"":null,""offset"":null,""limit"":null,""orderBy"":[],""orderByExpressions"":[],""groupByExpressions"":[],""groupByAliases"":[],""aggregates"":[],""groupByAliasToAggregateType"":{},""rewrittenQuery"":""SELECT TOP 120 c._rid, {\""text\"": c.text} AS payload, [(_FullTextScore(c.text, [\""swim\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-0}, {documentdb-formattablehybridsearchquery-hitcountsarray-0}) ?? -1), (-1 * (_FullTextScore(c.abstract, [\""energy\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-1}, {documentdb-formattablehybridsearchquery-hitcountsarray-1}) ?? 1.79769e+308))] AS componentScores\nFROM c\nORDER BY _FullTextScore(c.abstract, [\""energy\""], {documentdb-formattablehybridsearchquery-totaldocumentcount}, {documentdb-formattablehybridsearchquery-totalwordcount-1}, {documentdb-formattablehybridsearchquery-hitcountsarray-1}) ASC"",""hasSelectValue"":false,""dCountInfo"":null,""hasNonStreamingOrderBy"":false}],""componentWithoutPayloadQueryInfos"":[],""projectionQueryInfo"":null,""componentWeights"":[2.0,1.0],""skip"":null,""take"":10,""requiresGlobalStatistics"":true,""fullTextSearchTerms"":[{""path"":[""text""],""terms"":[{""term"":""swim""}]},{""path"":[""abstract""],""terms"":[{""term"":""energy""}]}],""scoreCombinationKind"":""CombinedScore""}";
+
             TestCase[] testCases = new TestCase[]
             {
+                MakeTest(
+                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'))",
+                    expected: combinedScorePlan),
+                MakeTest(
+                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), 3)",
+                    expected: combinedScorePlan),
+                MakeHybridSearchOptimizationTest(
+                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), [2, -1])",
+                    expected: optimizedWeightedCombinedScorePlan),
+                MakeHybridSearchOptimizationTest(
+                    query: "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), [2, -1], 3)",
+                    expected: optimizedWeightedCombinedScorePlan),
+                new TestCase(
+                    query: new SqlQuerySpec(
+                        "SELECT TOP 10 c.text FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.abstract, 'energy'), @weights, @multiplier)",
+                        new SqlParameterCollection
+                        {
+                            new SqlParameter("@weights", new[] { 2, -1 }),
+                            new SqlParameter("@multiplier", 3),
+                        }),
+                    hasLogicalPartitionKey: false,
+                    vectorEmbeddingPolicy: null,
+                    hybridSearchQueryPlanOptimizationDisabled: false,
+                    expectedQueryPlan: optimizedWeightedCombinedScorePlan),
                 MakeTest(
                     query: "SELECT * FROM c ORDER BY c.id",
                     expected: @"{""distinctType"":""None"",""top"":null,""offset"":null,""limit"":null,""orderBy"":[""Ascending""],""orderByExpressions"":[""c.id""],""groupByExpressions"":[],""groupByAliases"":[],""aggregates"":[],""groupByAliasToAggregateType"":{},""rewrittenQuery"":""SELECT c._rid, [{\""item\"": c.id}] AS orderByItems, c AS payload\nFROM c\nWHERE ({documentdb-formattableorderbyquery-filter})\nORDER BY c.id"",""hasSelectValue"":false,""dCountInfo"":null,""hasNonStreamingOrderBy"":false}"),

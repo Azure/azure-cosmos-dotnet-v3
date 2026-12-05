@@ -342,83 +342,58 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
         [TestMethod]
         public async Task CombinedScoreTests()
         {
-            CosmosArray documents = await LoadDocuments();
+            string[] documents =
+            {
+                @"{""id"":""0"",""index"":0,""title"":""target filler filler"",""text"":""target filler filler""}",
+                @"{""id"":""1"",""index"":1,""title"":""target target target"",""text"":""target target target""}",
+                @"{""id"":""2"",""index"":2,""title"":""target target filler"",""text"":""target target filler""}",
+            };
+            const string components = "FullTextScore(c.title, 'target'), FullTextScore(c.text, 'target')";
+            const string query = "SELECT c.index AS Index FROM c WHERE FullTextContains(c.title, 'target') ORDER BY RANK ";
+            List<SanityTestCase> testCases = new List<SanityTestCase>
+            {
+                MakeSanityTest(
+                    query: query + $"COMBINEDSCORE({components})",
+                    expectedIndices: new[] { 1, 2, 0 }),
+                MakeSanityTest(
+                    query: query + $"COMBINEDSCORE({components}, [2, 1])",
+                    expectedIndices: new[] { 1, 2, 0 }),
+                MakeSanityTest(
+                    query: query + $"COMBINEDSCORE({components}, 3)",
+                    expectedIndices: new[] { 1, 2, 0 }),
+                MakeSanityTest(
+                    query: query + $"COMBINEDSCORE({components}, [2, -1], 3)",
+                    expectedIndices: new[] { 1, 2, 0 }),
+                MakeSanityTest(
+                    query: query + $"COMBINEDSCORE({components}, [-2, -1])",
+                    expectedIndices: new[] { 0, 2, 1 }),
+                MakeSanityTest(
+                    query: query + $"COMBINEDSCORE({components}, [0, 1])",
+                    expectedIndices: new[] { 1, 2, 0 }),
+                MakeSanityTest(
+                    query: $"SELECT TOP 2 c.index AS Index FROM c ORDER BY RANK COMBINEDSCORE({components})",
+                    expectedIndices: new[] { 1, 2 }),
+                MakeSanityTest(
+                    query: query + $"COMBINEDSCORE({components}) OFFSET 1 LIMIT 1",
+                    expectedIndices: new[] { 2 }),
+            };
+
             await this.CreateIngestQueryDeleteAsync(
                 connectionModes: ConnectionModes.Direct | ConnectionModes.Gateway,
                 collectionTypes: CollectionTypes.MultiPartition,
-                documents: documents.Select(document => document.ToString()),
+                documents: documents,
                 query: async (container, _) =>
                 {
                     AccountProperties account = await this.Client.ReadAccountAsync();
                     QueryPartitionProvider provider = await this.Client.DocumentClient.QueryPartitionProvider;
-                    provider.Update(new Dictionary<string, object>(account.QueryEngineConfiguration)
+                    foreach (bool disableOptimization in new[] { false, true })
                     {
-                        ["queryEnableFullTextPreviewFeatures"] = true,
-                    });
-
-                    const string title = "FullTextScore(c.title, 'John')";
-                    const string text = "FullTextScore(c.text, 'United States')";
-                    const string projection = "c._rid AS Rid, c.index AS Index, " +
-                        "(FullTextScore(c.title, 'John') ?? -1) AS TitleScore, " +
-                        "(FullTextScore(c.text, 'United States') ?? -1) AS TextScore";
-                    const string filter = " FROM c WHERE (FullTextContains(c.title, 'John') OR " +
-                        "FullTextContains(c.text, 'United States')) AND c.index >= 0 ORDER BY RANK ";
-                    (string Suffix, double TitleWeight, double TextWeight)[] cases =
-                    {
-                        ("", 1, 1),
-                        (", [2, 1]", 2, 1),
-                        (", 3", 1, 1),
-                        (", [2, -1], 3", 2, -1),
-                        (", [0, 1]", 0, 1),
-                        (", @weights, @multiplier", 2, -1),
-                    };
-
-                    foreach (FullTextScoreScope scope in new[] { FullTextScoreScope.Local, FullTextScoreScope.Global })
-                    {
-                        foreach (bool disableOptimization in new[] { false, true })
-                        {
-                            QueryRequestOptions options = new QueryRequestOptions
-                            {
-                                FullTextScoreScope = scope,
-                                IsHybridSearchQueryPlanOptimizationDisabled = disableOptimization,
-                                MaxItemCount = 2,
-                            };
-                            List<CosmosElement> oracle = await RunQueryCombinationsAsync(
-                                container, "SELECT " + projection + filter + title,
-                                options, QueryDrainingMode.HoldState);
-                            Assert.IsTrue(oracle.Count > 2);
-
-                            foreach ((string suffix, double titleWeight, double textWeight) in cases)
-                            {
-                                foreach (bool offsetLimit in new[] { false, true })
-                                {
-                                    QueryDefinition query = new QueryDefinition(
-                                        (offsetLimit ? "SELECT " : "SELECT TOP 5 ") + projection + filter +
-                                        $"COMBINEDSCORE({title}, {text}{suffix})" +
-                                        (offsetLimit ? " OFFSET 1 LIMIT 5" : ""))
-                                        .WithParameter("@weights", new[] { 2, -1 })
-                                        .WithParameter("@multiplier", 3);
-                                    List<CosmosElement> actual = new List<CosmosElement>();
-                                    using FeedIterator<CosmosElement> iterator = container.GetItemQueryIterator<CosmosElement>(query, requestOptions: options);
-                                    while (iterator.HasMoreResults)
-                                    {
-                                        actual.AddRange(await iterator.ReadNextAsync());
-                                    }
-
-                                    double Contribution(double weight, CosmosElement projectedScore)
-                                    {
-                                        double score = Number64.ToDouble(((CosmosNumber)projectedScore).Value);
-                                        return weight == 0 ? 0 : weight * (weight < 0 && score == -1 ? 1.79769e308 : score);
-                                    }
-
-                                    string[] expected = oracle.Cast<CosmosObject>()
-                                        .OrderByDescending(row => Contribution(titleWeight, row["TitleScore"]) + Contribution(textWeight, row["TextScore"]))
-                                        .ThenByDescending(row => Documents.ResourceId.Parse(((CosmosString)row["Rid"]).Value).Document)
-                                        .Skip(offsetLimit ? 1 : 0).Take(5).Select(row => row.ToString()).ToArray();
-                                    CollectionAssert.AreEqual(expected, actual.Select(row => row.ToString()).ToArray());
-                                }
-                            }
-                        }
+                        await RunTests(
+                            container,
+                            testCases,
+                            provider,
+                            new Dictionary<string, object>(account.QueryEngineConfiguration),
+                            isHybridSearchQueryPlanOptimizationDisabled: disableOptimization);
                     }
                 },
                 partitionKey: "/index",
@@ -658,7 +633,8 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
             Container container,
             IEnumerable<SanityTestCase> testCases,
             QueryPartitionProvider provider,
-            IDictionary<string, object> queryEngineConfiguration)
+            IDictionary<string, object> queryEngineConfiguration,
+            bool isHybridSearchQueryPlanOptimizationDisabled = false)
         {
             foreach (FullTextScoreScope fullTextScoreScope in new[]{ FullTextScoreScope.Local, FullTextScoreScope.Global })
             {
@@ -668,6 +644,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     {
                         FullTextScoreScope = fullTextScoreScope,
                         EnableOptimisticDirectExecution = false,
+                        IsHybridSearchQueryPlanOptimizationDisabled = isHybridSearchQueryPlanOptimizationDisabled,
                     };
 
                     if (testCase.PartitionKey.HasValue)
