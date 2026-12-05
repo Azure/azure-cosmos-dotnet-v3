@@ -72,11 +72,14 @@ namespace Microsoft.Azure.Cosmos
                  CancellationToken.None,
                  NoOpTrace.Singleton);
 
-            if (operationType.IsPointOperation())
+            string partitionKey = request.Headers[HttpConstants.HttpHeaders.PartitionKey];
+            bool hasPartitionKey = !string.IsNullOrEmpty(partitionKey);
+            string requestedMin = request.Headers[HttpConstants.HttpHeaders.StartEpk];
+            string requestedMax = request.Headers[HttpConstants.HttpHeaders.EndEpk];
+            bool hasBackendRange = requestedMin != null || requestedMax != null;
+            if (operationType.IsPointOperation() || (hasPartitionKey && !hasBackendRange))
             {
-                string partitionKey = request.Headers.Get(HttpConstants.HttpHeaders.PartitionKey);
-
-                if (string.IsNullOrEmpty(partitionKey))
+                if (!hasPartitionKey)
                 {
                     throw new InternalServerErrorException();
                 }
@@ -87,24 +90,40 @@ namespace Microsoft.Azure.Cosmos
                 {
                     { ThinClientConstants.EffectivePartitionKey, HexStringUtility.HexStringToBytes(epk) }
                 };
+                request.Headers.Remove(HttpConstants.HttpHeaders.PartialPartitionKey);
             }
             else if (request.Headers[ThinClientConstants.ProxyStartEpk] != null)
             {
-                // A sub-partition feed range already carries its own EPK range
-                // headers; it is narrower than the physical partition range and must take precedence.
-                string startEpk = request.Headers[HttpConstants.HttpHeaders.StartEpk] ?? request.Headers[ThinClientConstants.ProxyStartEpk];
-                string endEpk = request.Headers[HttpConstants.HttpHeaders.EndEpk] ?? request.Headers[ThinClientConstants.ProxyEndEpk];
+                string physicalMin = request.Headers[ThinClientConstants.ProxyStartEpk];
+                string physicalMax = request.Headers[ThinClientConstants.ProxyEndEpk];
+                string startEpk = requestedMin ?? physicalMin;
+                string endEpk = requestedMax ?? physicalMax;
+                bool hasPartialPartitionKey = request.Headers[HttpConstants.HttpHeaders.PartialPartitionKey] != null;
 
-                // The proxy and backend consume the binary range, so it must match the range headers.
+                // A PPK fallback may span partitions, but proxy dispatch must stay on this physical leaf.
                 request.Properties = new Dictionary<string, object>
                 {
-                    { WFConstants.BackendHeaders.StartEpkHash, HexStringUtility.HexStringToBytes(startEpk) },
-                    { WFConstants.BackendHeaders.EndEpkHash,   HexStringUtility.HexStringToBytes(endEpk) }
+                    { WFConstants.BackendHeaders.StartEpkHash, HexStringUtility.HexStringToBytes(hasPartialPartitionKey ? physicalMin : startEpk) },
+                    { WFConstants.BackendHeaders.EndEpkHash,   HexStringUtility.HexStringToBytes(hasPartialPartitionKey ? physicalMax : endEpk) }
                 };
 
-                request.Headers.Set(HttpConstants.HttpHeaders.ReadFeedKeyType, RntbdConstants.RntdbReadFeedKeyType.EffectivePartitionKeyRange.ToString());
-                request.Headers.Set(HttpConstants.HttpHeaders.StartEpk, startEpk);
-                request.Headers.Set(HttpConstants.HttpHeaders.EndEpk, endEpk);
+                if (hasBackendRange)
+                {
+                    if (!hasPartitionKey
+                        && !hasPartialPartitionKey
+                        && requestedMin == physicalMin && requestedMax == physicalMax)
+                    {
+                        request.Headers.Remove(HttpConstants.HttpHeaders.ReadFeedKeyType);
+                        request.Headers.Remove(HttpConstants.HttpHeaders.StartEpk);
+                        request.Headers.Remove(HttpConstants.HttpHeaders.EndEpk);
+                    }
+                    else
+                    {
+                        request.Headers.Set(HttpConstants.HttpHeaders.ReadFeedKeyType, RntbdConstants.RntdbReadFeedKeyType.EffectivePartitionKeyRange.ToString());
+                        request.Headers.Set(HttpConstants.HttpHeaders.StartEpk, startEpk);
+                        request.Headers.Set(HttpConstants.HttpHeaders.EndEpk, endEpk);
+                    }
+                }
             }
             request.ResourceId = collection.ResourceId;
             request.Headers.Set(WFConstants.BackendHeaders.CollectionRid, collection.ResourceId);
