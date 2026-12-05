@@ -75,7 +75,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             using (ITrace trace = Trace.GetRootTrace(this.TestContext.TestName, TraceComponent.Unknown, TraceLevel.Info))
             {
                 Mock<IStoreModel> mockStoreModel = new();
-                Mock<CollectionCache> mockCollectioNCache = new(false);
+                Mock<CollectionCache> mockCollectioNCache = new(false, null);
                 Mock<ICosmosAuthorizationTokenProvider> mockTokenProvider = new();
                 NameValueCollectionWrapper headers = new()
                 {
@@ -150,7 +150,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             using (ITrace trace = Trace.GetRootTrace(this.TestContext.TestName, TraceComponent.Unknown, TraceLevel.Info))
             {
                 Mock<IStoreModel> mockStoreModel = new();
-                Mock<CollectionCache> mockCollectioNCache = new(false);
+                Mock<CollectionCache> mockCollectioNCache = new(false, null);
                 Mock<ICosmosAuthorizationTokenProvider> mockTokenProvider = new();
                 NameValueCollectionWrapper headers = new()
                 {
@@ -284,7 +284,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             Stopwatch retryDelayStopwatch = null;
             TimeSpan observedRetryDelay = TimeSpan.Zero;
             Mock<IStoreModel> mockStoreModel = new();
-            Mock<CollectionCache> mockCollectionCache = new(false);
+            Mock<CollectionCache> mockCollectionCache = new(false, null);
             Mock<ICosmosAuthorizationTokenProvider> mockTokenProvider = new();
 
             mockStoreModel
@@ -397,7 +397,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             int throttledRequestCount = RetryOptions.DefaultMaxRetryAttemptsOnThrottledRequests + 1;
             List<string> requestContinuations = new();
             Mock<IStoreModel> mockStoreModel = new();
-            Mock<CollectionCache> mockCollectionCache = new(false);
+            Mock<CollectionCache> mockCollectionCache = new(false, null);
             Mock<ICosmosAuthorizationTokenProvider> mockTokenProvider = new();
 
             mockStoreModel
@@ -526,7 +526,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             int firstRequestAfterThrottleExhaustion = 4 + throttledRequestCount + 1;
             List<string> requestContinuations = new();
             Mock<IStoreModel> mockStoreModel = new();
-            Mock<CollectionCache> mockCollectionCache = new(false);
+            Mock<CollectionCache> mockCollectionCache = new(false, null);
             Mock<ICosmosAuthorizationTokenProvider> mockTokenProvider = new();
 
             mockStoreModel
@@ -691,7 +691,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             using (ITrace trace = Trace.GetRootTrace(this.TestContext.TestName, TraceComponent.Unknown, TraceLevel.Info))
             {
                 Mock<IStoreModel> mockStoreModel = new();
-                Mock<CollectionCache> mockCollectionCache = new(false);
+                Mock<CollectionCache> mockCollectionCache = new(false, null);
                 Mock<ICosmosAuthorizationTokenProvider> mockTokenProvider = new();
                 NameValueCollectionWrapper headers = new()
                 {

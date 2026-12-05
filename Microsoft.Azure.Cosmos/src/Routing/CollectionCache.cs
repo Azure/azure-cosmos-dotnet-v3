@@ -54,13 +54,17 @@ namespace Microsoft.Azure.Cosmos.Common
         /// for a collection, but this handles the situation if customer is using multiple API versions from different applications
         /// </summary>
         protected readonly InternalCache[] cacheByApiList;
+        private readonly ISecondaryIndexMetadataInvalidationTarget secondaryIndexMetadataInvalidationTarget;
 
         protected CollectionCache(
-            bool enableAsyncCacheExceptionNoSharing = true)
+            bool enableAsyncCacheExceptionNoSharing = true,
+            ISecondaryIndexMetadataInvalidationTarget secondaryIndexMetadataInvalidationTarget = null)
         {
             this.cacheByApiList = new InternalCache[2];
             this.cacheByApiList[0] = new InternalCache(enableAsyncCacheExceptionNoSharing); // for API version < 2018-12-31
             this.cacheByApiList[1] = new InternalCache(enableAsyncCacheExceptionNoSharing); // for API version >= 2018-12-31
+            this.secondaryIndexMetadataInvalidationTarget = secondaryIndexMetadataInvalidationTarget
+                ?? NoOpSecondaryIndexMetadataInvalidationTarget.Instance;
         }
 
         /// <summary>
@@ -208,6 +212,14 @@ namespace Microsoft.Azure.Cosmos.Common
             }
         }
 
+        internal void InvalidateSecondaryIndexMetadata(string sourceCollectionRid)
+        {
+            if (sourceCollectionRid != null)
+            {
+                this.secondaryIndexMetadataInvalidationTarget.Invalidate(sourceCollectionRid);
+            }
+        }
+
         protected abstract Task<ContainerProperties> GetByRidAsync(string apiVersion, 
                                 string collectionRid, 
                                 ITrace trace, 
@@ -250,7 +262,8 @@ namespace Microsoft.Azure.Cosmos.Common
             string resourceId,
             ITrace trace,
             IClientSideRequestStatistics clientSideRequestStatistics,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool forceRefresh = false)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -268,7 +281,8 @@ namespace Microsoft.Azure.Cosmos.Common
                              (string currentKey, DateTime currentValue) => currentTime);
                     return collection;
                 },
-                cancellationToken);
+                cancellationToken,
+                forceRefresh);
         }
 
         internal virtual async Task<ContainerProperties> ResolveByNameAsync(
