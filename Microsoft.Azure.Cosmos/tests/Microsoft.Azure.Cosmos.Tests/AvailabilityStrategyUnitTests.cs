@@ -82,6 +82,45 @@
             Assert.IsFalse(strategy.ShouldHedge(transaction, client));
         }
 
+        [DataTestMethod]
+        [DataRow(429, 3200, false)]
+        [DataRow(404, 1002, false)]
+        [DataRow(408, 0, false)]
+        [DataRow(500, 0, false)]
+        [DataRow(404, 0, true)]
+        [DataRow(409, 0, true)]
+        [DataRow(412, 0, true)]
+        [Timeout(10000)]
+        public async Task NonFinalStatus_HedgeWins(int statusCode, int subStatusCode, bool isFinal)
+        {
+            using CosmosClient client = CreateMockClientWithRegions(2);
+            using RequestMessage request = CreateReadRequest();
+            CrossRegionHedgingAvailabilityStrategy strategy = new(
+                threshold: TimeSpan.FromMilliseconds(10),
+                thresholdStep: TimeSpan.FromMilliseconds(10));
+
+            int sends = 0;
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
+            using ResponseMessage response = await strategy.ExecuteAvailabilityStrategyAsync(
+                (outgoingRequest, token) =>
+                {
+                    int attempt = Interlocked.Increment(ref sends);
+                    ResponseMessage result = new(attempt == 1 ? (HttpStatusCode)statusCode : HttpStatusCode.OK);
+                    if (attempt == 1)
+                    {
+                        result.Headers.SubStatusCode = (SubStatusCodes)subStatusCode;
+                    }
+
+                    return Task.FromResult(result);
+                },
+                client,
+                request,
+                timeout.Token);
+
+            Assert.AreEqual(isFinal ? (HttpStatusCode)statusCode : HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual(isFinal ? 1 : 2, sends);
+        }
+
         [TestMethod]
         public async Task RequestMessageCloneTests()
         {
