@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
+- [6150](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6150) Query: Adds `COMBINEDSCORE` support to rank full-text search results by a weighted sum of scores.
 - [6220](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6220) Regions: Applications can use `Regions.NetherlandsNortheast` and `Regions.USNatNorth` when configuring preferred regions.
 - [6191](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6191) Query: Adds `CosmosClientOptions.FullTextStatisticsCacheMaxAge` to opt in to caching the full-text statistics used by Global-scoped hybrid search queries. While the cached document, word, and term counts are younger than the configured age (at least two minutes), queries skip the cross-partition statistics request, reducing latency and request charge. Reused statistics may not reflect recent writes. The cache is disabled by default. `CosmosClientOptions.FullTextStatisticsCacheMaxEntries` (default 256) limits the number of cached counts per client.
 

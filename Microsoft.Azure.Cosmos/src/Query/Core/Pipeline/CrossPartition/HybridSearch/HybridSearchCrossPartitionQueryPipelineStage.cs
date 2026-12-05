@@ -299,6 +299,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)> tryCollateSortedPipelineStageResults = await CollateSortedPipelineStageResultsAsync(
                 this.queryPipelineStages,
                 componentRankingInfos,
+                this.hybridSearchQueryInfo.ScoreCombinationKind ?? ScoreCombinationKind.Rrf,
                 this.maxConcurrency,
                 trace,
                 cancellationToken);
@@ -468,18 +469,18 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
         private static async ValueTask<TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>> CollateSortedPipelineStageResultsAsync(
             IReadOnlyList<IQueryPipelineStage> queryPipelineStages,
             IReadOnlyList<ComponentRankingInfo> componentRankingInfos,
+            ScoreCombinationKind scoreCombinationKind,
             int maxConcurrency,
             ITrace trace,
             CancellationToken cancellationToken)
         {
-            // Sort and coalesce the results on _rid
-            // After sorting, each HybridSearchQueryResult has a fixed index in the list
-            // This index can be used as the key for the ranking array
-            // Now create an array (per dimension) of tuples (score, index) and sort it by score
-            // We can use these sorted arrays to compute ordinal ranks.
-            // Create an array of tuples of (RRF scores, index) for each document using the ranks
-            // Use the ranks array to compute the RRF scores
-            // Sort the array by RRF scores
+            // Sort and coalesce the results on _rid.
+            // After deduplication, each HybridSearchQueryResult has a fixed index in the list.
+            // This index can be used as the key for the ranking array.
+            // For RRF, create an array (per dimension) of tuples (score, index) and sort it by score.
+            // Use these sorted arrays to compute ordinal ranks, then use the ranks to compute RRF scores.
+            // For CombinedScore, compute the direction-adjusted weighted sum directly.
+            // Sort the results by the combined scores, breaking ties by decoded document RID descending.
 
             TryCatch<(List<HybridSearchQueryResult> queryResults, QueryPage emptyPage)> tryGetResults = await PrefetchInParallelAsync(
                 queryPipelineStages,
@@ -504,31 +505,42 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
             CoalesceDuplicateRids(queryResults);
 
-            TryCatch<IReadOnlyList<List<ScoreTuple>>> tryGetComponentScores = RetrieveComponentScores(queryResults, queryPipelineStages.Count);
-            if (tryGetComponentScores.Failed)
+            if (scoreCombinationKind == ScoreCombinationKind.CombinedScore)
             {
-                return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryGetComponentScores.Exception);
+                TryCatch tryComputeScores = ComputeCombinedScores(componentRankingInfos, queryResults);
+                if (tryComputeScores.Failed)
+                {
+                    return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryComputeScores.Exception);
+                }
             }
-
-            IReadOnlyList<List<ScoreTuple>> componentScores = tryGetComponentScores.Result;
-
-            Debug.Assert(
-                componentRankingInfos.Count == componentScores.Count,
-                "The number of component ranking infos should match the number of score components.");
-
-            for (int index = 0; index < componentScores.Count; ++index)
+            else
             {
-                ComponentRankingInfo component = componentRankingInfos[index];
-                componentScores[index].Sort(component.SortOrder == SortOrder.Ascending
-                    ? ScoreTupleComparer.Ascending
-                    : ScoreTupleComparer.Descending);
+                TryCatch<IReadOnlyList<List<ScoreTuple>>> tryGetComponentScores = BuildComponentScoreLists(queryResults, queryPipelineStages.Count);
+                if (tryGetComponentScores.Failed)
+                {
+                    return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryGetComponentScores.Exception);
+                }
+
+                IReadOnlyList<List<ScoreTuple>> componentScores = tryGetComponentScores.Result;
+
+                Debug.Assert(
+                    componentRankingInfos.Count == componentScores.Count,
+                    "The number of component ranking infos should match the number of score components.");
+
+                for (int index = 0; index < componentScores.Count; ++index)
+                {
+                    ComponentRankingInfo component = componentRankingInfos[index];
+                    componentScores[index].Sort(component.SortOrder == SortOrder.Ascending
+                        ? ScoreTupleComparer.Ascending
+                        : ScoreTupleComparer.Descending);
+                }
+
+                int[,] ranks = ComputeRanks(componentScores);
+
+                ComputeRrfScores(ranks, componentRankingInfos, queryResults);
+
+                HybridSearchDebugTraceHelpers.TraceQueryResultsWithRanks(queryResults, ranks);
             }
-
-            int[,] ranks = ComputeRanks(componentScores);
-
-            ComputeRrfScores(ranks, componentRankingInfos, queryResults);
-
-            HybridSearchDebugTraceHelpers.TraceQueryResultsWithRanks(queryResults, ranks);
 
             queryResults.Sort((x, y) =>
             {
@@ -627,7 +639,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             queryResults.RemoveRange(writeIndex + 1, queryResults.Count - writeIndex - 1);
         }
 
-        private static TryCatch<IReadOnlyList<List<ScoreTuple>>> RetrieveComponentScores(IReadOnlyList<HybridSearchQueryResult> queryResults, int componentCount)
+        private static TryCatch<IReadOnlyList<List<ScoreTuple>>> BuildComponentScoreLists(IReadOnlyList<HybridSearchQueryResult> queryResults, int componentCount)
         {
             List<List<ScoreTuple>> componentScores = new List<List<ScoreTuple>>(componentCount);
             for (int componentIndex = 0; componentIndex < componentCount; ++componentIndex)
@@ -687,6 +699,45 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
                 queryResults[index] = queryResults[index].WithScore(rrfScore);
             }
+        }
+
+        private static TryCatch ComputeCombinedScores(
+            IReadOnlyList<ComponentRankingInfo> componentRankingInfos,
+            List<HybridSearchQueryResult> queryResults)
+        {
+            for (int index = 0; index < queryResults.Count; ++index)
+            {
+                CosmosArray componentScores = queryResults[index].ComponentScores;
+                Debug.Assert(
+                    componentRankingInfos.Count == componentScores.Count,
+                    "The number of component ranking infos should match the number of score components.");
+
+                double score = 0;
+                for (int componentIndex = 0; componentIndex < componentRankingInfos.Count; ++componentIndex)
+                {
+                    if (!(componentScores[componentIndex] is CosmosNumber cosmosNumber))
+                    {
+                        return TryCatch.FromException(
+                            new InternalServerErrorException("componentScores must be an array of numbers."));
+                    }
+
+                    ComponentRankingInfo component = componentRankingInfos[componentIndex];
+                    double componentScore = Number64.ToDouble(cosmosNumber.Value);
+                    double adjustedScore = component.SortOrder == SortOrder.Ascending ? -componentScore : componentScore;
+                    score += component.Weight * adjustedScore;
+
+                    // Reject non-finite products or partial sums
+                    if (double.IsNaN(score) || double.IsInfinity(score))
+                    {
+                        return TryCatch.FromException(
+                            new InternalServerErrorException("CombinedScore weighted products and partial sums must be representable as finite doubles."));
+                    }
+                }
+
+                queryResults[index] = queryResults[index].WithScore(score);
+            }
+
+            return TryCatch.FromResult();
         }
 
         private static QueryInfo RewriteOrderByQueryInfo(QueryInfo queryInfo, GlobalFullTextSearchStatistics statistics)
@@ -1125,7 +1176,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                         builder.Append("\t");
                     }
 
-                    builder.Append("RRFScore");
+                    builder.Append("Score");
                     builder.Append("\t");
 
                     builder.Remove(builder.Length - 1, 1); // remove extra tab

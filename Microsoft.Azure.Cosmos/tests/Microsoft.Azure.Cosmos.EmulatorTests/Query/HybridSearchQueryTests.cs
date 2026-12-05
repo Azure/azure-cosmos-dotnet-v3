@@ -164,6 +164,37 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     FROM c
                     ORDER BY RANK RRF(VectorDistance(c.vector, {SampleVector}), FullTextScore(c.title, 'John'), VectorDistance(c.image, {SampleVector}), VectorDistance(c.backup_image, {SampleVector}), FullTextScore(c.text, 'United States'))",
                     new List<int>{ 98, 93, 55, 90, 97, 51, 74, 26, 41, 83 }),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))",
+                    partitionKey: new PartitionKey(2)),
+                MakeSanityTest(@"
+                    SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))
+                    OFFSET 5 LIMIT 10"),
+                MakeSanityTest(@"
+                    SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))
+                    OFFSET 0 LIMIT 11"),
             };
 
             await this.RunTests(testCases);
@@ -260,6 +291,29 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     FROM c
                     ORDER BY RANK RRF(VectorDistance(c.vector, {SampleVector}), FullTextScore(c.title, 'John'), VectorDistance(c.image, {SampleVector}), VectorDistance(c.backup_image, {SampleVector}), FullTextScore(c.text, 'United States'))",
                     new List<int>{ 98, 93, 55, 90, 97, 51, 74, 26, 41, 83 }),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text, FullTextScore(c.title, 'John') as TitleScore, FullTextScore(c.text, 'John') as TextScore, FullTextScore(c.text, 'United States') as UnitedStatesScore
+                    FROM c
+                    WHERE (FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')) AND (FullTextScore(c.title, 'John') > 0 OR FullTextScore(c.text, 'John') > 0 OR FullTextScore(c.text, 'United States') > 0)
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))",
+                    ValidationMode.TextOrTitleOrUnitedStates),
+                MakeSanityTest(@"
+                    SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text, FullTextScore(c.title, 'John') as TitleScore, FullTextScore(c.text, 'John') as TextScore, FullTextScore(c.text, 'United States') as UnitedStatesScore
+                    FROM c
+                    WHERE (FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')) AND (FullTextScore(c.title, 'John') > 0 OR FullTextScore(c.text, 'John') > 0 OR FullTextScore(c.text, 'United States') > 0)
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))",
+                    ValidationMode.TextOrTitleOrUnitedStates),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text, FullTextScore(c.title, 'John') as TitleScore, FullTextScore(c.text, 'John') as TextScore, FullTextScore(c.text, 'United States') as UnitedStatesScore
+                    FROM c
+                    WHERE (FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')) AND (FullTextScore(c.title, 'John') > 0 OR FullTextScore(c.text, 'John') > 0 OR FullTextScore(c.text, 'United States') > 0)
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))
+                    OFFSET 5 LIMIT 10",
+                    ValidationMode.TextOrTitleOrUnitedStates),
+                MakeSanityTest(@"
+                    SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text, FullTextScore(c.title, 'John') as TitleScore, FullTextScore(c.text, 'John') as TextScore, FullTextScore(c.text, 'United States') as UnitedStatesScore
+                    FROM c
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
             };
 
             await this.RunTests(testCases, enableFullTextPreviewFeatures: true);
@@ -299,6 +353,24 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     ORDER BY RANK RRF(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, -1])",
                     new List<int>{ 77, 85, 75, 76, 51, 22, 2, 24, 80, 57, 49, 61, 54 },
                     ValidationMode.TextOrTitleOrUnitedStates),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text, FullTextScore(c.title, 'John') as TitleScore, FullTextScore(c.text, 'John') as TextScore, FullTextScore(c.text, 'United States') as UnitedStatesScore
+                    FROM c
+                    WHERE (FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')) AND (FullTextScore(c.title, 'John') > 0 OR FullTextScore(c.text, 'John') > 0 OR FullTextScore(c.text, 'United States') > 0)
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [10, 10])",
+                    ValidationMode.TextOrTitleOrUnitedStates),
+                MakeSanityTest(@"
+                    SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text, FullTextScore(c.title, 'John') as TitleScore, FullTextScore(c.text, 'John') as TextScore, FullTextScore(c.text, 'United States') as UnitedStatesScore
+                    FROM c
+                    WHERE (FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')) AND (FullTextScore(c.title, 'John') > 0 OR FullTextScore(c.text, 'John') > 0 OR FullTextScore(c.text, 'United States') > 0)
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1], 3)",
+                    ValidationMode.TextOrTitleOrUnitedStates),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text, FullTextScore(c.title, 'John') as TitleScore, FullTextScore(c.text, 'John') as TextScore, FullTextScore(c.text, 'United States') as UnitedStatesScore
+                    FROM c
+                    WHERE (FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')) AND (FullTextScore(c.title, 'John') > 0 OR FullTextScore(c.text, 'John') > 0 OR FullTextScore(c.text, 'United States') > 0)
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, -1])",
+                    ValidationMode.TextOrTitleOrUnitedStates),
             };
 
             await this.RunTests(testCases, enableFullTextPreviewFeatures: true);
@@ -334,6 +406,41 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
                     ORDER BY RANK RRF(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, -1])",
                     new List<int>{ 77, 85, 75, 76, 51, 22, 2, 24, 80, 57, 49, 61, 54 }),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [1, 1])"),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [10, 10])"),
+                MakeSanityTest(@"
+                    SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [0.1, 0.1])"),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, -1])"),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1])"),
+                MakeSanityTest(@"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), 3)"),
+                MakeSanityTest(@"
+                    SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1], 3)"),
             };
 
             await this.RunTests(testCases);
@@ -363,25 +470,25 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
         }
 
         [TestMethod]
-        public async Task HybridSearchRrfTiesAreBrokenByRid()
+        public async Task HybridSearchTiesAreBrokenByRid()
         {
             IEnumerable<string> documents = new[]
             {
-                @"{ ""id"": ""left"", ""index"": 0, ""vector"": [0, 0] }",
-                @"{ ""id"": ""right"", ""index"": 1, ""vector"": [10, 0] }",
+                @"{ ""id"": ""left"", ""index"": 0, ""text"": ""tie"", ""vector"": [0, 0] }",
+                @"{ ""id"": ""right"", ""index"": 1, ""text"": ""tie"", ""vector"": [10, 0] }",
             };
 
             await this.CreateIngestQueryDeleteAsync(
                 connectionModes: ConnectionModes.Direct,
                 collectionTypes: CollectionTypes.MultiPartition,
                 documents: documents,
-                query: ValidateRrfRidTieBreak,
+                query: ValidateRidTieBreak,
                 partitionKey: "/index",
                 indexingPolicy: OrdinalRrfIndexingPolicy,
                 vectorEmbeddingPolicy: OrdinalRrfEmbeddingPolicy);
         }
 
-        private static async Task ValidateRrfRidTieBreak(
+        private static async Task ValidateRidTieBreak(
             Container container,
             IReadOnlyList<CosmosObject> _)
         {
@@ -423,6 +530,20 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 expectedRids,
                 tiedComponentResults.Select(document => document.Rid).ToArray(),
                 "Documents with tied component scores were not ranked by decoded document RID descending.");
+
+            // Both documents have identical text, so their combined scores are equal.
+            const string tiedCombinedScoreQuery = @"
+                SELECT c._rid AS Rid
+                FROM c
+                ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'tie'), FullTextScore(c.text, 'tie'))";
+            IReadOnlyList<RidDocument> tiedCombinedScoreResults = await QueryWithoutContinuationTokensAsync<RidDocument>(
+                container,
+                tiedCombinedScoreQuery);
+
+            CollectionAssert.AreEqual(
+                expectedRids,
+                tiedCombinedScoreResults.Select(document => document.Rid).ToArray(),
+                "Documents with equal combined scores were not ordered by decoded document RID descending.");
         }
 
         private static async Task ValidateRrfOrdinalRanking(
@@ -601,7 +722,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                         provider.Update(referenceConfiguration);
                         try
                         {
-                            expectedScores = await ComputeExpectedRrfScoresAsync(container, queryInfo, testCase.Query, testRequestOptions);
+                            expectedScores = await ComputeExpectedScoresAsync(container, queryInfo, testCase.Query, testRequestOptions);
                         }
                         finally
                         {
@@ -629,7 +750,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
 
                     if (expectedScores != null)
                     {
-                        ValidateRrfOrdering(testCase.Query, expectedScores, actual.ToArray());
+                        ValidateExpectedOrdering(testCase.Query, expectedScores, actual.ToArray());
                         continue;
                     }
 
@@ -667,16 +788,26 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 geospatialType: GeospatialType.Geography).Result.HybridSearchQueryInfo;
         }
 
-        private static async Task<Dictionary<int, double>> ComputeExpectedRrfScoresAsync(
+        private static async Task<Dictionary<int, double>> ComputeExpectedScoresAsync(
             Container container,
             HybridSearchQueryInfo hybridSearchQueryInfo,
             string queryText,
             QueryRequestOptions requestOptions)
         {
             SqlQuery query = SqlQueryParser.Parse(queryText);
-            SqlFunctionCallScalarExpression rrf = (SqlFunctionCallScalarExpression)query.OrderByClause.OrderByItems.Single().Expression;
-            SqlArrayCreateScalarExpression weights = rrf.Arguments.Last() as SqlArrayCreateScalarExpression;
-            int componentCount = rrf.Arguments.Length - (weights == null ? 0 : 1);
+            SqlFunctionCallScalarExpression rankFunction = (SqlFunctionCallScalarExpression)query.OrderByClause.OrderByItems.Single().Expression;
+            bool isCombinedScore = rankFunction.Name.Value == "COMBINEDSCORE";
+            Assert.AreEqual(isCombinedScore, hybridSearchQueryInfo.ScoreCombinationKind == ScoreCombinationKind.CombinedScore);
+
+            // A trailing numeric COMBINEDSCORE argument is the candidate multiplier, not a component or weight.
+            int argumentCount = rankFunction.Arguments.Length;
+            if (isCombinedScore && rankFunction.Arguments.Last() is SqlLiteralScalarExpression)
+            {
+                argumentCount--;
+            }
+
+            SqlArrayCreateScalarExpression weights = rankFunction.Arguments[argumentCount - 1] as SqlArrayCreateScalarExpression;
+            int componentCount = argumentCount - (weights == null ? 0 : 1);
             Assert.AreEqual(componentCount, hybridSearchQueryInfo.ComponentQueryInfos.Count);
             bool useDefaultComponentWeight = hybridSearchQueryInfo.ComponentWeights == null || hybridSearchQueryInfo.ComponentWeights.Count == 0;
             Assert.AreEqual(useDefaultComponentWeight, weights == null);
@@ -684,13 +815,14 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
             HashSet<int> expectedIndices = null;
             for (int componentIndex = 0; componentIndex < componentCount; componentIndex++)
             {
-                SqlFunctionCallScalarExpression component = (SqlFunctionCallScalarExpression)rrf.Arguments[componentIndex];
+                SqlFunctionCallScalarExpression component = (SqlFunctionCallScalarExpression)rankFunction.Arguments[componentIndex];
                 QueryInfo componentQueryInfo = hybridSearchQueryInfo.ComponentQueryInfos[componentIndex];
                 SortOrder sortOrder = componentQueryInfo.HasOrderBy ? componentQueryInfo.OrderBy[0] : SortOrder.Descending;
+                double queryWeight = 1;
                 double scoreSign = 1;
                 if (weights != null)
                 {
-                    double queryWeight = ReadNumericLiteral(weights.Items[componentIndex]);
+                    queryWeight = ReadNumericLiteral(weights.Items[componentIndex]);
                     Assert.AreEqual(Math.Abs(queryWeight), hybridSearchQueryInfo.ComponentWeights[componentIndex]);
                     if (queryWeight < 0)
                     {
@@ -729,12 +861,25 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     CollectionAssert.AreEquivalent(expectedIndices.ToArray(), indices.ToArray(), "Components must rank the same eligible documents.");
                 }
 
+                double weight = useDefaultComponentWeight ? 1 : hybridSearchQueryInfo.ComponentWeights[componentIndex];
+                if (isCombinedScore)
+                {
+                    foreach (ComponentScoreDocument document in documents)
+                    {
+                        // The component query projects the raw score; missing scores use the sentinel for the component's direction.
+                        double rawScore = document.Score ?? (queryWeight < 0 ? UndefinedComponentScore : -1);
+                        scores.TryGetValue(document.Index, out double score);
+                        scores[document.Index] = score + (weight * (queryWeight < 0 ? -rawScore : rawScore));
+                    }
+
+                    continue;
+                }
+
                 double ComponentScore(ComponentScoreDocument document) => scoreSign * (document.Score ?? UndefinedComponentScore);
                 ulong DocumentRid(ComponentScoreDocument document) => Documents.ResourceId.Parse(document.Rid).Document;
                 IOrderedEnumerable<ComponentScoreDocument> ordered = sortOrder == SortOrder.Ascending
                     ? documents.OrderBy(ComponentScore).ThenBy(DocumentRid)
                     : documents.OrderByDescending(ComponentScore).ThenByDescending(DocumentRid);
-                double weight = useDefaultComponentWeight ? 1 : hybridSearchQueryInfo.ComponentWeights[componentIndex];
                 int rank = 1;
                 // Ordinal ranking assigns consecutive ranks, with component ties ordered by document RID.
                 foreach (ComponentScoreDocument document in ordered)
@@ -748,7 +893,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
             return scores;
         }
 
-        private static void ValidateRrfOrdering(
+        private static void ValidateExpectedOrdering(
             string queryText,
             IReadOnlyDictionary<int, double> scores,
             IReadOnlyList<int> actual)
@@ -773,7 +918,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
             CollectionAssert.AreEqual(
                 expected.ToArray(),
                 actual.Select(index => scores[index]).ToArray(),
-                $"Hybrid results must follow the independently computed ordinal scores. Query: {queryText}");
+                $"Hybrid results must follow the independently computed scores. Query: {queryText}");
         }
 
         private static double ReadNumericLiteral(SqlScalarExpression expression)
@@ -825,6 +970,15 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
 
         private static SanityTestCase MakeSanityTest(
             string query,
+            ValidationMode validationMode = ValidationMode.None,
+            PartitionKey? partitionKey = null)
+        {
+            // Results are validated only against the independently computed scores.
+            return MakeSanityTest(query, Array.Empty<IReadOnlyList<int>>(), validationMode, partitionKey);
+        }
+
+        private static SanityTestCase MakeSanityTest(
+            string query,
             IReadOnlyList<int> expectedIndices,
             ValidationMode validationMode = ValidationMode.None,
             PartitionKey? partitionKey = null)
@@ -845,7 +999,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 ValidationMode = validationMode,
                 PartitionKey = partitionKey,
                 ComputeExpectedOrdering = SqlQueryParser.Parse(query).OrderByClause.OrderByItems.Single().Expression
-                    is SqlFunctionCallScalarExpression function && function.Name.Value == "RRF",
+                    is SqlFunctionCallScalarExpression function && (function.Name.Value == "RRF" || function.Name.Value == "COMBINEDSCORE"),
             };
         }
 

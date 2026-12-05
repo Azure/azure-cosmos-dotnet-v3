@@ -1274,7 +1274,183 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             }
         }
 
-        private static async Task RunHybridSearchTest(HybridSearchTest testCase)
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task CombinedScorePipelineTests(bool skipOrderByRewrite)
+        {
+            foreach (FullTextScoreScope scope in new[] { FullTextScoreScope.Local, FullTextScoreScope.Global })
+            {
+                foreach (double[] weights in new[] { null, new[] { 2.0, 1.0 }, new[] { -2.0, -1.0 } })
+                {
+                    HybridSearchTest test = skipOrderByRewrite
+                        ? MakeHybridSearchSkipOrderByRewriteTest(
+                            leafPageCount: 3,
+                            backendPageSize: 4,
+                            pageSize: 2,
+                            requiresGlobalStatistics: true,
+                            skip: 2,
+                            take: 5,
+                            weights: weights,
+                            fullTextScoreScope: scope,
+                            targetRangeCount: 2)
+                        : MakeHybridSearchTest(
+                            leafPageCount: 3,
+                            backendPageSize: 4,
+                            pageSize: 2,
+                            requiresGlobalStatistics: true,
+                            skip: 2,
+                            take: 5,
+                            weights: weights,
+                            fullTextScoreScope: scope,
+                            targetRangeCount: 2);
+                    await RunHybridSearchTest(test, ScoreCombinationKind.CombinedScore);
+                }
+            }
+
+            foreach (int leafPageCount in new[] { 0, 1 })
+            {
+                await RunHybridSearchTest(
+                    MakeHybridSearchTest(
+                        leafPageCount: leafPageCount,
+                        backendPageSize: 1,
+                        requiresGlobalStatistics: true,
+                        skip: null,
+                        take: 10,
+                        weights: null,
+                        pageSize: 1,
+                        returnEmptyGlobalStatistics: leafPageCount == 0,
+                        skipOrderByRewrite: skipOrderByRewrite,
+                        targetRangeCount: 1),
+                    ScoreCombinationKind.CombinedScore);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task CombinedScoreRankingTests(bool skipOrderByRewrite)
+        {
+            IReadOnlyList<FeedRangeEpk> ranges = new[] { FeedRangeEpk.FullRange };
+            (double[][] Scores, double[] Weights, int[] Expected)[] cases =
+            {
+                (new[] { new[] { 100.0, 0.0 }, new[] { 2.0, 3.0 }, new[] { 1.0, 2.0 } }, null, new[] { 0, 1, 2 }),
+                (new[] { new[] { 3.0, 10.0 }, new[] { 2.0, 1.0 } }, new[] { 2.0, -1.0 }, new[] { 1, 0 }),
+                (new[] { new[] { 3.0, 10.0 }, new[] { 2.0, 1.0 } }, new[] { 1.0, 0.0 }, new[] { 0, 1 }),
+                (new[] { new[] { 3.0, 10.0 }, new[] { 2.0, 1.0 } }, new[] { 0.0, 0.0 }, new[] { 1, 0 }),
+                (new[] { new[] { 3.0, 1.79769e308 }, new[] { 2.0, 1.0 } }, new[] { 1.0, -1.0 }, new[] { 1, 0 }),
+                (new[] { new[] { 1e308, -1e308 }, new[] { 1.0, 0.0 } }, null, new[] { 1, 0 }),
+                (new[] { new[] { double.MaxValue / 2, double.MaxValue / 2 }, new[] { 1.0, 1.0 } }, null, new[] { 0, 1 }),
+                (new[] { new[] { 4.0, 4.0 }, new[] { 3.0, 3.0 } }, new[] { 1.0, 2.0 }, new[] { 0, 1 }),
+                (new[] { new[] { 5.0, 1.0 }, new[] { 4.0, 2.0 }, new[] { 3.0, 3.0 },
+                    new[] { 2.0, 4.0 }, new[] { 1.0, 5.0 } }, null, new[] { 4, 3, 2, 1, 0 }),
+            };
+
+            foreach ((double[][] scores, double[] weights, int[] expected) in cases)
+            {
+                MockDocumentContainer container = MockDocumentContainer.CreateHybridSearchContainer(
+                    ranges,
+                    new[] { PartitionedFeedMode.NonStreamingReversed, PartitionedFeedMode.NonStreamingReversed },
+                    leafPageCount: 1,
+                    backendPageSize: scores.Length,
+                    returnEmptyGlobalStatistics: false,
+                    skipOrderByRewrite: skipOrderByRewrite,
+                    calculateScores: (_, index) => scores[index]
+                        .Select((score, component) => skipOrderByRewrite && weights != null && weights[component] < 0 ? -score : score)
+                        .ToArray());
+
+                (IReadOnlyList<CosmosElement> results, double charge) = await CreateAndRunHybridSearchQueryPipelineStage(
+                    documentContainer: container,
+                    targetRanges: ranges,
+                    allRanges: ranges,
+                    requiresGlobalStatistics: false,
+                    pageSize: 1,
+                    skip: null,
+                    take: null,
+                    weights: weights?.ToArray(),
+                    skipOrderByRewrite: skipOrderByRewrite,
+                    fullTextScoreScope: FullTextScoreScope.Local,
+                    scoreCombinationKind: ScoreCombinationKind.CombinedScore);
+
+                CollectionAssert.AreEqual(
+                    expected,
+                    results.Select(result => (int)Number64.ToLong(((CosmosNumber)((CosmosObject)result)[Index]).Value)).ToArray());
+                Assert.AreEqual(container.TotalRequestCharge, charge);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task CombinedScoreNonFiniteArithmeticFails(bool skipOrderByRewrite)
+        {
+            IReadOnlyList<FeedRangeEpk> ranges = new[] { FeedRangeEpk.FullRange };
+            (double[] Scores, double[] Weights)[] cases =
+            {
+                (new[] { 1.79769e308, 1.0 }, new[] { 2.0, 1.0 }),
+                (new[] { 1.79769e308, 1.0 }, new[] { -2.0, 1.0 }),
+                (new[] { 1e308, 1e308 }, new[] { 1.0, 1.0 }),
+                (new[] { 1e308, 1e308 }, new[] { -1.0, -1.0 }),
+                (new[] { 1.79769e308, 1.79769e308 }, new[] { 2.0, -2.0 }),
+                (new[] { double.PositiveInfinity, 1.0 }, new[] { 1.0, 1.0 }),
+                (new[] { double.NaN, 1.0 }, new[] { 1.0, 1.0 }),
+            };
+
+            foreach ((double[] scores, double[] weights) in cases)
+            {
+                MockDocumentContainer container = MockDocumentContainer.CreateHybridSearchContainer(
+                    ranges,
+                    new[] { PartitionedFeedMode.NonStreamingReversed, PartitionedFeedMode.NonStreamingReversed },
+                    leafPageCount: 1,
+                    backendPageSize: 1,
+                    returnEmptyGlobalStatistics: false,
+                    skipOrderByRewrite: skipOrderByRewrite,
+                    calculateScores: (_, __) => scores
+                        .Select((score, component) => skipOrderByRewrite && weights[component] < 0 ? -score : score)
+                        .ToArray());
+                HybridSearchQueryInfo queryInfo = skipOrderByRewrite
+                    ? Create2ItemHybridSearchSkipOrderByRewriteQueryInfo(
+                        requiresGlobalStatistics: false,
+                        skip: null,
+                        take: null,
+                        weights: weights.ToArray())
+                    : Create2ItemHybridSearchQueryInfo(
+                        requiresGlobalStatistics: false,
+                        skip: null,
+                        take: null,
+                        weights: weights.ToArray());
+                queryInfo.ScoreCombinationKind = ScoreCombinationKind.CombinedScore;
+
+                TryCatch<IQueryPipelineStage> tryCreatePipeline = PipelineFactory.MonadicCreate(
+                    documentContainer: container,
+                    sqlQuerySpec: Create2ItemSqlQuerySpec(),
+                    targetRanges: ranges,
+                    partitionKey: null,
+                    queryInfo: null,
+                    hybridSearchQueryInfo: queryInfo,
+                    maxItemCount: 1,
+                    containerQueryProperties: new ContainerQueryProperties(),
+                    allRanges: ranges,
+                    isContinuationExpected: true,
+                    maxConcurrency: MaxConcurrency,
+                    fullTextScoreScope: FullTextScoreScope.Local,
+                    requestContinuationToken: null,
+                    statisticsCacheFactory: HybridSearchStatisticsCacheFactory.Create(null, 0));
+                Assert.IsTrue(tryCreatePipeline.Succeeded);
+                await using IQueryPipelineStage stage = tryCreatePipeline.Result;
+                Assert.IsTrue(await stage.MoveNextAsync(NoOpTrace.Singleton, default));
+                Assert.IsTrue(stage.Current.Failed, "Unrepresentable scores must not produce a successful page.");
+                Assert.IsTrue(ExceptionToCosmosException.TryCreateFromException(
+                    stage.Current.Exception,
+                    NoOpTrace.Singleton,
+                    out CosmosException exception));
+                Assert.AreEqual(System.Net.HttpStatusCode.InternalServerError, exception.StatusCode);
+                StringAssert.Contains(exception.Message, "finite doubles");
+                Assert.IsFalse(await stage.MoveNextAsync(NoOpTrace.Singleton, default));
+            }
+        }
+
+        private static async Task RunHybridSearchTest(HybridSearchTest testCase, ScoreCombinationKind? scoreCombinationKind = null)
         {
             IReadOnlyList<FeedRangeEpk> allRanges = new List<FeedRangeEpk>
             {
@@ -1372,7 +1548,8 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 take: (uint?)testCase.Take,
                 weights: testCase.Weights,
                 skipOrderByRewrite: testCase.SkipOrderByRewrite,
-                fullTextScoreScope: testCase.FullTextScoreScope);
+                fullTextScoreScope: testCase.FullTextScoreScope,
+                scoreCombinationKind: scoreCombinationKind);
 
             Assert.AreEqual(expectedIndices.Count(), results.Count);
 
@@ -1481,11 +1658,14 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             uint? take,
             double[] weights,
             bool skipOrderByRewrite,
-            FullTextScoreScope fullTextScoreScope)
+            FullTextScoreScope fullTextScoreScope,
+            ScoreCombinationKind? scoreCombinationKind = null)
         {
             HybridSearchQueryInfo hybridSearchQueryInfo = skipOrderByRewrite ?
                 Create2ItemHybridSearchSkipOrderByRewriteQueryInfo(requiresGlobalStatistics, skip, take, weights) :
                 Create2ItemHybridSearchQueryInfo(requiresGlobalStatistics, skip, take, weights);
+
+            hybridSearchQueryInfo.ScoreCombinationKind = scoreCombinationKind;
 
             TryCatch<IQueryPipelineStage> tryCreatePipeline = PipelineFactory.MonadicCreate(
                 documentContainer,
