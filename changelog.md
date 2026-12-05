@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Breaking Changes
 
+- [6222](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6222) LINQ: Fixes `Nullable<T>.HasValue` returning true for properties stored as `null`. Such documents no longer match `HasValue`, now match `!HasValue`, and project `false`. Missing properties and values are unchanged. See [#4864](https://github.com/Azure/azure-cosmos-dotnet-v3/issues/4864).
+
 #### Bugs Fixed
 
 - [6230](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6230) Direct mode: When refreshing replica addresses still finds no primary for a write, the SDK stops retrying in that region. It can then retry in another eligible write region or return HTTP 503 with substatus 21015 (primary not found).
