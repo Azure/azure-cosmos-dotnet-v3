@@ -2732,6 +2732,86 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         }
 
         [TestMethod]
+        [DataRow(false, DisplayName = "Direct mode")]
+        [DataRow(true, DisplayName = "Gateway mode")]
+        public async Task ContainerRecreate_OtherClient_StaleClientRecovers(bool useGateway)
+        {
+            string containerId = "recreate" + Guid.NewGuid().ToString("N");
+            ContainerResponse originalResponse = await this.database.CreateContainerAsync(
+                new ContainerProperties(containerId, "/pk"));
+            string originalRid = originalResponse.Resource.ResourceId;
+
+            using CosmosClient staleClient = TestCommon.CreateCosmosClient(useGateway);
+            using CosmosClient otherClient = TestCommon.CreateCosmosClient(useGateway);
+            Container staleContainer = staleClient.GetContainer(this.database.Id, containerId);
+            Container otherContainer = otherClient.GetContainer(this.database.Id, containerId);
+
+            // Client A caches the original container (RID r1).
+            ToDoActivity warmup = ToDoActivity.CreateRandomToDoActivity();
+            await staleContainer.CreateItemAsync(warmup, new Cosmos.PartitionKey(warmup.pk));
+            string resourceAddress = $"dbs/{this.database.Id}/colls/{containerId}";
+            Assert.AreEqual(originalRid, await ResolveCachedCollectionRidAsync(staleClient, resourceAddress));
+
+            // Client B deletes and recreates the container with the same name (RID r2) and writes an item.
+            await otherContainer.DeleteContainerAsync();
+            ContainerResponse recreatedResponse = await otherClient.GetDatabase(this.database.Id).CreateContainerAsync(
+                new ContainerProperties(containerId, "/pk"));
+            string recreatedRid = recreatedResponse.Resource.ResourceId;
+            Assert.AreNotEqual(originalRid, recreatedRid);
+
+            ToDoActivity item = ToDoActivity.CreateRandomToDoActivity();
+            await recreatedResponse.Container.CreateItemAsync(item, new Cosmos.PartitionKey(item.pk));
+
+            // Client A still holds r1 and must recover on both point reads and queries.
+            ItemResponse<ToDoActivity> readResponse = await staleContainer.ReadItemAsync<ToDoActivity>(item.id, new Cosmos.PartitionKey(item.pk));
+            Assert.AreEqual(HttpStatusCode.OK, readResponse.StatusCode);
+            Assert.AreEqual(item.id, readResponse.Resource.id);
+
+            List<ToDoActivity> queried = new List<ToDoActivity>();
+            try
+            {
+                await QueryRecreatedContainerAsync();
+            }
+            catch (CosmosException ex) when (useGateway
+                && ex.StatusCode == HttpStatusCode.NotFound
+                && ex.Message.Contains("failed due to stale cache", StringComparison.Ordinal))
+            {
+                // Query discovery invalidates the old RID on this 404; only a new iterator can use the refreshed cache.
+                Assert.AreEqual(0, queried.Count, "Stale-cache discovery must fail before returning any items.");
+                Console.WriteLine($"Retrying query after expected stale-cache invalidation: {ex.Message}");
+                await QueryRecreatedContainerAsync();
+            }
+
+            Assert.AreEqual(1, queried.Count);
+            Assert.AreEqual(item.id, queried[0].id);
+
+            Assert.AreEqual(recreatedRid, await ResolveCachedCollectionRidAsync(staleClient, resourceAddress));
+
+            async Task QueryRecreatedContainerAsync()
+            {
+                using FeedIterator<ToDoActivity> iterator = staleContainer.GetItemQueryIterator<ToDoActivity>(
+                    new QueryDefinition("SELECT * FROM c WHERE c.id = @id").WithParameter("@id", item.id));
+                while (iterator.HasMoreResults)
+                {
+                    queried.AddRange(await iterator.ReadNextAsync());
+                }
+            }
+
+            static async Task<string> ResolveCachedCollectionRidAsync(CosmosClient client, string address)
+            {
+                ClientCollectionCache collectionCache = await client.DocumentClient.GetCollectionCacheAsync(NoOpTrace.Singleton);
+                ContainerProperties properties = await collectionCache.ResolveByNameAsync(
+                    HttpConstants.Versions.CurrentVersion,
+                    address,
+                    forceRefesh: false,
+                    NoOpTrace.Singleton,
+                    clientSideRequestStatistics: null,
+                    CancellationToken.None);
+                return properties.ResourceId;
+            }
+        }
+
+        [TestMethod]
         public async Task BatchPatchConditionTest()
         {
             ToDoActivity testItem = ToDoActivity.CreateRandomToDoActivity();

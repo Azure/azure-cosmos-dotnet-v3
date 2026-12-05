@@ -26,6 +26,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         private CosmosClient cosmosClient;
         private Cosmos.Database database;
         private Container container;
+        private Cosmos.ConsistencyLevel accountDefaultConsistency;
 
         [TestInitialize]
         public async Task TestInitialize()
@@ -43,6 +44,9 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                     ConnectionMode = ConnectionMode.Direct,
                     ConsistencyLevel = Cosmos.ConsistencyLevel.Strong
                 });
+
+            AccountProperties accountProperties = await this.cosmosClient.ReadAccountAsync();
+            this.accountDefaultConsistency = accountProperties.Consistency.DefaultConsistencyLevel;
 
             string uniqueDbName = "BarrierTestDb_" + Guid.NewGuid().ToString();
             this.database = await this.cosmosClient.CreateDatabaseIfNotExistsAsync(uniqueDbName);
@@ -174,7 +178,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 }
                 else
                 {
-                    Assert.Inconclusive("Barrier requests were not triggered. This test requires a multi-region Strong consistency account.");
+                    this.FailOrInconclusiveWhenBarrierNotTriggered();
                 }
             }
         }
@@ -274,7 +278,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                     }
                     else
                     {
-                        Assert.Inconclusive("Barrier requests were not triggered. This test requires a multi-region Strong consistency account.");
+                        this.FailOrInconclusiveWhenBarrierNotTriggered();
                     }
                 }
             }
@@ -512,9 +516,22 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 }
                 else
                 {
-                    Assert.Inconclusive("Barrier requests were not triggered. This test requires a multi-region Strong consistency account.");
+                    this.FailOrInconclusiveWhenBarrierNotTriggered();
                 }
             }
+        }
+
+        // The interceptors fake NumberOfReadRegions and GlobalCommittedLSN, so barriers only require Direct mode on an
+        // account whose default consistency is Strong. On such an account a missing barrier is a regression, not an
+        // environment limitation.
+        private void FailOrInconclusiveWhenBarrierNotTriggered()
+        {
+            if (this.accountDefaultConsistency == Cosmos.ConsistencyLevel.Strong)
+            {
+                Assert.Fail("Barrier requests were not triggered although the account default consistency is Strong and the client uses Direct mode.");
+            }
+
+            Assert.Inconclusive($"Barrier requests were not triggered. This test requires an account whose default consistency is Strong; the account default is {this.accountDefaultConsistency}.");
         }
     }
 }
