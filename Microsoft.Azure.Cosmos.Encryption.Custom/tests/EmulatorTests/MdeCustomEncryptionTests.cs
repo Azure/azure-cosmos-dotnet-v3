@@ -2505,7 +2505,7 @@ cancellationToken) =>
 
         private static CosmosDataEncryptionKeyProvider CreateCacheTestProvider(CosmosClient testClient, IDistributedCache cache, string keyPrefix)
         {
-            CosmosDataEncryptionKeyProvider provider = new CosmosDataEncryptionKeyProvider(
+            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(
                 new TestEncryptionKeyStoreProvider(),
                 new DekCacheOptions
                 {
