@@ -145,9 +145,14 @@ namespace Microsoft.Azure.Cosmos
         public static readonly string BypassQueryParsing = "AZURE_COSMOS_BYPASS_QUERY_PARSING";
 
         /// <summary>
-        /// Opts Linux clients into local native query planning. Default: false.
+        /// Legacy Linux-only opt-in for local native query planning.
         /// </summary>
-        public static readonly string UseQueryInterop = "AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX";
+        public static readonly string UseLinuxQueryPlanInterop = "AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX";
+
+        /// <summary>
+        /// Opts supported clients into local native query planning. Default: false.
+        /// </summary>
+        public static readonly string UseQueryPlanInterop = "AZURE_COSMOS_USE_QUERY_PLAN_INTEROP";
 
         /// <summary>
         /// A read-only string containing the environment variable name for disabling length aware range comparator.
@@ -578,16 +583,50 @@ namespace Microsoft.Azure.Cosmos
         }
 
         /// <summary>
-        /// Gets the boolean value indicating whether Linux clients opted into local native query planning.
-        /// Default: false
+        /// Gets the Linux native query planning opt-in, falling back to the legacy Linux flag.
         /// </summary>
         /// <returns>A boolean flag indicating if local native query planning is enabled on Linux.</returns>
-        public static bool IsQueryInteropEnabled()
+        public static bool IsLinuxQueryPlanInteropEnabled()
         {
+            string value = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
+            if (!string.IsNullOrEmpty(value))
+            {
+                return ConfigurationManager.ParseQueryPlanInteropOptIn(value);
+            }
+
             return ConfigurationManager
                     .GetEnvironmentVariable(
-                        variable: ConfigurationManager.UseQueryInterop,
+                        variable: ConfigurationManager.UseLinuxQueryPlanInterop,
                         defaultValue: false);
+        }
+
+        /// <summary>
+        /// Gets the opt-in for local native query planning.
+        /// Default: false
+        /// </summary>
+        /// <returns>A boolean flag indicating if local native query planning is enabled.</returns>
+        public static bool IsQueryPlanInteropEnabled()
+        {
+            return ConfigurationManager.ParseQueryPlanInteropOptIn(
+                Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop));
+        }
+
+        private static bool ParseQueryPlanInteropOptIn(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return false;
+            }
+
+            if (bool.TryParse(value, out bool enabled))
+            {
+                return enabled;
+            }
+
+            DefaultTrace.TraceWarning(
+                "Invalid Boolean value for {0}. Native query planning remains disabled.",
+                ConfigurationManager.UseQueryPlanInterop);
+            return false;
         }
 
         /// <summary>
