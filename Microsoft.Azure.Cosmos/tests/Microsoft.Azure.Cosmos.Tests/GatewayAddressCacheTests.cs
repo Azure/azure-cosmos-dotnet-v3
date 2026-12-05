@@ -72,6 +72,62 @@ namespace Microsoft.Azure.Cosmos
         [DataTestMethod]
         [DataRow(4)]
         [DataRow(3)]
+        public async Task SuboptimalPartition_TriggersSingleRefresh_Deterministic(int replicaSetSize)
+        {
+            this.ConfigureReplicationPolicy(replicaSetSize);
+            using FakeMessageHandler handler = new FakeMessageHandler(replicaSetSize, blockSecondRequest: true);
+            using HttpClient httpClient = new HttpClient(handler);
+            using GatewayAddressCache cache = new GatewayAddressCache(
+                new Uri(DatabaseAccountApiEndpoint), Documents.Client.Protocol.Tcp,
+                this.mockTokenProvider.Object, this.mockServiceConfigReader.Object,
+                MockCosmosUtil.CreateCosmosHttpClient(() => httpClient),
+                openConnectionsHandler: null, Mock.Of<IConnectionStateListener>(),
+                suboptimalPartitionForceRefreshIntervalInSeconds: 1);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Invalid, ResourceType.Address, AuthorizationTokenType.Invalid);
+
+            PartitionAddressInformation initial = await cache.TryGetAddressesAsync(
+                request, this.testPartitionKeyRangeIdentity, this.serviceIdentity, false, CancellationToken.None);
+            Assert.AreEqual(replicaSetSize - 1, initial.AllAddresses.Count());
+            Assert.AreEqual(1, handler.RequestCount);
+            await Task.Delay(TimeSpan.FromMilliseconds(1100));
+
+            Task<PartitionAddressInformation> refresh = cache.TryGetAddressesAsync(
+                request, this.testPartitionKeyRangeIdentity, this.serviceIdentity, false, CancellationToken.None);
+            try
+            {
+                await handler.SecondRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsFalse(refresh.IsCompleted, "The refresh must remain in flight during concurrent lookups.");
+
+                Task<PartitionAddressInformation>[] resolutions = Enumerable.Range(0, 9)
+                    .Select(_ => cache.TryGetAddressesAsync(
+                        request, this.testPartitionKeyRangeIdentity, this.serviceIdentity, false, CancellationToken.None))
+                    .ToArray();
+                PartitionAddressInformation[] concurrent = await Task.WhenAll(resolutions).WaitAsync(TimeSpan.FromSeconds(5));
+                foreach (PartitionAddressInformation addresses in concurrent)
+                {
+                    Assert.AreSame(initial, addresses, "Concurrent lookups must return the cached addresses without waiting for the refresh.");
+                }
+
+                Assert.IsFalse(refresh.IsCompleted);
+                Assert.AreEqual(2, handler.RequestCount, "Concurrent lookups must not start another refresh.");
+            }
+            finally
+            {
+                handler.SecondResponseGate.TrySetResult(true);
+            }
+
+            PartitionAddressInformation refreshed = await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(replicaSetSize, refreshed.AllAddresses.Count());
+            PartitionAddressInformation cached = await cache.TryGetAddressesAsync(
+                request, this.testPartitionKeyRangeIdentity, this.serviceIdentity, false, CancellationToken.None);
+            Assert.AreSame(refreshed, cached, "Subsequent lookups must return the refreshed addresses.");
+            Assert.AreEqual(2, handler.RequestCount, "Concurrent lookups must coalesce into one refresh.");
+        }
+
+        [DataTestMethod]
+        [DataRow(4)]
+        [DataRow(3)]
         public void TestGatewayAddressCacheAutoRefreshOnSuboptimalPartition(int replicaSetSize)
         {
             this.ConfigureReplicationPolicy(replicaSetSize);
@@ -1577,8 +1633,9 @@ namespace Microsoft.Azure.Cosmos
                 Assert.AreEqual(500 * iterationIndex, numberOfTasksCreated);
 
                 // Waits until a completion signal from the background task is received.
-                GatewayAddressCacheTests.WaitForManualResetEventSignal(
+                await GatewayAddressCacheTests.WaitForManualResetEventSignalAsync(
                     manualResetEvent: manualResetEvent,
+                    timeout: TimeSpan.FromSeconds(30),
                     shouldReset: true);
 
                 GatewayAddressCacheTests.AssertOpenConnectionHandlerAttributes(
@@ -1909,6 +1966,40 @@ namespace Microsoft.Azure.Cosmos
         }
 
         /// <summary>
+        /// Awaits the signal without blocking a thread-pool thread that the background
+        /// refresh may need, and fails explicitly if the signal is not received in time.
+        /// </summary>
+        private static async Task WaitForManualResetEventSignalAsync(
+            ManualResetEvent manualResetEvent,
+            TimeSpan timeout,
+            bool shouldReset)
+        {
+            TaskCompletionSource<bool> signaled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            RegisteredWaitHandle registeredWait = ThreadPool.RegisterWaitForSingleObject(
+                waitObject: manualResetEvent,
+                callBack: (state, timedOut) => signaled.TrySetResult(!timedOut),
+                state: null,
+                timeout: timeout,
+                executeOnlyOnce: true);
+
+            try
+            {
+                Assert.IsTrue(
+                    await signaled.Task,
+                    $"The background open connection handler did not signal completion within {timeout}.");
+            }
+            finally
+            {
+                registeredWait.Unregister(null);
+            }
+
+            if (shouldReset)
+            {
+                manualResetEvent.Reset();
+            }
+        }
+
+        /// <summary>
         /// Helper method to assert on the <see cref="FakeOpenConnectionHandler"/> class attributes
         /// to match with that of the expected ones.
         /// </summary>
@@ -1967,22 +2058,37 @@ namespace Microsoft.Azure.Cosmos
 
         private class FakeMessageHandler : HttpMessageHandler
         {
+            private int requestCount;
+            public int RequestCount => this.requestCount;
+            public TaskCompletionSource<bool> SecondRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource<bool> SecondResponseGate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly bool blockSecondRequest;
             private bool returnFullReplicaSet;
             private bool returnUpdatedAddresses;
             private readonly int targetReplicaSetSize;
 
             public Dictionary<string, string> Headers { get; set; }
 
-            public FakeMessageHandler(int targetReplicaSetSize = 4)
+            public FakeMessageHandler(int targetReplicaSetSize = 4, bool blockSecondRequest = false)
             {
+                this.blockSecondRequest = blockSecondRequest;
                 this.returnFullReplicaSet = false;
                 this.returnUpdatedAddresses = false;
                 this.targetReplicaSetSize = targetReplicaSetSize;
                 this.Headers = new Dictionary<string, string>();
             }
 
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
+                if (Interlocked.Increment(ref this.requestCount) == 2)
+                {
+                    this.SecondRequest.TrySetResult(true);
+                    if (this.blockSecondRequest)
+                    {
+                        await this.SecondResponseGate.Task.WaitAsync(cancellationToken);
+                    }
+                }
+
                 // Secondary replica address pool, large enough for the maximum supported replica set size.
                 string[] secondaryUris = new string[]
                 {
@@ -2043,7 +2149,7 @@ namespace Microsoft.Azure.Cosmos
                     }
                 }
 
-                return Task.FromResult<HttpResponseMessage>(responseMessage);
+                return responseMessage;
             }
         }
 
