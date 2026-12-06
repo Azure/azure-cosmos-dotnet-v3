@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- [6239](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6239) Query: Gateway query planning no longer makes redundant requests for partition key ranges or container metadata when per-partition automatic failover or the partition-level circuit breaker is enabled. This applies to queries with or without a partition key.
 - [6230](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6230) Direct mode: When refreshing replica addresses still finds no primary for a write, the SDK stops retrying in that region. It can then retry in another eligible write region or return HTTP 503 with substatus 21015 (primary not found).
 - [6271](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6271) Query: Reduces unnecessary request charges for hierarchical partition-key queries and Gateway V2 queries by avoiding redundant effective partition-key filtering. Partial-key queries retain a full-prefix range fallback for compatibility with backends that do not yet honor partial-key headers, while preserving physical routing, explicit feed ranges, and continuation boundaries.
 - [6225](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6225) Query: Prevents hierarchical-partition-key queries from failing when a query plan contains redundant ranges fully covered by another range, including equivalent zero-padded boundaries when length-aware comparison is enabled. Errors for remaining invalid overlaps now identify the conflicting ranges.
