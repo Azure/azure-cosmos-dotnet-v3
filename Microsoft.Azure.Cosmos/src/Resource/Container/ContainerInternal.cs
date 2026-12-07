@@ -50,6 +50,10 @@ namespace Microsoft.Azure.Cosmos
         public abstract Task<Documents.PartitionKeyDefinition> GetPartitionKeyDefinitionAsync(
             CancellationToken cancellationToken);
 
+        public abstract Task<Documents.PartitionKeyDefinition> GetPartitionKeyDefinitionAsync(
+            ITrace trace,
+            CancellationToken cancellationToken);
+
         public abstract Task<ContainerProperties> GetCachedContainerPropertiesAsync(
             bool forceRefresh,
             ITrace trace,

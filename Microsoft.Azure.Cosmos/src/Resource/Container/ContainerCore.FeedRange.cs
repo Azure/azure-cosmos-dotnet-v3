@@ -39,7 +39,7 @@ namespace Microsoft.Azure.Cosmos
 
             try
             {
-                PartitionKeyDefinition partitionKeyDefinition = await this.GetPartitionKeyDefinitionAsync(cancellationToken);
+                PartitionKeyDefinition partitionKeyDefinition = await this.GetPartitionKeyDefinitionAsync(trace, cancellationToken);
                 PartitionKeyInternal internalKey = partitionKey.IsNone
                     ? await this.GetNonePartitionKeyValueAsync(trace, cancellationToken)
                     : partitionKey.InternalKey ?? PartitionKey.Null.InternalKey;
