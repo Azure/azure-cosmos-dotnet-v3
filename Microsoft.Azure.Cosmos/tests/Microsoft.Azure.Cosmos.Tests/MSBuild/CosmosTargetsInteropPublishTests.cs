@@ -157,6 +157,29 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
         }
 
         [TestMethod]
+        public async Task Publish_NetFramework_WinX64WithDirectQueryPlanInterop_PreservesX64Architecture()
+        {
+            string publishPath = await this.CreateAndPublishTestProjectAsync(
+                "Framework_win-x64_DirectQueryPlanInterop",
+                "win-x64",
+                targetFramework: "net481",
+                directQueryPlanInteropReference: true);
+            string[] libraries = Directory.GetFiles(publishPath, WindowsArm64LibraryName, SearchOption.AllDirectories);
+
+            Assert.AreEqual(1, libraries.Length, "The direct QueryPlanInterop package must publish one native library.");
+            Assert.AreEqual(
+                Path.Combine(publishPath, WindowsArm64LibraryName),
+                libraries[0],
+                "The win-x64 native library must be at the .NET Framework application root.");
+            using FileStream image = File.OpenRead(libraries[0]);
+            using PEReader reader = new PEReader(image);
+            Assert.AreEqual(
+                Machine.Amd64,
+                reader.PEHeaders.CoffHeader.Machine,
+                "The SDK must not overwrite the direct package's x64 QueryPlanInterop library with ARM64.");
+        }
+
+        [TestMethod]
         [DataRow("linux-x64")]
         [DataRow("linux-arm64")]
         [DataRow("win-x64")]
@@ -417,7 +440,8 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
             string runtimeIdentifier,
             bool useProjectReference = false,
             string targetFramework = "net8.0",
-            string platformTarget = null)
+            string platformTarget = null,
+            bool directQueryPlanInteropReference = false)
         {
             string projectDir = Path.Combine(testProjectsRoot, projectName);
             Directory.CreateDirectory(projectDir);
@@ -450,6 +474,9 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
             string sourceVersionImport = useProjectReference
                 ? $@"<Import Project=""{Path.Combine(GetRepositoryRoot(), "Directory.Build.props")}"" />"
                 : string.Empty;
+            string directQueryPlanInteropPackage = directQueryPlanInteropReference
+                ? @"<PackageReference Include=""Microsoft.Azure.Cosmos.QueryPlanInterop"" Version=""1.0.1"" />"
+                : string.Empty;
 
             // Create a simple console app project that references the SDK.
             File.WriteAllText(projectFile, $@"<Project Sdk=""Microsoft.NET.Sdk"">
@@ -465,6 +492,7 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
   <ItemGroup>
     {sdkReference}
     {sourceDependencies}
+    {directQueryPlanInteropPackage}
     <PackageReference Include=""Newtonsoft.Json"" Version=""13.0.3"" />
   </ItemGroup>
 </Project>");

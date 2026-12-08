@@ -51,8 +51,8 @@ Copyright (C) Microsoft Corporation. All rights reserved.
       </ContentWithTargetPath>
   </ItemGroup>
 
-  <!-- CoreCLR probes portable assets by RID; .NET Framework requires the DLL beside the managed assemblies. -->
-  <ItemGroup Condition="'$(RuntimeIdentifier)' == '' OR ('$(TargetFrameworkIdentifier)' == '.NETFramework' AND $(RuntimeIdentifier.StartsWith('win')))">
+  <!-- CoreCLR probes portable assets by RID; Framework needs the ARM64 DLL at the root for ARM64 or SDK-inferred default RIDs. -->
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == '' OR ('$(TargetFrameworkIdentifier)' == '.NETFramework' AND ($(RuntimeIdentifier.EndsWith('-arm64')) OR '$(_UsingDefaultRuntimeIdentifier)' == 'true'))">
     <ContentWithTargetPath Include="$(MSBuildThisFileDirectory)..\..\runtimes\win-arm64\native\Cosmos.QueryPlanInterop.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <TargetPath Condition="'$(TargetFrameworkIdentifier)' != '.NETFramework'">runtimes\win-arm64\native\Cosmos.QueryPlanInterop.dll</TargetPath>
