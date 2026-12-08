@@ -94,7 +94,9 @@ namespace Microsoft.Azure.Cosmos
                 // (e.g. ThinClientStoreModel) always needs it for its own dispatch decision. The
                 // location override is only applied when PPAF / PPCB is actually enabled.
                 bool isPartitionLevelFailoverEnabled = this.IsPartitionLevelFailoverEnabled();
-                if (this.ShouldResolvePartitionKeyRange()
+                // The gateway generates the plan; a supplied partition key scopes the query, not the plan's endpoint.
+                if (request.OperationType != OperationType.QueryPlan
+                    && this.ShouldResolvePartitionKeyRange()
                     && !ReplicatedResourceClient.IsMasterResource(request.ResourceType)
                     && (request.ResourceType.IsPartitioned() || request.ResourceType == ResourceType.StoredProcedure))
                 {
