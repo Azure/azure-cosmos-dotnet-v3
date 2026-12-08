@@ -22,7 +22,7 @@ Microsoft.Azure.Cosmos.Samples @khdang @sboshra @adityasa @neildsh @kirankumarko
 # Order is important; the last matching pattern takes the most precedence
 Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Contracts @kirankumarkolli @FabianMeiswinkel @kushagraThapar @jeet1995 @kundadebdatta @xinlian12 @Azure/azure-cosmos-sdk
 Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.EmulatorTests/Contracts @kirankumarkolli @FabianMeiswinkel @kushagraThapar @jeet1995 @kundadebdatta @xinlian12 @Azure/azure-cosmos-sdk
-Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Contracts/DotNetSDKAPI.json @Azure/azure-cosmosdb-lt
-Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Contracts/DotNetPreviewSDKAPI.json @Azure/azure-cosmosdb-lt
-Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Contracts/DotNetSDKTelemetryAPI.json @Azure/azure-cosmosdb-lt
+Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Contracts/DotNetSDKAPI.json @Azure/azure-cosmosdb-lt @Azure/azure-cosmos-sdk
+Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Contracts/DotNetPreviewSDKAPI.json @Azure/azure-cosmosdb-lt @Azure/azure-cosmos-sdk
+Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Contracts/DotNetSDKTelemetryAPI.json @Azure/azure-cosmosdb-lt @Azure/azure-cosmos-sdk
 CODEOWNERS @Pilchie @kirankumarkolli @FabianMeiswinkel @kushagraThapar @jeet1995 @kundadebdatta @xinlian12 @Azure/azure-cosmos-sdk
