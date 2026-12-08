@@ -127,7 +127,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
         [TestMethod]
         [DynamicData(nameof(JsonProcessors), DynamicDataSourceType.Method)]
-        public async Task EncryptorWithoutAccessor_UsesExactPublicArrays(int jsonProcessorValue)
+        public async Task Preview07Encryptor_UsesExactPublicArrays(int jsonProcessorValue)
         {
             JsonProcessor jsonProcessor = (JsonProcessor)jsonProcessorValue;
             PublicArrayEncryptor encryptor = new ();
@@ -938,14 +938,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
             public int LastPlainTextLength { get; private set; }
 
-            public override Task<DataEncryptionKey> GetEncryptionKeyAsync(
-                string dataEncryptionKeyId,
-                string encryptionAlgorithm,
-                CancellationToken cancellationToken = default)
-            {
-                throw new NotSupportedException("Direct key access is not supported.");
-            }
-
             public override Task<byte[]> EncryptAsync(
                 byte[] plainText,
                 string dataEncryptionKeyId,
@@ -1007,14 +999,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 this.returnNullTask = returnNullTask;
             }
 
-            public override Task<DataEncryptionKey> GetEncryptionKeyAsync(
-                string dataEncryptionKeyId,
-                string encryptionAlgorithm,
-                CancellationToken cancellationToken = default)
-            {
-                throw new NotSupportedException("Direct key access is not supported.");
-            }
-
             public override Task<byte[]> EncryptAsync(
                 byte[] plainText,
                 string dataEncryptionKeyId,
@@ -1058,14 +1042,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             public void Release()
             {
                 this.release.TrySetResult(true);
-            }
-
-            public override Task<DataEncryptionKey> GetEncryptionKeyAsync(
-                string dataEncryptionKeyId,
-                string encryptionAlgorithm,
-                CancellationToken cancellationToken = default)
-            {
-                throw new NotSupportedException("Direct key access is not supported.");
             }
 
             public override async Task<byte[]> EncryptAsync(
@@ -1217,7 +1193,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         {
             public ArrayOnlyKey Key { get; } = new ();
 
-            public override Task<DataEncryptionKey> GetEncryptionKeyAsync(
+            public Task<DataEncryptionKey> GetEncryptionKeyAsync(
                 string dataEncryptionKeyId,
                 string encryptionAlgorithm,
                 CancellationToken cancellationToken = default)
@@ -1228,7 +1204,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
         private sealed class NullKeyAccessorEncryptor : PublicArrayEncryptor, IDataEncryptionKeyAccessor
         {
-            public override Task<DataEncryptionKey> GetEncryptionKeyAsync(
+            public Task<DataEncryptionKey> GetEncryptionKeyAsync(
                 string dataEncryptionKeyId,
                 string encryptionAlgorithm,
                 CancellationToken cancellationToken = default)
