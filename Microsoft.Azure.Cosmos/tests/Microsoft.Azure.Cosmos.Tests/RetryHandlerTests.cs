@@ -7,8 +7,10 @@ namespace Microsoft.Azure.Cosmos.Tests
     using System;
     using System.Collections.Generic;
     using System.IO;
+    using System.Linq;
     using System.Net;
     using System.Net.Http;
+    using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
     using global::Azure;
@@ -23,6 +25,87 @@ namespace Microsoft.Azure.Cosmos.Tests
     public class RetryHandlerTests
     {
         private static readonly Uri TestUri = new Uri("https://dummy.documents.azure.com:443/dbs");
+
+        [TestMethod]
+        [Timeout(10000)]
+        public async Task CosmosClient_WriteForbidden_RefreshesAccountAndRetriesOnNewWriteRegion()
+        {
+            const string accountName = "writeforbidden";
+            const string region1 = "https://writeforbidden-eastus.documents.azure.com/";
+            const string region2 = "https://writeforbidden-westus.documents.azure.com/";
+            List<AccountRegion> regions = new()
+            {
+                new AccountRegion { Name = Regions.EastUS, Endpoint = region1 },
+                new AccountRegion { Name = Regions.WestUS, Endpoint = region2 }
+            };
+            Mock<IHttpHandler> http = new(MockBehavior.Strict);
+            List<Uri> writes = new();
+            int accountRefreshesAfterFailure = 0;
+            bool failedWrite = false;
+            http.Setup(h => h.SendAsync(
+                It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Get && r.RequestUri.AbsolutePath == "/"),
+                It.IsAny<CancellationToken>()))
+                .Returns<HttpRequestMessage, CancellationToken>((request, token) =>
+                {
+                    if (failedWrite)
+                    {
+                        accountRefreshesAfterFailure++;
+                    }
+
+                    return Task.FromResult(MockSetupsHelper.CreateAccount(
+                        accountName,
+                        new List<AccountRegion> { regions[failedWrite ? 1 : 0] },
+                        regions,
+                        shouldEnablePPAF: false,
+                        consistencyLevel: Cosmos.ConsistencyLevel.Session));
+                });
+            MockSetupsHelper.SetupContainerProperties(http, region1.TrimEnd('/'), "db", "coll", "ccZ1ANCszwk=");
+
+            http.Setup(h => h.SendAsync(
+                It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Post && r.RequestUri.AbsolutePath == "/dbs/db/colls/coll/docs"),
+                It.IsAny<CancellationToken>()))
+                .Returns<HttpRequestMessage, CancellationToken>((request, token) =>
+                {
+                    writes.Add(new Uri(request.RequestUri.GetLeftPart(UriPartial.Authority)));
+                    if (request.RequestUri.Host == new Uri(region1).Host)
+                    {
+                        failedWrite = true;
+                        HttpResponseMessage forbidden = new(HttpStatusCode.Forbidden)
+                        {
+                            Content = new StringContent("{\"code\":\"Forbidden\",\"message\":\"Write region changed\"}")
+                        };
+                        forbidden.Headers.Add(WFConstants.BackendHeaders.SubStatus, "3");
+                        return Task.FromResult(forbidden);
+                    }
+
+                    Assert.AreEqual(new Uri(region2).Host, request.RequestUri.Host);
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created)
+                    {
+                        Content = new StringContent("{\"id\":\"item\",\"pk\":\"pk\"}")
+                    });
+                });
+
+            using CosmosClient client = new(
+                $"https://{accountName}.documents.azure.com/",
+                MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey,
+                new CosmosClientOptions
+                {
+                    ConnectionMode = ConnectionMode.Gateway,
+                    HttpClientFactory = () => new HttpClient(new HttpHandlerHelper(http.Object))
+                });
+            using MemoryStream payload = new(Encoding.UTF8.GetBytes("{\"id\":\"item\",\"pk\":\"pk\"}"));
+            using ResponseMessage response = await client.GetContainer("db", "coll").CreateItemStreamAsync(
+                payload,
+                new Cosmos.PartitionKey("pk"));
+
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+            CollectionAssert.AreEqual(new[] { new Uri(region1), new Uri(region2) }, writes);
+            Assert.AreEqual(1, accountRefreshesAfterFailure);
+            CollectionAssert.AreEquivalent(
+                new[] { Regions.EastUS, Regions.WestUS },
+                response.Diagnostics.GetContactedRegions().Select(r => r.regionName).ToArray());
+            http.VerifyAll();
+        }
 
         private sealed class RetryPolicyFactoryDocumentClient : MockDocumentClient
         {
@@ -516,37 +599,39 @@ namespace Microsoft.Azure.Cosmos.Tests
         [TestMethod]
         public async Task RetryHandlerNoRetryOnAuthError()
         {
-            await this.RetryHandlerDontRetryOnStatusCode(HttpStatusCode.Unauthorized);
+            await this.RetryHandlerExpectedCallsOnStatusCode(HttpStatusCode.Unauthorized, SubStatusCodes.Unknown, expectedCalls: 1);
         }
 
         [TestMethod]
-        public async Task RetryHandlerNoRetryOnWriteForbidden()
+        public async Task RetryHandlerRetriesOnWriteForbidden()
         {
-            await this.RetryHandlerDontRetryOnStatusCode(HttpStatusCode.Forbidden, SubStatusCodes.WriteForbidden);
+            await this.RetryHandlerExpectedCallsOnStatusCode(HttpStatusCode.Forbidden, SubStatusCodes.WriteForbidden, expectedCalls: 2);
         }
 
         [TestMethod]
-        public async Task RetryHandlerNoRetryOnSessionNotAvailable()
+        public async Task RetryHandlerRetriesOnSessionNotAvailable()
         {
-            await this.RetryHandlerDontRetryOnStatusCode(HttpStatusCode.NotFound, SubStatusCodes.ReadSessionNotAvailable);
+            await this.RetryHandlerExpectedCallsOnStatusCode(HttpStatusCode.NotFound, SubStatusCodes.ReadSessionNotAvailable, expectedCalls: 2);
         }
 
         [TestMethod]
-        public async Task RetryHandlerNoRetryOnDatabaseAccountNotFound()
+        public async Task RetryHandlerRetriesOnDatabaseAccountNotFound()
         {
-            await this.RetryHandlerDontRetryOnStatusCode(HttpStatusCode.Forbidden, SubStatusCodes.DatabaseAccountNotFound);
+            await this.RetryHandlerExpectedCallsOnStatusCode(HttpStatusCode.Forbidden, SubStatusCodes.DatabaseAccountNotFound, expectedCalls: 2);
         }
 
-        private async Task RetryHandlerDontRetryOnStatusCode(
+        private async Task RetryHandlerExpectedCallsOnStatusCode(
                 HttpStatusCode statusCode,
-                SubStatusCodes subStatusCode = SubStatusCodes.Unknown)
+                SubStatusCodes subStatusCode,
+                int expectedCalls)
         {
             int handlerCalls = 0;
             TestHandler testHandler = new TestHandler((request, response) =>
             {
+                request.OnBeforeSendRequestActions(request.ToDocumentServiceRequest());
                 handlerCalls++;
 
-                if (handlerCalls == 0)
+                if (handlerCalls == 1)
                 {
                     return TestHandler.ReturnStatusCode(statusCode, subStatusCode);
                 }
@@ -554,7 +639,36 @@ namespace Microsoft.Azure.Cosmos.Tests
                 return TestHandler.ReturnSuccess();
             });
 
-            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+            AccountProperties account = new AccountProperties
+            {
+                ReadLocationsInternal = new System.Collections.ObjectModel.Collection<AccountRegion>
+                {
+                    new AccountRegion { Name = "East US", Endpoint = "https://dummy-eastus.documents.azure.com/" },
+                    new AccountRegion { Name = "West US", Endpoint = "https://dummy-westus.documents.azure.com/" }
+                },
+                WriteLocationsInternal = new System.Collections.ObjectModel.Collection<AccountRegion>
+                {
+                    new AccountRegion { Name = "East US", Endpoint = "https://dummy-eastus.documents.azure.com/" }
+                }
+            };
+            Mock<IDocumentClientInternal> owner = new();
+            owner.SetupGet(c => c.ServiceEndpoint).Returns(new Uri("https://dummy.documents.azure.com/"));
+            owner.Setup(c => c.GetDatabaseAccountInternalAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>())).ReturnsAsync(account);
+            using GlobalEndpointManager endpoints = new(owner.Object, new ConnectionPolicy());
+            endpoints.InitializeAccountPropertiesAndStartBackgroundRefresh(account);
+            Mock<IRetryPolicyFactory> factory = new();
+            factory.Setup(f => f.GetRequestPolicy()).Returns(() => new ClientRetryPolicy(
+                endpoints,
+                GlobalPartitionEndpointManagerNoOp.Instance,
+                new RetryOptions(),
+                enableEndpointDiscovery: true,
+                isThinClientEnabled: false));
+            using RetryPolicyFactoryDocumentClient documentClient = new(factory.Object);
+            using CosmosClient client = new(
+                "https://dummy.documents.azure.com/",
+                MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey,
+                new CosmosClientOptions(),
+                documentClient);
             RetryHandler retryHandler = new RetryHandler(client)
             {
                 InnerHandler = testHandler
@@ -569,14 +683,18 @@ namespace Microsoft.Azure.Cosmos.Tests
             {
                 InnerHandler = retryHandler
             };
-            RequestMessage requestMessage = new RequestMessage(HttpMethod.Delete, RetryHandlerTests.TestUri);
+            using RequestMessage requestMessage = new RequestMessage(HttpMethod.Get, RetryHandlerTests.TestUri);
             requestMessage.Headers.Add(HttpConstants.HttpHeaders.PartitionKey, "[]");
             requestMessage.ResourceType = ResourceType.Document;
             requestMessage.OperationType = OperationType.Read;
-            await invoker.SendAsync(requestMessage, new CancellationToken());
+            using ResponseMessage result = await invoker.SendAsync(requestMessage, CancellationToken.None);
 
-            int expectedHandlerCalls = 1;
-            Assert.AreEqual(expectedHandlerCalls, handlerCalls);
+            Assert.AreEqual(expectedCalls, handlerCalls);
+            Assert.AreEqual(expectedCalls == 1 ? statusCode : HttpStatusCode.OK, result.StatusCode);
+            if (expectedCalls == 1)
+            {
+                Assert.AreEqual(subStatusCode, result.Headers.SubStatusCode);
+            }
         }
 
         [TestMethod]

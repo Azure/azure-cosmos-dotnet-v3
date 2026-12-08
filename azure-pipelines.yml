@@ -24,6 +24,20 @@ variables:
 
 
 jobs:
+- template: templates/build-query-routing.yml
+  parameters:
+    Mode: emulator
+    BuildConfiguration: Release
+
+- template: templates/build-query-routing.yml
+  parameters:
+    Mode: live
+    BuildConfiguration: Release
+    V1EpkOffConnectionString: $(AZURE_COSMOS_QUERY_ROUTING_V1_EPK_OFF_CONNECTION_STRING)
+    V1EpkOnConnectionString: $(AZURE_COSMOS_QUERY_ROUTING_V1_EPK_ON_CONNECTION_STRING)
+    V2EpkOffConnectionString: $(AZURE_COSMOS_QUERY_ROUTING_V2_EPK_OFF_CONNECTION_STRING)
+    V2EpkOnConnectionString: $(AZURE_COSMOS_QUERY_ROUTING_V2_EPK_ON_CONNECTION_STRING)
+
 - template: templates/build-inmemory-emulator.yml
 
 - template:  templates/build-linux-queryplaninterop.yml
