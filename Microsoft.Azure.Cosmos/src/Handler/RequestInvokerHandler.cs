@@ -24,7 +24,6 @@ namespace Microsoft.Azure.Cosmos.Handlers
     internal class RequestInvokerHandler : RequestHandler
     {
         private static readonly HttpMethod httpPatchMethod = new HttpMethod(HttpConstants.HttpMethods.Patch);
-        private static readonly string BinarySerializationFormat = SupportedSerializationFormats.CosmosBinary.ToString();
         private static (bool, ResponseMessage) clientIsValid = (false, null);
 
         private readonly CosmosClient client;
@@ -76,7 +75,7 @@ namespace Microsoft.Azure.Cosmos.Handlers
             if (ConfigurationManager.IsBinaryEncodingEnabled()
                 && RequestInvokerHandler.IsPointOperationSupportedForBinaryEncoding(request))
             {
-                request.Headers.Add(HttpConstants.HttpHeaders.SupportedSerializationFormats, RequestInvokerHandler.BinarySerializationFormat);
+                request.Headers.Add(HttpConstants.HttpHeaders.SupportedSerializationFormats, SerializationFormatUtil.BinaryFormatWithSupportedFeatures);
             }
 
             await this.ValidateAndSetConsistencyLevelAsync(request);
@@ -247,6 +246,7 @@ namespace Microsoft.Azure.Cosmos.Handlers
 
                     request.Headers.SDKSupportedCapabilities = Headers.SDKSUPPORTEDCAPABILITIES;
 
+                    bool isQueryPlanOperation = resourceType == ResourceType.Document && operationType == OperationType.QueryPlan;
                     if (feedRange != null)
                     {
                         if (!request.OperationType.IsPointOperation()) 
@@ -286,7 +286,7 @@ namespace Microsoft.Azure.Cosmos.Handlers
                                 request.Headers.PartitionKey = feedRangePartitionKey.PartitionKey.ToJsonString();
                             }
                         }
-                        else if (feedRange is FeedRangeEpk feedRangeEpk)
+                        else if (feedRange is FeedRangeEpk feedRangeEpk && !isQueryPlanOperation)
                         {
                             ContainerProperties collectionFromCache;
                             try
@@ -328,49 +328,52 @@ namespace Microsoft.Azure.Cosmos.Handlers
                                 return notFound.ToCosmosResponseMessage(request);
                             }
 
-                            // For epk range filtering we can end up in one of 3 cases:
                             if (overlappingRanges.Count > 1)
                             {
-                                //If we are running a query plan and our provided partition key results in a hash that resolves to more than one EPKRanges then its a valid use case
-                                bool isQueryPlanOperation = request.ResourceType == ResourceType.Document && request.OperationType == OperationType.QueryPlan;
-                                if (!isQueryPlanOperation)
-                                {
-                                    // 1) The EpkRange spans more than one physical partition
-                                    // In this case it means we have encountered a split and 
-                                    // we need to bubble that up to the higher layers to update their datastructures
-                                    CosmosException goneException = new CosmosException(
-                                        message: $"Epk Range: {feedRangeEpk.Range} is gone.",
-                                        statusCode: System.Net.HttpStatusCode.Gone,
-                                        subStatusCode: (int)SubStatusCodes.PartitionKeyRangeGone,
-                                        activityId: Guid.NewGuid().ToString(),
-                                        requestCharge: default);
+                                // The leaf must be rebuilt against the split physical ranges.
+                                CosmosException goneException = new CosmosException(
+                                    message: $"Epk Range: {feedRangeEpk.Range} is gone.",
+                                    statusCode: System.Net.HttpStatusCode.Gone,
+                                    subStatusCode: (int)SubStatusCodes.PartitionKeyRangeGone,
+                                    activityId: Guid.NewGuid().ToString(),
+                                    requestCharge: default);
 
-                                    return goneException.ToCosmosResponseMessage(request);
-                                }
+                                return goneException.ToCosmosResponseMessage(request);
                             }
                             // overlappingRanges.Count == 1
                             else
                             {
-                                Range<string> singleRange = overlappingRanges[0].ToRange();
-                                if ((singleRange.Min == feedRangeEpk.Range.Min) && (singleRange.Max == feedRangeEpk.Range.Max))
+                                Range<string> enforcedRange = overlappingRanges[0].ToRange();
+                                Range<string> prefixFallbackRange = null;
+                                bool useLengthAwareComparison = this.client.ClientOptions.UseLengthAwareRangeComparer;
+                                if (requestOptions is QueryRequestOptions queryOptions
+                                    && queryOptions.PartitionKey.HasValue
+                                    && request.Headers[HttpConstants.HttpHeaders.PartialPartitionKey] != null)
                                 {
-                                    // 2) The EpkRange spans exactly one physical partition
-                                    // In this case we can route to the physical pkrange id
-                                    request.PartitionKeyRangeId = new Documents.PartitionKeyRangeIdentity(overlappingRanges[0].Id);
+                                    Range<string> prefixRange = queryOptions.PartitionKey.Value.InternalKey
+                                        .GetEPKRangeForPrefixPartitionKey(collectionFromCache.PartitionKey);
+                                    enforcedRange = RangeComparerProvider.GetIntersection(
+                                        prefixRange, enforcedRange, useLengthAwareComparison);
+                                    prefixFallbackRange = prefixRange;
                                 }
-                                else
+
+                                (IComparer<Range<string>> minComparer, IComparer<Range<string>> maxComparer) =
+                                    RangeComparerProvider.GetComparers(useLengthAwareComparison);
+                                request.PartitionKeyRangeId = new Documents.PartitionKeyRangeIdentity(overlappingRanges[0].Id);
+                                Range<string> backendRange = minComparer.Compare(feedRangeEpk.Range, enforcedRange) > 0
+                                    || maxComparer.Compare(feedRangeEpk.Range, enforcedRange) < 0
+                                    ? feedRangeEpk.Range
+                                    : prefixFallbackRange;
+                                if (backendRange != null)
                                 {
-                                    // 3) The EpkRange spans less than single physical partition
-                                    // In this case we route to the physical partition and 
-                                    // pass the epk range headers to filter within partition
-                                    request.PartitionKeyRangeId = new Documents.PartitionKeyRangeIdentity(overlappingRanges[0].Id);
+                                    // A full-prefix fallback preserves compatibility without defeating backend PPK preference.
                                     request.Headers.ReadFeedKeyType = RntbdConstants.RntdbReadFeedKeyType.EffectivePartitionKeyRange.ToString();
-                                    request.Headers.StartEpk = feedRangeEpk.Range.Min;
-                                    request.Headers.EndEpk = feedRangeEpk.Range.Max;
+                                    request.Headers.StartEpk = backendRange.Min;
+                                    request.Headers.EndEpk = backendRange.Max;
                                 }
                             }
                         }
-                        else
+                        else if (!isQueryPlanOperation)
                         {
                             request.PartitionKeyRangeId = feedRange is FeedRangePartitionKeyRange feedRangePartitionKeyRange
                                 ? new Documents.PartitionKeyRangeIdentity(feedRangePartitionKeyRange.PartitionKeyRangeId)
