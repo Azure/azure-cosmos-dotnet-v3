@@ -1,7 +1,7 @@
 # Shared by PR, nightly, and focused manually queued SDK pipelines.
 parameters:
   BuildConfiguration: Release
-  VmImage: ubuntu-24.04
+  PoolImage: ubuntu-24.04
 
 jobs:
 - job: InMemoryEmulatorTests
@@ -14,9 +14,11 @@ jobs:
       Reads:
         ScenarioGroup: Reads
   pool:
-    vmImage: ${{ parameters.VmImage }}
+    name: OneES-Linux
+    demands:
+    - ImageOverride -equals ${{ parameters.PoolImage }}
   variables:
-    EmulatorSourceRevision: '1c4f7fa58dd644899b2857c250b4567595045cc9'
+    EmulatorSourceRevision: '350ee51e2eb6d7bbe801af17ea62c72ffe1a8f9e'
     EmulatorRustVersion: '1.95.0'
     EmulatorCargoHome: '$(Agent.TempDirectory)/cosmos-emulator-cargo'
     EmulatorTarget: '$(Agent.TempDirectory)/cosmos-emulator-target'

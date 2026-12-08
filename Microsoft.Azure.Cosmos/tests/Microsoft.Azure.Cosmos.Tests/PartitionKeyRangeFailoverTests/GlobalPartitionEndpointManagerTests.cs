@@ -11,7 +11,11 @@ namespace Microsoft.Azure.Cosmos.Tests
     using System.Net.Http;
     using System.Runtime.CompilerServices;
     using System.Text;
+    using System.Threading;
     using System.Threading.Tasks;
+    using Microsoft.Azure.Cosmos.Query.Core;
+    using Microsoft.Azure.Cosmos.Query.Core.QueryClient;
+    using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Moq;
@@ -19,6 +23,59 @@ namespace Microsoft.Azure.Cosmos.Tests
     [TestClass]
     public class GlobalPartitionEndpointManagerTests
     {
+        [DataTestMethod]
+        [DataRow(true, false, DisplayName = "PPAF: gateway plan without a partition key")]
+        [DataRow(true, true, DisplayName = "PPAF: gateway plan with a partition key")]
+        [DataRow(false, false, DisplayName = "PPCB only: gateway plan without a partition key")]
+        [DataRow(false, true, DisplayName = "PPCB only: gateway plan with a partition key")]
+        public async Task GatewayQueryPlanSkipsPartitionRoutingAsync(bool enablePpaf, bool hasPartitionKey)
+        {
+            SetupAccountAndCacheOperations(
+                shouldEnablePPAF: enablePpaf, out _, out string endpoint, out _, out string databaseName,
+                out string containerName, out _, out Mock<IHttpHandler> http, out _, out _);
+            Cosmos.PartitionKey? partitionKey = hasPartitionKey ? new Cosmos.PartitionKey("pk") : null;
+            string expectedPartitionKeyHeader = partitionKey?.ToJsonString();
+            string actualPartitionKeyHeader = null;
+            http.Setup(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Post &&
+                    r.Headers.Contains(HttpConstants.HttpHeaders.IsQueryPlanRequest)), It.IsAny<CancellationToken>()))
+                .Callback<HttpRequestMessage, CancellationToken>((request, _) => actualPartitionKeyHeader =
+                    request.Headers.TryGetValues(HttpConstants.HttpHeaders.PartitionKey, out IEnumerable<string> values) ? values.Single() : null)
+                .Returns(() => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"queryInfo\":{},\"queryRanges\":[]}")
+                }));
+
+            using CosmosClient client = new CosmosClient(endpoint, MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey, new CosmosClientOptions
+            {
+                ApplicationRegion = Regions.EastUS,
+                EnablePartitionLevelCircuitBreaker = true,
+                HttpClientFactory = () => new HttpClient(new HttpHandlerHelper(http.Object)),
+                AvailabilityStrategy = AvailabilityStrategy.DisabledStrategy()
+            });
+            ContainerInternal container = (ContainerInternal)client.GetContainer(databaseName, containerName);
+            CosmosQueryClientCore queryClient = new CosmosQueryClientCore(client.ClientContext, container);
+
+            // Warm the same name cache that query pipeline creation consults before asking for a plan.
+            await queryClient.GetCachedContainerQueryPropertiesAsync(container.LinkUri, null, NoOpTrace.Singleton, CancellationToken.None);
+            Assert.AreEqual(enablePpaf, client.DocumentClient.PartitionKeyRangeLocation.IsPartitionLevelAutomaticFailoverEnabled());
+            Assert.IsTrue(client.DocumentClient.PartitionKeyRangeLocation.IsPartitionLevelCircuitBreakerEnabled());
+
+            await queryClient.ExecuteQueryPlanRequestAsync(container.LinkUri, ResourceType.Document, OperationType.QueryPlan,
+                new SqlQuerySpec("SELECT * FROM c"), partitionKey,
+                "NonValueAggregate", excludeRegions: null, Guid.NewGuid(), NoOpTrace.Singleton, CancellationToken.None);
+
+            http.Verify(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Post &&
+                r.Headers.Contains(HttpConstants.HttpHeaders.IsQueryPlanRequest)), It.IsAny<CancellationToken>()), Times.Once);
+            Assert.AreEqual(expectedPartitionKeyHeader, actualPartitionKeyHeader, "The gateway plan must preserve the caller's partition key.");
+            string containerPath = $"/dbs/{databaseName}/colls/{containerName}";
+            http.Verify(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Get &&
+                r.RequestUri.AbsolutePath == containerPath), It.IsAny<CancellationToken>()), Times.Once,
+                "Only the initial cache warm-up should read the container.");
+            http.Verify(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Get &&
+                r.RequestUri.AbsolutePath.EndsWith("/pkranges")), It.IsAny<CancellationToken>()), Times.Never(),
+                "A gateway plan must not fetch partition ranges for failover routing.");
+        }
+
         [TestMethod]
         [Timeout(10000)]
         public async Task TestWriteForbiddenScenarioAsync()
@@ -196,6 +253,91 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             response = await container.CreateItemAsync(toDoActivity2, new Cosmos.PartitionKey(toDoActivity2.Pk));
             Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+        }
+
+        [DataTestMethod]
+        [DataRow(true, false, false, DisplayName = "Missing primary after refresh: write once in West US when partition failover is enabled")]
+        [DataRow(false, false, false, DisplayName = "Missing primary after refresh: return 503 without retrying in West US when partition failover is disabled")]
+        [DataRow(false, true, false, DisplayName = "Multi-master without PPAF: fail over the write to West US after one East US refresh")]
+        [DataRow(true, false, true, DisplayName = "PPAF: cancellation during the East US address refresh prevents a retry in West US")]
+        [DataRow(false, true, true, DisplayName = "Multi-master: cancellation during the East US address refresh prevents a retry in West US")]
+        [Timeout(10000)]
+        public async Task NoPrimaryAfterRefresh_RespectsPartitionFailoverAsync(bool enablePartitionFailover, bool multiMaster, bool cancelOnRefresh)
+        {
+            using CancellationTokenSource caller = new CancellationTokenSource();
+            SetupAccountAndCacheOperations(
+                enablePartitionFailover,
+                out string alternateRegion, out string globalEndpoint, out string alternateEndpoint,
+                out string databaseName, out string containerName, out ResourceId containerRid,
+                out Mock<IHttpHandler> http, out IReadOnlyList<string> ranges, out _,
+                includePrimaryInFirstRegion: false, multiMaster: multiMaster,
+                onFirstRegionForcedRefresh: cancelOnRefresh ? caller.Cancel : null);
+
+            // West has a healthy replica set in every case; the account topology determines eligibility.
+            MockSetupsHelper.SetupAddresses(http, ranges.First(), alternateEndpoint, alternateRegion, containerRid, out TransportAddressUri alternatePrimary);
+            Mock<TransportClient> transport = new Mock<TransportClient>(MockBehavior.Strict);
+            MockSetupsHelper.SetupCreateItemResponse(transport, alternatePrimary);
+            transport.Setup(t => t.Dispose());
+
+            using CosmosClient client = new CosmosClient(globalEndpoint, Convert.ToBase64String(Guid.NewGuid().ToByteArray()), new CosmosClientOptions
+            {
+                ConnectionMode = ConnectionMode.Direct,
+                ApplicationPreferredRegions = new List<string> { Regions.EastUS, Regions.WestUS },
+                AvailabilityStrategy = AvailabilityStrategy.DisabledStrategy(),
+                EnablePartitionLevelCircuitBreaker = false,
+                HttpClientFactory = () => new HttpClient(new HttpHandlerHelper(http.Object)),
+                TransportClientHandlerFactory = _ => transport.Object,
+            });
+            Container container = client.GetContainer(databaseName, containerName);
+            ToDoActivity item = new ToDoActivity { Id = "TestItem", Pk = "TestPk" };
+            Task<ItemResponse<ToDoActivity>> write = container.CreateItemAsync(item, new Cosmos.PartitionKey(item.Pk), cancellationToken: caller.Token);
+
+            bool expectRegionalRetry = !cancelOnRefresh && (enablePartitionFailover || multiMaster);
+            if (cancelOnRefresh)
+            {
+                CosmosOperationCanceledException error = await Assert.ThrowsExceptionAsync<CosmosOperationCanceledException>(() => write);
+                Assert.IsTrue(caller.IsCancellationRequested);
+                Assert.AreEqual(caller.Token, error.CancellationToken);
+            }
+            else if (expectRegionalRetry)
+            {
+                ItemResponse<ToDoActivity> response = await write;
+                Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+                transport.Verify(t => t.InvokeResourceOperationAsync(alternatePrimary, It.IsAny<DocumentServiceRequest>()), Times.Once());
+                if (multiMaster)
+                {
+                    // A successful Direct in-backoff fallback alone is not an outer 503 retry.
+                    CollectionAssert.AreEqual(new[]
+                    {
+                        new RequestedRegion(Regions.EastUS, RequestedRegionReason.Initial),
+                        new RequestedRegion(Regions.WestUS, RequestedRegionReason.RegionFailover),
+                    }, response.Diagnostics.GetRequestedRegions().ToArray());
+                }
+            }
+            else
+            {
+                CosmosException error = await Assert.ThrowsExceptionAsync<CosmosException>(() => write);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, error.StatusCode);
+                Assert.AreEqual(21015, error.SubStatusCode, "Customers must be able to identify a missing primary after address refresh.");
+            }
+
+            transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), It.IsAny<DocumentServiceRequest>()),
+                Times.Exactly(expectRegionalRetry ? 1 : 0));
+            http.Verify(h => h.SendAsync(
+                It.Is<HttpRequestMessage>(r => IsAddressLookup(r, "eastus") && !r.Headers.Contains(HttpConstants.HttpHeaders.ForceRefresh)),
+                It.IsAny<CancellationToken>()), Times.Once());
+            http.Verify(h => h.SendAsync(
+                It.Is<HttpRequestMessage>(r => IsAddressLookup(r, "eastus") && r.Headers.Contains(HttpConstants.HttpHeaders.ForceRefresh)),
+                It.IsAny<CancellationToken>()), Times.Once());
+            http.Verify(h => h.SendAsync(
+                It.Is<HttpRequestMessage>(r => IsAddressLookup(r, alternateRegion)),
+                It.IsAny<CancellationToken>()), Times.Exactly(expectRegionalRetry ? 1 : 0));
+        }
+
+        private static bool IsAddressLookup(HttpRequestMessage request, string region)
+        {
+            return request.RequestUri.AbsolutePath.Trim('/') == "addresses" &&
+                request.RequestUri.Host.EndsWith($"-{region}.documents.azure.com", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -506,6 +648,9 @@ namespace Microsoft.Azure.Cosmos.Tests
             out Mock<IHttpHandler> mockHttpHandler,
             out IReadOnlyList<string> primaryRegionPartitionKeyRangeIds,
             out TransportAddressUri primaryRegionprimaryReplicaUri,
+            bool includePrimaryInFirstRegion = true,
+            bool multiMaster = false,
+            Action onFirstRegionForcedRefresh = null,
             [CallerMemberName] string accountName = nameof(GlobalPartitionEndpointManagerTests))
         {
             string primaryRegionNameForUri = "eastus";
@@ -545,13 +690,14 @@ namespace Microsoft.Azure.Cosmos.Tests
             // Create a mock http handler to inject gateway responses.
             // MockBehavior.Strict ensures that only the mocked APIs get called
             mockHttpHandler = new Mock<IHttpHandler>(MockBehavior.Strict);
-            MockSetupsHelper.SetupStrongAccountProperties(
+            MockSetupsHelper.SetupAccountProperties(
                 mockHttpClientHandler: mockHttpHandler,
                 endpoint: globalEndpointUri.ToString(),
                 accountName: accountName,
-                writeRegions: writeRegion,
+                writeRegions: multiMaster ? readRegions : writeRegion,
                 readRegions: readRegions,
-                shouldEnablePPAF: shouldEnablePPAF);
+                shouldEnablePPAF: shouldEnablePPAF,
+                consistencyLevel: multiMaster ? Cosmos.ConsistencyLevel.Session : Cosmos.ConsistencyLevel.Strong);
 
             MockSetupsHelper.SetupContainerProperties(
                 mockHttpHandler: mockHttpHandler,
@@ -572,7 +718,9 @@ namespace Microsoft.Azure.Cosmos.Tests
                 regionEndpoint: primaryRegionEndpoint,
                 regionName: primaryRegionNameForUri,
                 containerResourceId: containerResourceId,
-                primaryReplicaUri: out primaryRegionprimaryReplicaUri);
+                primaryReplicaUri: out primaryRegionprimaryReplicaUri,
+                includePrimary: includePrimaryInFirstRegion,
+                onForcedRefresh: onFirstRegionForcedRefresh);
         }
     }
 }

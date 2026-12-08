@@ -23,6 +23,11 @@ per region where the platform can bind one (`127.0.0.1`, `localhost`, `[::1]`, t
 label contacted regions. These tests exercise contacted-region labels for two regions only;
 they do not cover diagnostics for more regions.
 
+The pin also includes the upstream binary-negotiation fix from
+`Azure/azure-sdk-for-rust@1dbbc6d1ea3cbddb9cfaeea3fc2d97f28ba1fcf6`, so
+feature-qualified format tokens still select binary responses without dropping
+the fork's routing, split-retry and regional-endpoint support.
+
 Suspected SDK issue, not fixed here (this is a test-only change): when a single-write
 client's default endpoint is a regional endpoint, `LocationCache.TryGetLocationForGatewayDiagnostics`
 returns no region for that host, and `GatewayStoreModel` leaves the previous attempt's
@@ -38,7 +43,7 @@ source_dir=/absolute/path/cosmos-emulator-source
 target_dir=/absolute/path/cosmos-emulator-target
 git init "$source_dir"
 git -C "$source_dir" fetch --depth=1 https://github.com/kushagraThapar/azure-sdk-for-rust.git \
-  1c4f7fa58dd644899b2857c250b4567595045cc9
+  350ee51e2eb6d7bbe801af17ea62c72ffe1a8f9e
 git -C "$source_dir" checkout --detach FETCH_HEAD
 rustup toolchain install 1.95.0 --profile minimal
 ```
@@ -58,7 +63,7 @@ cp "$source_dir/eng/templates/config.toml.template" "$CARGO_HOME/config.toml"
 cargo +1.95.0 build --locked --release -p azure_data_cosmos_emulator \
   --manifest-path "$source_dir/Cargo.toml" --target-dir "$target_dir"
 export COSMOS_IN_MEMORY_EMULATOR_PATH="$target_dir/release/azure_data_cosmos_emulator"
-export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=1c4f7fa58dd644899b2857c250b4567595045cc9
+export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=350ee51e2eb6d7bbe801af17ea62c72ffe1a8f9e
 ```
 
 ## Run from the .NET repository root
@@ -80,6 +85,11 @@ The runner selects the shared backend for its child processes and checks
 extra, duplicate, skipped or failed cases fail the run. Keep the executable
 manifest and assertions authoritative; do not weaken them to accommodate the host.
 Results directories contain the assignments, discovery, TRX and verified summary.
+
+The pinned host must recognize feature-qualified binary negotiation tokens such as
+`CosmosBinary+Base64Strings+NumberArrays+UInt64`. The shared numeric wire tests
+require actual binary responses for their binary cases; accepting text responses
+or removing those cases would hide a negotiation regression.
 
 For host-project-only debugging:
 
