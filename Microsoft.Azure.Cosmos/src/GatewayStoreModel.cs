@@ -51,7 +51,8 @@ namespace Microsoft.Azure.Cosmos
              DocumentClientEventSource eventSource,
              JsonSerializerSettings serializerSettings,
              CosmosHttpClient httpClient,
-             GlobalPartitionEndpointManager globalPartitionEndpointManager)
+             GlobalPartitionEndpointManager globalPartitionEndpointManager,
+             bool useReducedControlPlaneRetries = false)
         {
             this.endpointManager = endpointManager;
             this.sessionContainer = sessionContainer;
@@ -62,7 +63,8 @@ namespace Microsoft.Azure.Cosmos
                 httpClient,
                 this.eventSource,
                 globalPartitionEndpointManager,
-                serializerSettings);
+                serializerSettings,
+                useReducedControlPlaneRetries);
 
             this.globalPartitionEndpointManager.SetBackgroundConnectionPeriodicRefreshTask(
                 this.MarkEndpointsToHealthyAsync);
@@ -92,7 +94,9 @@ namespace Microsoft.Azure.Cosmos
                 // (e.g. ThinClientStoreModel) always needs it for its own dispatch decision. The
                 // location override is only applied when PPAF / PPCB is actually enabled.
                 bool isPartitionLevelFailoverEnabled = this.IsPartitionLevelFailoverEnabled();
-                if (this.ShouldResolvePartitionKeyRange()
+                // The gateway generates the plan; a supplied partition key scopes the query, not the plan's endpoint.
+                if (request.OperationType != OperationType.QueryPlan
+                    && this.ShouldResolvePartitionKeyRange()
                     && !ReplicatedResourceClient.IsMasterResource(request.ResourceType)
                     && (request.ResourceType.IsPartitioned() || request.ResourceType == ResourceType.StoredProcedure))
                 {
@@ -375,22 +379,9 @@ namespace Microsoft.Azure.Cosmos
                 return; // User is explicitly controlling the session.
             }
 
-            string requestConsistencyLevel = request.Headers[HttpConstants.HttpHeaders.ConsistencyLevel];
-            bool isReadOrBatchRequest = request.IsReadOnlyRequest || request.OperationType == OperationType.Batch;
-            bool requestHasConsistencySet = !string.IsNullOrEmpty(requestConsistencyLevel) && isReadOrBatchRequest; // Only read requests can have their consistency modified
-            
-            bool sessionConsistencyApplies =
-                (!requestHasConsistencySet && defaultConsistencyLevel == ConsistencyLevel.Session) ||
-                (requestHasConsistencySet
-                    && string.Equals(requestConsistencyLevel, GatewayStoreModel.sessionConsistencyAsString, StringComparison.OrdinalIgnoreCase));
-
-            bool isMultiMasterEnabledForRequest = globalEndpointManager.CanUseMultipleWriteLocations(request);
-
-            if (!sessionConsistencyApplies
-                || (!isReadOrBatchRequest
-                    && !isMultiMasterEnabledForRequest))
+            if (!GatewayStoreModel.IsSessionTokenApplicable(request, defaultConsistencyLevel, globalEndpointManager))
             {
-                return; // Only apply the session token in case of session consistency and the request is read only or read/write on multimaster
+                return;
             }
 
             (bool isSuccess, string sessionToken) = await GatewayStoreModel.TryResolveSessionTokenAsync(
@@ -403,6 +394,31 @@ namespace Microsoft.Azure.Cosmos
             {
                 request.Headers[HttpConstants.HttpHeaders.SessionToken] = sessionToken;
             }
+        }
+
+        /// <summary>
+        /// Only apply the session token in case of session consistency and the request is read only or read/write on multimaster.
+        /// Shared with <see cref="ThinClientStoreModel"/> so both paths agree on when a session token is sent.
+        /// </summary>
+        internal static bool IsSessionTokenApplicable(
+            DocumentServiceRequest request,
+            ConsistencyLevel defaultConsistencyLevel,
+            IGlobalEndpointManager globalEndpointManager)
+        {
+            string requestConsistencyLevel = request.Headers[HttpConstants.HttpHeaders.ConsistencyLevel];
+            bool isReadOrBatchRequest = request.IsReadOnlyRequest || request.OperationType == OperationType.Batch;
+            bool requestHasConsistencySet = !string.IsNullOrEmpty(requestConsistencyLevel) && isReadOrBatchRequest; // Only read requests can have their consistency modified
+            
+            bool sessionConsistencyApplies =
+                (!requestHasConsistencySet && defaultConsistencyLevel == ConsistencyLevel.Session) ||
+                (requestHasConsistencySet
+                    && string.Equals(requestConsistencyLevel, GatewayStoreModel.sessionConsistencyAsString, StringComparison.OrdinalIgnoreCase));
+
+            bool isMultiMasterEnabledForRequest = globalEndpointManager.CanUseMultipleWriteLocations(request);
+
+            return sessionConsistencyApplies
+                && (isReadOrBatchRequest
+                    || isMultiMasterEnabledForRequest);
         }
 
         internal static async Task<Tuple<bool, string>> TryResolveSessionTokenAsync(

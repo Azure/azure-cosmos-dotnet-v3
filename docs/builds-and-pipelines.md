@@ -17,6 +17,7 @@ how to add to or troubleshoot them, and the conventions to follow.
 > **Quick links:** [Pipeline catalog](#pipeline-catalog) · [PR validation](#pr-validation-azure-pipelinesyml)
 > · [Templates](#reusable-templates) · [Test categories](#test-categories--filtering)
 > · [Live AAD tests](#live-account-aad-tests-multiregionaad) · [Adding to pipelines](#extending-the-pipelines)
+> · [Query-routing tests](#query-routing-tests)
 > · [Troubleshooting](#troubleshooting--diagnostics)
 
 ---
@@ -25,8 +26,8 @@ how to add to or troubleshoot them, and the conventions to follow.
 
 | Concept | Detail |
 | --- | --- |
-| **Agent pool** | Almost every job runs on the **`OneES`** 1ES-managed pool (Windows). A few opt into other images via `demands: ImageOverride -equals <image>` (e.g. `dotnet-ubuntu-latest` for the CTL Docker build) or a hosted `VmImage` (macOS/Linux in the cron pipeline). |
-| **.NET versions** | Jobs install **.NET 6.0 runtime + .NET 8.0 SDK** via `UseDotNet@2`. `build-internal.yml` also installs the **.NET 9.0 SDK**. Test projects target `net6.0`. |
+| **Agent pool** | Windows jobs run on the **`OneES`** 1ES-managed pool. Linux jobs run on **`OneES-Linux`**, pinned via `demands: ImageOverride -equals <image>` to `ubuntu-22.04` for query planning and `ubuntu-24.04` for the in-memory emulator. The PR pipeline also defaults to `OneES-Linux`; jobs with an explicit pool keep that pool. The CTL Docker build still selects `dotnet-ubuntu-latest` from `OneES`. |
+| **.NET versions** | Jobs install **.NET 6.0 runtime + .NET 8.0 SDK** via `UseDotNet@2`. `build-internal.yml` also installs the **.NET 9.0 SDK**. Core/Encryption test projects target `net6.0`; Custom unit/emulator projects declare `net6.0;net8.0`. Installing an SDK does not by itself prove execution on its runtime. |
 | **Build flags** | Compile-time feature flags gate different SDK surfaces: `IsPreview=true` (the `-preview` package), `INTERNAL` / friend-assembly + dogfood surface (`build-internal.yml`), `SdkProjectRef` / `OSSProjectRef` (source vs NuGet references for the encryption/benchmark parity builds). Versions and constants are centralized in [`Directory.Build.props`](../Directory.Build.props) — do **not** change them casually. |
 | **Emulator** | Windows integration tests need the Cosmos DB emulator, installed/started by [`templates/emulator-setup.yml`](../templates/emulator-setup.yml) (see [Emulator setup](#emulator-setup-emulator-setupyml)). |
 | **Test selection** | Everything is driven by MSTest `TestCategory` filters passed to `dotnet test --filter`. See [Test categories](#test-categories--filtering). |
@@ -64,15 +65,19 @@ The gate every PR to `main` / `releases/*` must pass. It excludes doc-only chang
 
 | Template | What it verifies |
 | --- | --- |
+| [`build-linux-queryplaninterop.yml`](../templates/build-linux-queryplaninterop.yml) | Linux native query planning (x64 + emulated ARM64), native loading in runtime images, and live-account regressions on `OneES-Linux`. Requires Docker access (including privileged containers for pinned QEMU/binfmt registration) and PowerShell (`pwsh`); .NET is installed by `UseDotNet@2`. |
+| [`build-inmemory-emulator.yml`](../templates/build-inmemory-emulator.yml) | Shared PR, nightly, and focused in-memory emulator tests on `OneES-Linux` (`ubuntu-24.04`). Requires Rustup and Python 3; installs the pinned Rust toolchain and .NET versions in the job. |
 | [`static-tools.yml`](../templates/static-tools.yml) | Builds with the PREVIEW flag; runs security/compliance scanners (most currently gated off — see the template). |
 | [`nuget-pack.yml`](../templates/nuget-pack.yml) | The SDK still packs into a valid NuGet package (`ReleasePackage: false` here — no publish). |
 | [`build-ctl.yml`](../templates/build-ctl.yml) | The [CTL runner](../Microsoft.Azure.Cosmos.Samples/Tools/CTL) builds. |
 | [`build-samples.yml`](../templates/build-samples.yml) | The [samples](../Microsoft.Azure.Cosmos.Samples/Usage) build. |
-| [`build-test.yml`](../templates/build-test.yml) | **The core** — unit tests, emulator tests (4 parallel category buckets), flaky retries, coverage, perf baseline, encryption emulator tests. |
+| [`build-test.yml`](../templates/build-test.yml) | **The core** — core and Encryption/Custom companion unit tests, emulator tests (4 parallel category buckets), flaky retries, coverage, perf baseline, encryption emulator tests. |
 | [`build-internal.yml`](../templates/build-internal.yml) | The solution builds under the `INTERNAL` flag (dogfood / friend-assembly surface). |
-| [`build-preview.yml`](../templates/build-preview.yml) | The PREVIEW-flag build + preview unit tests + encryption/benchmark surface-area parity. |
+| [`build-preview.yml`](../templates/build-preview.yml) | The PREVIEW-flag build + core and Encryption/Custom companion preview unit tests + encryption/benchmark surface-area parity. |
 | [`build-benchmark.yml`](../templates/build-benchmark.yml) | The [benchmark tool](../Microsoft.Azure.Cosmos.Samples/Tools/Benchmark) builds (GA + preview). |
 | [`build-thinclient.yml`](../templates/build-thinclient.yml) | Thin-client protocol emulator tests. |
+| [`build-query-routing.yml`](../templates/build-query-routing.yml) | Dedicated emulator and read-only live query-routing jobs in PR CI; live credentials are restricted to non-fork runs. |
+| [`build-linux-queryplaninterop.yml`](../templates/build-linux-queryplaninterop.yml) | Linux native query-plan ABI, routing and baseline tests, plus native-library loading in supported runtime images. |
 | [`build-test-aad.yml`](../templates/build-test-aad.yml) | **Live-account AAD (Entra ID) tests** — see [that section](#live-account-aad-tests-multiregionaad). Self-skips until its service connection is set. |
 
 **External contributors:** the CI won't auto-run for forked PRs; a maintainer starts it with an
@@ -146,7 +151,7 @@ The heart of CI. It defines a set of **parallel jobs** (all on `OneES`):
 
 | Job | Runs |
 | --- | --- |
-| `Microsoft.Azure.Cosmos.Tests` | Unit tests (no emulator, no endpoint). `retryCountOnTaskFailure: 2`. |
+| `Microsoft.Azure.Cosmos.Tests` | Core unit tests (no emulator, no endpoint), `retryCountOnTaskFailure: 2`; then explicit Encryption and Custom unit tasks when `IncludeEncryption` is true, without new automatic retries. Custom retains both declared test TFMs. |
 | `…Tests Flaky` | Unit tests filtered to `TestCategory=Flaky`, retried up to 4×. |
 | `…Tests Coverage` | Unit tests in Debug with Coverlet → Cobertura report (gated on `IncludeCoverage`). |
 | `PerformanceTests` | Builds + runs the micro-benchmarks with `--BaselineValidation` (gated on `IncludePerformance`, 120-min timeout). |
@@ -157,9 +162,84 @@ The heart of CI. It defines a set of **parallel jobs** (all on `OneES`):
 | `EmulatorTests … MultiRegion` | `TestCategory=MultiRegion` against a live multi-region account (`COSMOSDB_MULTI_REGION`). |
 | `EmulatorTests … MultiMaster` | `TestCategory=MultiMaster` against a live multi-master account (`COSMOSDB_MULTIMASTER`). |
 
+Encryption and Custom unit tasks forward caller filters, OS and configuration,
+use `SdkProjectRef=false` for package-backed execution, and default an empty
+configuration to `Debug`. Their preview tasks use `IsPreview=true` in the
+existing parity jobs and run even when emulator tests are disabled.
+
+Run both unit projects from the repository root (no emulator required):
+
+```shell
+dotnet test Microsoft.Azure.Cosmos.Encryption/tests/Microsoft.Azure.Cosmos.Encryption.Tests/Microsoft.Azure.Cosmos.Encryption.Tests.csproj --configuration Release /p:SdkProjectRef=false
+dotnet test Microsoft.Azure.Cosmos.Encryption.Custom/tests/Microsoft.Azure.Cosmos.Encryption.Custom.Tests/Microsoft.Azure.Cosmos.Encryption.Custom.Tests.csproj --configuration Release /p:SdkProjectRef=false
+```
+
+Add `/p:IsPreview=true` to reproduce preview units, or `--filter` to select
+specific tests. Leave `--framework` unset to run both Custom target frameworks
+(`net6.0;net8.0`); Encryption targets `net6.0`. Custom's default core package is
+`3.41.0-preview.0` even without `IsPreview=true`.
+
+For service tests, use the corresponding `tests/EmulatorTests/*.csproj` with
+the same configuration and reference flags after the [emulator setup](#emulator-setup-emulator-setupyml)
+below. The existing Custom emulator job has no separate preview counterpart;
+source-reference parity builds do not execute service tests.
+
 Buckets 1 and 2 exist purely to **parallelize** the large emulator suite and shorten PR feedback
 time. Every emulator job pulls in `emulator-setup.yml` and sets
 `AZURE_COSMOS_NON_STREAMING_ORDER_BY_FLAG_DISABLED: true`.
+
+### Linux native query planning (`build-linux-queryplaninterop.yml`)
+
+Native planner, ABI, routing and baseline tests run on native x64 and QEMU-emulated
+ARM64, including `CosmosTargetsInteropPublishTests` and its SDK pack/publish/restore
+subprocesses in both legs. ARM64 uses ARM64 binaries under emulation on an x64 host,
+not native ARM64 hardware. The test container receives `QPIARCH`; the native-planning
+sentinel checks `RuntimeInformation.ProcessArchitecture` against it so an accidental
+x64 test process cannot satisfy an ARM64 run.
+
+Both emulated lanes register the digest-pinned `Arm64EmulatorImage` rather than
+Ubuntu 22.04's older QEMU package, replacing only the ARM64 binfmt handler.
+Older QEMU versions have known .NET restore/JIT failures (see
+[dotnet/sdk#43405](https://github.com/dotnet/sdk/issues/43405)); updating the emulator
+preserves ARM64 coverage without disabling NuGet auditing or runtime memory protections.
+The installed emulator version is printed in the job log.
+
+The ARM64 test container mounts the host's restored NuGet global-packages directory
+at the same path and passes it through `NUGET_PACKAGES`, avoiding a second cold
+package download while keeping auditing enabled. SDK commands in the packaging
+fixture use a five-minute default timeout on both architectures; pack has an explicit
+ten-minute limit. Pack uses normal MSBuild
+verbosity to show restore/build progress without a diagnostic environment dump.
+The fixture varies only `PackageVersion` for cache isolation, preserving the SDK's
+normal assembly identity so the initial AnyCPU build can be reused.
+Source-reference publish probes also set `AppendRuntimeIdentifierToOutputPath=false`
+to reuse the managed library outputs instead of rebuilding them under each RID.
+The requested `RuntimeIdentifier` is retained for native-asset selection, which the
+existing publish assertions continue to verify.
+Timed-out commands terminate their process tree and report captured stdout/stderr.
+The fixture also forwards both child streams as they arrive. Since MSTest buffers
+test-console output, CI sets `COSMOS_TEST_DOTNET_OUTPUT_LOG` to a file in the mounted
+results directory and tails it from outside the test process. Pack/publish progress
+therefore reaches the job console before the command or test finishes, while full
+stdout/stderr remain available for assertions and timeout diagnostics.
+
+The forwarding mechanism can be checked on Windows x64 without Linux or QEMU:
+
+```powershell
+$env:COSMOS_TEST_DOTNET_OUTPUT_LOG = Join-Path $env:TEMP 'cosmos-dotnet-commands.log'
+New-Item -ItemType File -Path $env:COSMOS_TEST_DOTNET_OUTPUT_LOG -Force | Out-Null
+dotnet test Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.Tests\Microsoft.Azure.Cosmos.Tests.csproj --framework net6.0 --configuration Debug --filter 'FullyQualifiedName~CosmosTargetsInteropPublishTests.CommandTimeoutPreservesCapturedOutput'
+Remove-Item Env:\COSMOS_TEST_DOTNET_OUTPUT_LOG
+```
+
+In another PowerShell terminal, run
+`Get-Content (Join-Path $env:TEMP 'cosmos-dotnet-commands.log') -Wait`.
+The probe's stdout/stderr markers must appear while it is still running, before
+the expected timeout is caught and the test passes.
+
+The runner checks the test-command exit code and requires a nonempty TRX file
+before inspecting the native-planning sentinels. An aborted run or missing results
+must not be reported as a native-planner assertion failure.
 
 ### Emulator setup (`emulator-setup.yml`)
 
@@ -186,7 +266,7 @@ with comparable flags (see [CONTRIBUTING](../CONTRIBUTING.md#usage-of-cosmos-db-
 | [`nuget-pack.yml`](../templates/nuget-pack.yml) | Build + `dotnet pack` the SDK. When `ReleasePackage: true`: also `.snupkg` symbols, SBOM (`ManifestGeneratorTask@0`), and `AzureFileCopy@6` to the `azuresdkpartnerdrops` `drops` container under `cosmosdb/csharp/<BlobVersion>` (optionally cleaning first). |
 | [`static-tools.yml`](../templates/static-tools.yml) | Preview build + security scanners (BinSkim/CredScan/PoliCheck/AntiMalware/ComponentGovernance — several currently gated off with `condition: eq(1,2)`). |
 | [`build-internal.yml`](../templates/build-internal.yml) | Builds `Microsoft.Azure.Cosmos.sln` with `DefineConstants="DOCDBCLIENT COSMOSCLIENT NETSTANDARD20 INTERNAL"`; installs .NET 6/8/9. |
-| [`build-preview.yml`](../templates/build-preview.yml) | Preview-flag build, preview unit tests (+ flaky retries), and encryption **surface-area parity** builds (preview vs NuGet vs GA, `SdkProjectRef` combos) to catch missing abstract-member overrides. |
+| [`build-preview.yml`](../templates/build-preview.yml) | Preview-flag build, core preview unit tests (+ flaky retries), explicit Encryption/Custom preview units, and encryption **surface-area parity** builds (preview vs NuGet vs GA, `SdkProjectRef` combos) to catch missing abstract-member overrides. |
 | [`build-benchmark.yml`](../templates/build-benchmark.yml) | Builds `CosmosBenchmark.sln` GA (`OSSProjectRef=true`) and preview. |
 | [`build-samples.yml`](../templates/build-samples.yml) / [`build-ctl.yml`](../templates/build-ctl.yml) | Build the samples solution / the CTL tool solution. |
 | [`build-thinclient.yml`](../templates/build-thinclient.yml) | Emulator tests for the ThinClient protocol; sets `AZURE_COSMOS_THIN_CLIENT_ENABLED: True` and the `COSMOSDB_THINCLIENT*` connection strings. |
@@ -214,6 +294,9 @@ categories is how you predict *where* a test runs.
 | `MultiMaster` | `build-test.yml` MultiMaster job, live `COSMOSDB_MULTIMASTER` account. |
 | `MultiRegionAad` | `build-test-aad.yml`, live AAD account (see below). |
 | `ThinClient` | `build-thinclient.yml`. |
+| `QueryRoutingEmulator` | Dedicated `build-query-routing.yml` job in the PR pipeline; excluded from both general emulator buckets. |
+| `QueryRoutingLive` | Dedicated `dotnet-v3-ci` live job on non-fork PRs and manual runs; excluded from both general emulator buckets. |
+| `QueryRoutingCalibration` | Manual calibration only; excluded from live CI qualification. |
 | `ClientTelemetryEmulator` / `Query` / `ReadFeed` / `Batch` / `ChangeFeed` | Emulator **bucket 1**. |
 | `ClientTelemetryRelease` | Official release `TelemetryToService` job only. |
 | `LongRunning` | Excluded from the fast buckets. |
@@ -230,9 +313,84 @@ See [CONTRIBUTING → Tests](../CONTRIBUTING.md#tests) for the unit vs emulator 
 
 ---
 
+## Query-routing tests
+
+[`build-query-routing.yml`](../templates/build-query-routing.yml) builds the existing
+`net6.0` emulator-test project with the standard .NET 6 runtime / .NET 8 SDK setup,
+then runs tests directly through `DotNetCoreCLI@2`. Native test publishing supplies
+the Azure DevOps Tests tab with per-case results and TRX attachments, while the
+detailed console logger exposes test output in the job log, including failures.
+[`Verify-QueryRoutingTestResults.ps1`](../tools/Verify-QueryRoutingTestResults.ps1)
+only checks the generated results; it does not execute tests or capture console output.
+
+- **PR emulator job:** reuses `emulator-setup.yml`, requires eight passing cases, and needs
+  only the existing `EMULATORMSIURL` pipeline variable. No query-routing credentials are mapped
+  into this job. Tests use isolated loopback fixtures and exercise Direct/Gateway V1 through
+  Routing/Compute Gateway endpoints.
+- **PR/manual live job:** `dotnet-v3-ci` runs live qualification for same-repository PRs
+  and manual builds, not fork PRs. It runs serially, never provisions or mutates fixtures,
+  does not install the emulator, and does not retry failed RU assertions. The existing
+  `/azp run dotnet-v3-ci` PR-comment command can rerun CI subject to its normal trigger and
+  permission rules; it does not bypass the non-fork safeguard.
+- **Result gate:** the native task clears old TRX files from its job's temporary directory,
+  publishes the current TRX even when tests fail, and fails on a nonzero test-command exit.
+  The separate verifier requires one TRX and the exact case matrix. Live CI selects 37 cases (calibration is
+  separate): currently 34 pass and three named HPK rows are disabled for the known
+  service issue in backend EPK-bound handling. Only those exact identities with that exact service-issue reason
+  may be inconclusive. Failed cases, missing/duplicate cases, unexpected skips, and stale or
+  missing TRX files fail the job. Re-enabled rows may pass; remove the skip allowlist when the
+  service fix is deployed.
+
+### Prepare the live lane
+
+Populate these **secret ADO variables** in `dotnet-v3-ci` (definition 63), or in its
+authorized secret variable group. Each is mapped to the same-named environment variable only
+on the live test step:
+
+| Secret ADO variable | Prepared account role |
+| --- | --- |
+| `AZURE_COSMOS_QUERY_ROUTING_V1_EPK_OFF_CONNECTION_STRING` | Gateway V1, EPK index disabled |
+| `AZURE_COSMOS_QUERY_ROUTING_V1_EPK_ON_CONNECTION_STRING` | Gateway V1, EPK index enabled |
+| `AZURE_COSMOS_QUERY_ROUTING_V2_EPK_OFF_CONNECTION_STRING` | Gateway V2-capable, EPK index disabled |
+| `AZURE_COSMOS_QUERY_ROUTING_V2_EPK_ON_CONNECTION_STRING` | Gateway V2-capable, EPK index enabled |
+
+Use the existing Key Vault-to-ADO secret binding and authorize its variable group for this
+pipeline. The upstream vault and secret IDs are managed outside the repository; no new vault
+or service connection is required by this job. Keep values secret and out of YAML, command
+arguments, logs, and checked-in settings. Populate all four before enabling/queuing the job:
+missing or unresolved variables are hard failures, not a green skipped lane.
+
+The read-only connection strings must access the existing `TestDB/HashV1`, `HashV2`, and `HPK`
+fixtures with 200,000 total / 100,000 `abc` documents, completed indexing, and the calibrated
+partition/index/topology fingerprints. Use read-only keys where available; do not seed, scale,
+split, merge, or change indexing during qualification. The agent needs Windows x64, account
+HTTPS/HTTP2 proxy connectivity, and Direct-mode replica connectivity. No emulator configuration
+or `EMULATORMSIURL` is needed for the live job.
+
+### Local reproduction
+
+The native task sets strict opt-in through its step environment. Locally, set the same
+variables and select either the emulator filter below or the live filter
+`TestCategory=QueryRoutingLive&TestCategory!=QueryRoutingCalibration`. Use a fresh results
+directory for each run. Existing local emulator endpoint overrides remain local.
+
+```powershell
+dotnet build Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.EmulatorTests\Microsoft.Azure.Cosmos.EmulatorTests.csproj --configuration Release --framework net6.0 /p:OS=Windows --verbosity minimal
+$env:AZURE_COSMOS_QUERY_ROUTING_TEST_MODE = 'emulator' # or live
+$env:AZURE_COSMOS_QUERY_ROUTING_REQUIRED = 'true'
+$results = Join-Path $env:TEMP ([Guid]::NewGuid().ToString('N'))
+dotnet test Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.EmulatorTests\Microsoft.Azure.Cosmos.EmulatorTests.csproj --no-build --no-restore --framework net6.0 --configuration Release /p:OS=Windows --filter 'TestCategory=QueryRoutingEmulator' --logger trx --results-directory $results --logger 'console;verbosity=detailed' --verbosity normal -- RunConfiguration.MaxCpuCount=1 MSTest.Parallelize.Workers=1
+.\tools\Verify-QueryRoutingTestResults.ps1 -Mode emulator -ResultsDirectory $results
+```
+
+Set the four connection-string variables in the local process before the live command. The
+results directory contains the TRX; CI's native test task publishes it even on failure.
+RU calibration is deliberately not automatic: use `TestCategory=QueryRoutingCalibration`
+only when explicitly recalibrating the prepared fixture.
+
 ## Live-account AAD tests (`MultiRegionAad`)
 
-These authenticate to a **real, AAD-only** Cosmos DB account using a real Entra token
+These authenticate to a **real** Cosmos DB account using a real Entra token
 (data-plane RBAC) — the counterpart to the key-based `MultiRegion` live tests. They live in
 `Microsoft.Azure.Cosmos.EmulatorTests` under `[TestCategory("MultiRegionAad")]` and are wired into
 the PR and nightly pipelines via [`build-test-aad.yml`](../templates/build-test-aad.yml). The job
@@ -247,9 +405,56 @@ ADO service connection (Workload Identity Federation, no secret)
     → SDK DefaultAzureCredential → AzureCliCredential acquires a Cosmos data-plane token
 ```
 
-The tests set `COSMOSDB_MULTI_REGION_AAD` (the account endpoint) and
-`COSMOSDB_AAD_USE_DEFAULT_CREDENTIAL=true`; `TestCommon` resolves the credential accordingly and
-skips with `Assert.Inconclusive` if endpoint/credentials/resources aren't configured.
+Both pipelines pass the existing secret `$(COSMOSDB_MULTI_REGION)` through
+`MultiRegionConnectionString` to the AAD template. `TestCommon.GetAadAccountEndpoint()` extracts
+only `AccountEndpoint` from that connection string. The AAD client is created with this endpoint
+and an Entra `TokenCredential`; it does not use `AccountKey` for authentication. The same account
+therefore serves both key-based and AAD tests without a second endpoint variable.
+
+The CI template clears the optional `COSMOSDB_MULTI_REGION_AAD` override so a stale value
+cannot redirect AAD tests to a different account. Local tests may still use that override for
+a dedicated AAD-only account. Keep account, subscription and tenant values out of source.
+
+The template sets `COSMOSDB_AAD_USE_DEFAULT_CREDENTIAL=true` and
+`COSMOSDB_AAD_STRICT=true`. Missing credentials, permissions or resources fail CI rather than
+silently skipping the tests; local non-strict runs may use `Assert.Inconclusive`.
+
+### Isolated CFP checkpoint validation
+
+`ChangeFeed/CosmosAadLiveLeaseTests.cs` runs 100 sequential checkpoints through the
+real CFP checkpointer and lease updater for each lease representation in both Gateway
+and Direct mode. It is included automatically in the `MultiRegionAad` CI job.
+It requires 100 successful lease Replaces, zero 412s, zero conflict-recovery reads,
+each request's If-Match matching the preceding response ETag, and bodyless write responses.
+Setup and final verification reads are excluded from these counts.
+
+The test reuses `AadLiveTestDb/AadLiveTestContainer` (`/pk`). Lease documents have no
+`pk` property, so it uses `PartitionKey.None` and the existing non-partitioned lease
+request-options factory. Unique lease IDs isolate runs; cleanup deletes only each
+test's lease. No databases or containers are created or deleted, no processor host
+or renewal loop is started, and no new service connection or fixture is required.
+This tests lease checkpoint persistence, not full processor startup or `/id` lease
+container provisioning. Do not redirect the ordinary emulator `ChangeFeed` tests
+to a live account: their base fixture deletes databases.
+
+To run only this regression locally, sign in with `az login --tenant <tenant-id>`,
+set `COSMOSDB_MULTI_REGION_AAD` to the test account's endpoint,
+`COSMOSDB_AAD_USE_DEFAULT_CREDENTIAL=true`, and `COSMOSDB_AAD_STRICT=true`.
+The signed-in identity needs Cosmos DB data-plane permissions on the existing fixture.
+Remove stale service-principal credential variables if using Azure CLI authentication.
+Use .NET 8 SDK with the .NET 6 runtime, then run from the repository root:
+
+```bash
+dotnet test Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.EmulatorTests/Microsoft.Azure.Cosmos.EmulatorTests.csproj \
+  -c Release --filter 'FullyQualifiedName~CosmosAadLiveLeaseTests' \
+  --logger 'trx;LogFileName=cfp-live.trx'
+```
+
+Require all four cases to pass with no skips. The TRX records request counts, RU
+charges, and elapsed time for each checkpoint loop; timing is diagnostic, not an
+allocation or latency benchmark. Run the same test against the unfixed updater to
+confirm it detects stale ETags; do not treat general live-suite success as a
+substitute for these specific results.
 
 ### Why an app registration (not the build-agent MI)
 
@@ -260,16 +465,23 @@ The working pattern is a **single-tenant app registration created in the account
 service principal holds the Cosmos role. (An app-registration federated credential also sidesteps
 the corp policy that blocks *managed-identity* federated credentials.)
 
-### The account & identity (current setup)
+### Required account and identity configuration
 
 | Item | Value |
 | --- | --- |
-| Account | `dotnet-v3-multiregion` (AAD-only), RG `dotnet-v3-ci-pipelines`, sub `chrande-CosmosDB-SDK-CI` |
+| Account | Shared with the normal MultiRegion lane through secret `COSMOSDB_MULTI_REGION` |
+| Account tenant / subscription | Configured in the ARM service connection; must match the selected account |
 | DB / container | `AadLiveTestDb` / `AadLiveTestContainer` (`/pk`) — pre-created (data-plane identity can't create them) |
-| App registration | `dotnet-v3-aad-ci-app` (single-tenant, in the account's tenant) |
+| App registration | Single-tenant application in the account's tenant |
 | ADO service connection | `dotnet-v3-aad-ci` (ARM, Workload Identity Federation, saved *without verification*) |
 | Data-plane role | Cosmos DB Built-in Data Contributor (`…0002`) on the account → the app SP |
-| Control-plane role | **Reader** on RG `dotnet-v3-ci-pipelines` → the app SP (see gotcha below) |
+| Control-plane role | **Reader** on the account's resource group → the app SP (see gotcha below) |
+
+During rotation, update `COSMOSDB_MULTI_REGION` in every consuming CI/nightly pipeline and
+reconcile the service connection's tenant/subscription, identity, roles and fixture. These tests
+always authenticate with Entra tokens even though the shared account also supports keys.
+Do not disable an existing AAD-only account policy; dedicated local AAD-only tests can use their
+optional endpoint override.
 
 ### Setting it up from scratch (runbook)
 
@@ -279,7 +491,8 @@ the corp policy that blocks *managed-identity* federated credentials.)
 3. **Grant its service principal** the Cosmos data-plane role — note this uses the **SP object id**
    (enterprise-application object id), *not* the app-registration object id:
    ```
-   az cosmosdb sql role assignment create -a dotnet-v3-multiregion -g dotnet-v3-ci-pipelines \
+   az cosmosdb sql role assignment create -a <account-name> -g <resource-group> \
+     --subscription <subscription-id> \
      --role-definition-id 00000000-0000-0000-0000-000000000002 \
      --principal-id <SP-object-id> --scope "/"
    ```
@@ -295,10 +508,13 @@ the corp policy that blocks *managed-identity* federated credentials.)
    ```
    az role assignment create --assignee-object-id <SP-object-id> \
      --assignee-principal-type ServicePrincipal --role "Reader" \
-     --scope "/subscriptions/<sub>/resourceGroups/dotnet-v3-ci-pipelines"
+     --scope "/subscriptions/<subscription-id>/resourceGroups/<resource-group>"
    ```
-7. **Set `AadServiceConnection`** (and `AadAccountEndpoint`) in `azure-pipelines.yml` and
-   `azure-pipelines-nightly.yml`. The job now runs.
+7. **Configure the existing secret `COSMOSDB_MULTI_REGION`** in every consuming CI/nightly
+   pipeline with the shared account's connection string. Keep `MultiRegionConnectionString`
+   bound to `$(COSMOSDB_MULTI_REGION)` in both YAMLs and select the configured ARM connection
+   via `AadServiceConnection`. Keep connection strings secret; never log or commit their values.
+   Subsequent account rotations update this shared secret, not SDK source.
 
 ### AAD gotchas (learned the hard way)
 
@@ -331,6 +547,8 @@ variant (`build-test-msdata.yml`) in sync if the change should apply there too.
 connection string as a template parameter, surface it as an env var, and gate the job with a
 `condition` so it self-skips when unconfigured (as `build-test-aad.yml` does with
 `AadServiceConnection`).
+Required qualification lanes such as query routing instead fail closed on missing secrets
+or prerequisites; do not silently skip their active case matrix.
 
 **Add a whole new pipeline** — create `azure-pipelines-<name>.yml` in the repo root, compose the
 existing `templates/`, then create the ADO pipeline definition pointing at it. Reuse `OneES`,

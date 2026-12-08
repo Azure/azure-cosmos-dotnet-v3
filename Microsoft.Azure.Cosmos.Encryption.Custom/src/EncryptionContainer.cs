@@ -88,10 +88,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                             cancellationToken);
                     }
 
-                    encryptableItem.SetDecryptableItem(
-                        EncryptionProcessor.BaseSerializer.FromStream<JObject>(responseMessage.Content),
-                        this.Encryptor,
-                        this.CosmosSerializer);
+                    this.SetDecryptableItemIfContentAvailable(encryptableItem, responseMessage);
 
                     return new EncryptionItemResponse<T>(
                         responseMessage,
@@ -340,10 +337,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                             cancellationToken);
                     }
 
-                    encryptableItem.SetDecryptableItem(
-                        EncryptionProcessor.BaseSerializer.FromStream<JObject>(responseMessage.Content),
-                        this.Encryptor,
-                        this.CosmosSerializer);
+                    this.SetDecryptableItemIfContentAvailable(encryptableItem, responseMessage);
 
                     return new EncryptionItemResponse<T>(
                         responseMessage,
@@ -480,10 +474,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                             cancellationToken);
                     }
 
-                    encryptableItem.SetDecryptableItem(
-                        EncryptionProcessor.BaseSerializer.FromStream<JObject>(responseMessage.Content),
-                        this.Encryptor,
-                        this.CosmosSerializer);
+                    this.SetDecryptableItemIfContentAvailable(encryptableItem, responseMessage);
 
                     return new EncryptionItemResponse<T>(
                         responseMessage,
@@ -1079,6 +1070,27 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 cancellationToken);
 
             return new DecryptedResponseMessage(responseMessage, decryptedContent);
+        }
+
+        private void SetDecryptableItemIfContentAvailable(
+            EncryptableItem encryptableItem,
+            ResponseMessage responseMessage)
+        {
+            if (!responseMessage.IsSuccessStatusCode)
+            {
+                using (responseMessage)
+                {
+                    responseMessage.EnsureSuccessStatusCode();
+                }
+            }
+
+            if (responseMessage.Content != null)
+            {
+                encryptableItem.SetDecryptableItem(
+                    EncryptionProcessor.BaseSerializer.FromStream<JObject>(responseMessage.Content),
+                    this.Encryptor,
+                    this.CosmosSerializer);
+            }
         }
 
         private async Task<List<T>> DecryptChangeFeedDocumentsAsync<T>(

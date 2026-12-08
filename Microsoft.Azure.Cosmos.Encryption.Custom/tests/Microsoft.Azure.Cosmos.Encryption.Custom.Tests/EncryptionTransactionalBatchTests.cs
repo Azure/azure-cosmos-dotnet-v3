@@ -356,7 +356,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [DataRow("Upsert")]
         public async Task EncryptedWrite_ContainerStreamDefault_UsesNewtonsoftForWriteAndResponse(string operation)
         {
-            Mock<Encryptor> encryptor = CreateMdeEncryptor("dekId");
+            Encryptor encryptor = TestEncryptorFactory.CreateMde("dekId");
             Stream encryptedPayload = null;
             EncryptionTransactionalBatch batch = CreateBatch(
                 setupOperation: inner =>
@@ -380,7 +380,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                             break;
                     }
                 },
-                encryptor: encryptor.Object,
+                encryptor: encryptor,
                 defaultJsonProcessor: JsonProcessor.Stream,
                 resultStreamFactory: _ => Copy(encryptedPayload));
             EncryptionTransactionalBatchItemRequestOptions requestOptions = new ()
@@ -423,7 +423,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [TestMethod]
         public async Task EncryptedWrite_ExplicitStream_UsesStreamForWriteAndResponse()
         {
-            Mock<Encryptor> encryptor = CreateMdeEncryptor("dekId");
+            Encryptor encryptor = TestEncryptorFactory.CreateMde("dekId");
             Stream encryptedPayload = null;
             TransactionalBatchItemRequestOptions forwardedRequestOptions = null;
             EncryptionTransactionalBatch batch = CreateBatch(
@@ -437,7 +437,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                         forwardedRequestOptions = options;
                     })
                     .Returns(inner.Object),
-                encryptor: encryptor.Object,
+                encryptor: encryptor,
                 resultStreamFactory: _ => Copy(encryptedPayload));
             EncryptionTransactionalBatchItemRequestOptions requestOptions = new ()
             {
@@ -663,11 +663,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             string jsonProcessor,
             bool innerDisposeThrows)
         {
-            Mock<Encryptor> encryptor = CreateMdeEncryptor("dekId");
+            Encryptor encryptor = TestEncryptorFactory.CreateMde("dekId");
             TrackingStream[] encryptedStreams =
             {
-                await CreateTrackingEncryptedPayloadAsync(encryptor.Object),
-                await CreateTrackingEncryptedPayloadAsync(encryptor.Object),
+                await CreateTrackingEncryptedPayloadAsync(encryptor),
+                await CreateTrackingEncryptedPayloadAsync(encryptor),
             };
             Stream[] decryptedStreams = null;
             int innerDisposeCount = 0;
@@ -677,7 +677,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                     .Setup(b => b.ReadItem(It.IsAny<string>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
                     .Returns(inner.Object),
                 resultCount: encryptedStreams.Length,
-                encryptor: encryptor.Object,
+                encryptor: encryptor,
                 defaultJsonProcessor: Enum.Parse<JsonProcessor>(jsonProcessor),
                 resultStreamFactory: index => encryptedStreams[index],
                 setupResponse: inner => inner.Protected()
@@ -766,8 +766,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [TestMethod]
         public async Task ExecuteAsync_WhenLaterResultDecryptionFails_ConsumesMetadataAndDisposesInnerResponse()
         {
-            Mock<Encryptor> encryptor = CreateMdeEncryptor("dekId");
-            TrackingStream encryptedStream = await CreateTrackingEncryptedPayloadAsync(encryptor.Object);
+            Encryptor encryptor = TestEncryptorFactory.CreateMde("dekId");
+            TrackingStream encryptedStream = await CreateTrackingEncryptedPayloadAsync(encryptor);
             MemoryStream malformedStream = new (Encoding.UTF8.GetBytes("{not-json"));
             int innerDisposeCount = 0;
             Mock<TransactionalBatchResponse> failedResponse = CreateResponse(
@@ -789,7 +789,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             inner.SetupSequence(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
                 .ReturnsAsync(failedResponse.Object)
                 .ReturnsAsync(successfulResponse.Object);
-            EncryptionTransactionalBatch batch = CreateBatch(inner, encryptor.Object);
+            EncryptionTransactionalBatch batch = CreateBatch(inner, encryptor);
             batch.ReadItem("valid");
             batch.ReadItem("invalid");
 
@@ -816,59 +816,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 encryptor ?? Mock.Of<Encryptor>(),
                 Mock.Of<CosmosSerializer>(),
                 defaultJsonProcessor);
-        }
-
-        private static Mock<Encryptor> CreateMdeEncryptor(string dekId)
-        {
-            Mock<DataEncryptionKey> dataEncryptionKey = new ();
-            dataEncryptionKey.SetupGet(key => key.EncryptionAlgorithm)
-                .Returns(CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized);
-            dataEncryptionKey.Setup(key => key.GetEncryptByteCount(It.IsAny<int>()))
-                .Returns<int>(length => length);
-            dataEncryptionKey.Setup(key => key.GetDecryptByteCount(It.IsAny<int>()))
-                .Returns<int>(length => length);
-            dataEncryptionKey.Setup(key => key.EncryptData(It.IsAny<byte[]>()))
-                .Returns<byte[]>(TestCommon.EncryptData);
-            dataEncryptionKey.Setup(key => key.EncryptData(
-                    It.IsAny<byte[]>(),
-                    It.IsAny<int>(),
-                    It.IsAny<int>(),
-                    It.IsAny<byte[]>(),
-                    It.IsAny<int>()))
-                .Returns((byte[] input, int offset, int length, byte[] output, int outputOffset) =>
-                    TestCommon.EncryptData(input, offset, length, output, outputOffset));
-            dataEncryptionKey.Setup(key => key.DecryptData(It.IsAny<byte[]>()))
-                .Returns<byte[]>(TestCommon.DecryptData);
-            dataEncryptionKey.Setup(key => key.DecryptData(
-                    It.IsAny<byte[]>(),
-                    It.IsAny<int>(),
-                    It.IsAny<int>(),
-                    It.IsAny<byte[]>(),
-                    It.IsAny<int>()))
-                .Returns((byte[] input, int offset, int length, byte[] output, int outputOffset) =>
-                    TestCommon.DecryptData(input, offset, length, output, outputOffset));
-
-            Mock<Encryptor> encryptor = new ();
-            encryptor.Setup(instance => instance.GetEncryptionKeyAsync(
-                    dekId,
-                    It.IsAny<string>(),
-                    It.IsAny<CancellationToken>()))
-                .ReturnsAsync(dataEncryptionKey.Object);
-            encryptor.Setup(instance => instance.EncryptAsync(
-                    It.IsAny<byte[]>(),
-                    dekId,
-                    It.IsAny<string>(),
-                    It.IsAny<CancellationToken>()))
-                .ReturnsAsync((byte[] plaintext, string _, string _, CancellationToken _) =>
-                    TestCommon.EncryptData(plaintext));
-            encryptor.Setup(instance => instance.DecryptAsync(
-                    It.IsAny<byte[]>(),
-                    dekId,
-                    It.IsAny<string>(),
-                    It.IsAny<CancellationToken>()))
-                .ReturnsAsync((byte[] ciphertext, string _, string _, CancellationToken _) =>
-                    TestCommon.DecryptData(ciphertext));
-            return encryptor;
         }
 
         private static EncryptionTransactionalBatch CreateBatch(

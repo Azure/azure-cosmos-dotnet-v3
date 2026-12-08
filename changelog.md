@@ -19,22 +19,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
-#### Breaking Changes
+- [6220](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6220) Regions: Applications can use `Regions.NetherlandsNortheast` and `Regions.USNatNorth` when configuring preferred regions.
+- [6191](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6191) Query: Adds `CosmosClientOptions.FullTextStatisticsCacheMaxAge` to opt in to caching the full-text statistics used by Global-scoped hybrid search queries. While the cached document, word, and term counts are younger than the configured age (at least two minutes), queries skip the cross-partition statistics request, reducing latency and request charge. Reused statistics may not reflect recent writes. The cache is disabled by default. `CosmosClientOptions.FullTextStatisticsCacheMaxEntries` (default 256) limits the number of cached counts per client.
 
-- [6130](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6130) Hybrid search RRF now assigns a unique ordinal rank to every component result, including tied scores. Component score ties are broken by the decoded document ID portion of `_rid` in the component's sort direction, rather than by the encoded string. Final RRF score ties use decoded document IDs descending. Set `AZURE_COSMOS_HYBRID_SEARCH_USE_COMPETITION_RANKING=true` to restore the previous competition-ranking behavior.
+#### Breaking Changes
 
 #### Bugs Fixed
 
-- [6151](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6151) Query: Updates query-plan deserialization to preserve vector embedding policy paths alongside embedding text and recognize optional hybrid-search score combination metadata. This schema update does not enable `GenerateEmbeddings` or `CombinedScore` execution.
-- [6139](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6139) Query: Fixes an issue where a query whose `OFFSET`, `LIMIT`, or `TOP` value was fractional or too large for a 64-bit integer threw an unexpected `ArgumentOutOfRangeException` during client-side query parsing. These queries are now treated as parse failures.
-- [6138](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6138) CosmosElements: Fixes an issue where parsing an empty, whitespace-only, or malformed JSON payload threw an unexpected `InvalidOperationException`, `ArgumentException`, or `IndexOutOfRangeException`. These payloads are now reported as JSON parse failures.
-- Bulk execution now honors server-provided retry delays for individually throttled operations without blocking other operations in the same batch.
-- [6144](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6144) Bulk execution now honors server-provided retry delays for individually throttled operations without blocking other operations in the same batch.
+- [6239](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6239) Query: Gateway query planning no longer makes redundant requests for partition key ranges or container metadata when per-partition automatic failover or the partition-level circuit breaker is enabled. This applies to queries with or without a partition key.
+- [6230](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6230) Direct mode: When refreshing replica addresses still finds no primary for a write, the SDK stops retrying in that region. It can then retry in another eligible write region or return HTTP 503 with substatus 21015 (primary not found).
+- [6271](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6271) Query: Reduces unnecessary request charges for hierarchical partition-key queries and Gateway V2 queries by avoiding redundant effective partition-key filtering. Partial-key queries retain a full-prefix range fallback for compatibility with backends that do not yet honor partial-key headers, while preserving physical routing, explicit feed ranges, and continuation boundaries.
+- [6225](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6225) Query: Prevents hierarchical-partition-key queries from failing when a query plan contains redundant ranges fully covered by another range, including equivalent zero-padded boundaries when length-aware comparison is enabled. Errors for remaining invalid overlaps now identify the conflicting ranges.
+- [6214](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6214) Gateway V2 (thin client): Fixes requests that set an explicit session token covering multiple partition key ranges failing with 400 "Session token specified is invalid.". The token is now narrowed to the target partition key range.
+- [6210](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6210) Partition routing: Resumes partition-key range cache initialization from the last successfully read change-feed page after throttling retries are exhausted, avoiding redundant rereads from the beginning.
 
 #### Other Changes
 
+- Direct: Builds and bundles the managed transport implementation from SDK source instead of the separate Direct package, and obtains Windows native query planning from Microsoft.Azure.Cosmos.ServiceInterop 1.0.6. Existing Linux query-planning support is unchanged.
+- Direct: Aligns the bundled transport library's file and informational versions with its existing assembly version, 3.44.4.0, independent of SDK release versions.
+
+### <a name="3.65.0-preview.0"/> [3.65.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.65.0-preview.0) - 2026-11-06
+
+#### Bugs Fixed
+
+- [6147](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6147) Change Feed Processor: Fixes stale lease ETags after successful updates, avoiding unnecessary precondition failures and recovery reads during sequential checkpoints while preserving retries for concurrent updates.
+- [6141](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6141) Distributed Transactions (preview): Fixes operation results synthesized from bodyless or unusable responses reporting index `0` for every operation instead of the corresponding zero-based request index.
+- [6119](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6119) Distributed Transactions (preview): Isolates submitted operations from later additions to a read or write transaction, avoiding incorrect failures when interpreting a successful response. Each transaction instance still supports only one nonempty execution attempt.
+- [6119](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6119) Distributed Transactions (preview): Captures ETags, session tokens, and typed-patch conditions consistently when constructing the request, preventing changes to caller options during payload preparation from producing inconsistent option values.
+
+### <a name="3.64.0"/> [3.64.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.64.0) - 2026-11-06
+
+#### Features Added
+
+- [6169](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6169) Query: Adds opt-in local query planning on Linux x64 and ARM64 using `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX=true`, avoiding gateway query-plan requests when the native library is available.
+
+#### Breaking Changes
+
+#### Bugs Fixed
+
+- [6188](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6188) Query: Fixes hybrid search reciprocal rank fusion (RRF) results being ranked incorrectly when component scores are tied. Each result now receives a unique ordinal rank, with deterministic tie-breaking based on the decoded document ID portion of `_rid`.
+- [6151](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6151) Query: Updates query-plan deserialization to preserve vector embedding policy paths alongside embedding text and recognize optional hybrid-search score combination metadata. This schema update does not enable `GenerateEmbeddings` or `CombinedScore` execution.
+- [6139](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6139) Query: Fixes an issue where a query whose `OFFSET`, `LIMIT`, or `TOP` value was fractional or too large for a 64-bit integer threw an unexpected `ArgumentOutOfRangeException` during client-side query parsing. These queries are now treated as parse failures.
+- [6138](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6138) CosmosElements: Fixes an issue where parsing an empty, whitespace-only, or malformed JSON payload threw an unexpected `InvalidOperationException`, `ArgumentException`, or `IndexOutOfRangeException`. These payloads are now reported as JSON parse failures.
+- [6174](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6174) Diagnostics: Fixes an issue where serializing `CosmosDiagnostics` (for example with `ToString()`) while a request was still in flight could throw `InvalidOperationException: Collection was modified`. Contacted-replica, failed-replica, and contacted-region statistics are now recorded as immutable snapshots. See [#6155](https://github.com/Azure/azure-cosmos-dotnet-v3/issues/6155).
+- [6179](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6179) Partial hierarchical partition-key read feeds now retain their requested EPK
+  prefix across physical splits and continuation resume instead of reading the
+  complete child ranges.
+
+#### Other Changes
+
+- [6159](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6159) Direct: Completes the managed source import with transport, store, retry, addressing, and diagnostics implementations and their unit tests. The SDK continues to use the existing Direct package and native query-planning library; runtime behavior and public APIs are unchanged.
+- [6174](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6174) Direct: Updated the dependency to version 3.44.4, which records contacted replicas, failed replicas, and contacted regions through thread-safe diagnostics methods.
 - [6154](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6154) Direct: Expands the available managed source with resource models, serialization, partition-key routing, session tokens, and their supporting types and unit tests. The SDK still uses the existing Direct package and native query-planning library; runtime behavior and public APIs are unchanged.
 - [6137](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6137) Direct: Begins making the managed Direct implementation available as source in this repository with a buildable foundation of 53 unchanged source files. The SDK continues to use the existing Direct package; runtime behavior and public APIs are unchanged.
+
+### <a name="3.64.0-preview.4"/> [3.64.0-preview.4](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.64.0-preview.4) - 2026-11-05
+### <a name="3.63.4"/> [3.63.4](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.63.4) - 2026-11-05
+
+#### Bugs Fixed
+
+- [6174](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6174) Diagnostics: Fixes an issue where serializing `CosmosDiagnostics` (for example with `ToString()`) while a request was still in flight could throw `InvalidOperationException: Collection was modified`. Contacted-replica, failed-replica, and contacted-region statistics are now recorded as immutable snapshots. See [#6155](https://github.com/Azure/azure-cosmos-dotnet-v3/issues/6155).
+
+#### Other Changes
+
+- [6174](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6174) Direct: Updated the dependency to version 3.44.4, which records contacted replicas, failed replicas, and contacted regions through thread-safe diagnostics methods.
+
+### <a name="3.64.0-preview.3"/> [3.64.0-preview.3](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.64.0-preview.3) - 2026-10-22
+
+### <a name="3.63.3"/> [3.63.3](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.63.3) - 2026-10-22
+
+#### Bugs Fixed
+
+- [6160](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6160) Gateway V2 (thin client): Fixes duplicate range-header exceptions for queries and incremental change feed reads scoped to part of a physical partition, while preserving the requested subrange.
+- [6144](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6144) Bulk: Honors server-provided retry delays for individually throttled operations without blocking other operations in the same batch.
 
 ### <a name="3.64.0-preview.2"/> [3.64.0-preview.2](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.64.0-preview.2) - 2026-9-29
 
