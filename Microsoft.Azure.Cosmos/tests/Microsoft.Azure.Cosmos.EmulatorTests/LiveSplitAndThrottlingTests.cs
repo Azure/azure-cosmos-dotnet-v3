@@ -6,11 +6,15 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 {
     using System;
     using System.Collections.Generic;
+    using System.IO;
     using System.Linq;
     using System.Net;
+    using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Diagnostics;
     using Microsoft.Azure.Cosmos.Routing;
+    using Microsoft.Azure.Cosmos.Serialization.HybridRow;
+    using Microsoft.Azure.Cosmos.Serialization.HybridRow.RecordIO;
     using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Cosmos.Tracing.TraceData;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -62,17 +66,20 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
         [TestMethod]
         [Timeout(1800000)]
-        public async Task BulkUpserts_ThrottledContainer_AllSucceedAndDiagnosticsShow429()
+        public async Task BulkUpserts_ThrottledContainer_AllSucceedAndDiagnosticsShowRetries()
         {
+            BulkThrottlingObserver throttlingObserver = new BulkThrottlingObserver();
+            CosmosClientOptions bulkOptions = new CosmosClientOptions
+            {
+                AllowBulkExecution = true,
+                // Allow the time budget, rather than a small retry count, to bound this saturated workload.
+                MaxRetryAttemptsOnRateLimitedRequests = 1000,
+                MaxRetryWaitTimeOnRateLimitedRequests = TimeSpan.FromMinutes(10),
+            };
+            bulkOptions.CustomHandlers.Add(throttlingObserver);
             using CosmosClient bulkClient = new CosmosClient(
                 this.connectionString,
-                new CosmosClientOptions
-                {
-                    AllowBulkExecution = true,
-                    MaxRetryAttemptsOnRateLimitedRequests = 30,
-                    // The default 30s cumulative wait is too short to drain ~2 MB of writes through 400 RU/s.
-                    MaxRetryWaitTimeOnRateLimitedRequests = TimeSpan.FromMinutes(10),
-                });
+                bulkOptions);
 
             ContainerResponse containerResponse = await this.database.CreateContainerAsync(
                 new ContainerProperties("Throttled_" + Guid.NewGuid().ToString("N"), "/pk"),
@@ -91,27 +98,91 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
             ItemResponse<ToDoActivity>[] responses = await Task.WhenAll(upserts);
 
-            int throttledItems = 0;
+            int retriedItems = 0;
             foreach (ItemResponse<ToDoActivity> response in responses)
             {
                 Assert.IsTrue(
                     response.StatusCode == HttpStatusCode.OK || response.StatusCode == HttpStatusCode.Created,
                     $"Unexpected status {response.StatusCode}");
 
-                SummaryDiagnostics summary = new SummaryDiagnostics(((CosmosTraceDiagnostics)response.Diagnostics).Value);
-                if (Has429(summary.DirectRequestsSummary) || Has429(summary.GatewayRequestsSummary))
+                ITrace trace = ((CosmosTraceDiagnostics)response.Diagnostics).Value;
+                SummaryDiagnostics summary = new SummaryDiagnostics(trace);
+                if (Has429(summary.DirectRequestsSummary)
+                    || Has429(summary.GatewayRequestsSummary)
+                    || trace.Children.Count(child => child.Name == "Batch Dispatch Async") > 1)
                 {
-                    throttledItems++;
+                    retriedItems++;
                 }
             }
 
-            Assert.IsTrue(throttledItems > 0,
-                $"Expected at least one item's diagnostics to record a 429 retry. Sample diagnostics: {responses[0].Diagnostics}");
+            Assert.IsTrue(throttlingObserver.ThrottledOperationCount > 0,
+                "Expected the service to throttle at least one bulk operation.");
+            Assert.IsTrue(retriedItems > 0,
+                $"Expected at least one item's diagnostics to record a retry. Sample diagnostics: {responses[0].Diagnostics}");
 
             static bool Has429(Lazy<Dictionary<(int statusCode, int subStatusCode), int>> requestsSummary)
             {
                 return requestsSummary.IsValueCreated
                     && requestsSummary.Value.Any(request => request.Key.statusCode == 429 && request.Value > 0);
+            }
+        }
+
+        private sealed class BulkThrottlingObserver : RequestHandler
+        {
+            private int throttledOperationCount;
+
+            public int ThrottledOperationCount => Volatile.Read(ref this.throttledOperationCount);
+
+            public override async Task<ResponseMessage> SendAsync(RequestMessage request, CancellationToken cancellationToken)
+            {
+                ResponseMessage response = await base.SendAsync(request, cancellationToken);
+                if (request.OperationType != Documents.OperationType.Batch)
+                {
+                    return response;
+                }
+
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    Interlocked.Increment(ref this.throttledOperationCount);
+                }
+                else if (response.StatusCode == HttpStatusCode.MultiStatus && response.Content != null)
+                {
+                    // Item-level 429s inside a 207 batch are not transport-level 429s in SummaryDiagnostics.
+                    Stream originalContent = response.Content;
+                    MemoryStream bufferedContent = new MemoryStream();
+                    await originalContent.CopyToAsync(bufferedContent, cancellationToken);
+                    response.Content = bufferedContent;
+                    originalContent.Dispose();
+                    bufferedContent.Position = 0;
+                    try
+                    {
+                        Result result = await bufferedContent.ReadRecordIOAsync(
+                            (Func<ReadOnlyMemory<byte>, Result>)(record =>
+                            {
+                                Result readResult = TransactionalBatchOperationResult.ReadOperationResult(
+                                    record, out TransactionalBatchOperationResult operationResult);
+                                if (readResult == Result.Success)
+                                {
+                                    if (operationResult.StatusCode == HttpStatusCode.TooManyRequests)
+                                    {
+                                        Interlocked.Increment(ref this.throttledOperationCount);
+                                    }
+
+                                    operationResult.ResourceStream?.Dispose();
+                                }
+
+                                return readResult;
+                            }),
+                            resizer: new MemorySpanResizer<byte>((int)bufferedContent.Length));
+                        Assert.AreEqual(Result.Success, result, "The bulk response could not be decoded.");
+                    }
+                    finally
+                    {
+                        bufferedContent.Position = 0;
+                    }
+                }
+
+                return response;
             }
         }
 
