@@ -119,6 +119,44 @@ namespace Microsoft.Azure.Cosmos.Tests
                 "Should use server-provided RetryAfter delay");
         }
 
+        [TestMethod]
+        public async Task BackoffFactorAndCumulativeBoundary()
+        {
+            ResourceThrottleRetryPolicy policy = new ResourceThrottleRetryPolicy(
+                maxAttemptCount: 10,
+                maxWaitTimeInSeconds: 2,
+                backoffDelayFactor: 2);
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                using ResponseMessage response = CreateThrottledResponseWithRetryAfter(TimeSpan.FromMilliseconds(500));
+                ShouldRetryResult result = await policy.ShouldRetryAsync(response, CancellationToken.None);
+                Assert.IsTrue(result.ShouldRetry, "A cumulative delay equal to the budget must be allowed.");
+                Assert.AreEqual(TimeSpan.FromSeconds(1), result.BackoffTime);
+            }
+
+            using ResponseMessage exhaustedResponse = CreateThrottledResponseWithRetryAfter(TimeSpan.FromMilliseconds(500));
+            Assert.IsFalse((await policy.ShouldRetryAsync(exhaustedResponse, CancellationToken.None)).ShouldRetry);
+
+            ResourceThrottleRetryPolicy singleDelayPolicy = new ResourceThrottleRetryPolicy(
+                maxAttemptCount: 10,
+                maxWaitTimeInSeconds: 2);
+            using ResponseMessage boundaryResponse = CreateThrottledResponseWithRetryAfter(TimeSpan.FromSeconds(2));
+            Assert.IsFalse(
+                (await singleDelayPolicy.ShouldRetryAsync(boundaryResponse, CancellationToken.None)).ShouldRetry,
+                "A single delay equal to the budget must be rejected.");
+        }
+
+        [TestMethod]
+        public async Task ZeroRetryAfter_UsesFiveSecondFallback()
+        {
+            ResourceThrottleRetryPolicy policy = new ResourceThrottleRetryPolicy(10, 12, 2);
+            using ResponseMessage response = CreateThrottledResponseWithRetryAfter(TimeSpan.Zero);
+            ShouldRetryResult result = await policy.ShouldRetryAsync(response, CancellationToken.None);
+            Assert.IsTrue(result.ShouldRetry);
+            Assert.AreEqual(TimeSpan.FromSeconds(5), result.BackoffTime);
+        }
+
         private static ResponseMessage CreateThrottledResponseWithoutRetryAfter()
         {
             ResponseMessage response = new ResponseMessage((HttpStatusCode)429);
