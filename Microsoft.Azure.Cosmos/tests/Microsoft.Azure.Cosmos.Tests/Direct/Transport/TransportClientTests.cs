@@ -44,6 +44,32 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
+        public async Task UnsentWriteFailure_MapsTo410()
+        {
+            Uri address = new Uri("rntbd://localhost:14000");
+            Mock<Microsoft.Azure.Documents.FaultInjection.IChaosInterceptor> interceptor = new();
+            interceptor.Setup(x => x.OnChannelOpenAsync(
+                It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<Uri>(),
+                It.IsAny<DocumentServiceRequest>(), It.IsAny<Channel>()))
+                .ThrowsAsync(new TransportException(
+                    TransportErrorCode.ConnectFailed, null, Guid.NewGuid(), address,
+                    "Unsent write", userPayload: true, payloadSent: false));
+
+            using Rntbd.TransportClient client = new(
+                new Rntbd.TransportClient.Options(TimeSpan.FromSeconds(5)), interceptor.Object);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Create, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+
+            GoneException exception = await Assert.ThrowsExceptionAsync<GoneException>(() =>
+                client.InvokeStoreAsync(new TransportAddressUri(address), ResourceOperation.CreateDocument, request));
+
+            Assert.AreEqual(SubStatusCodes.TransportGenerated410, exception.GetSubStatus());
+            interceptor.Verify(x => x.OnChannelOpenAsync(
+                It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<Uri>(),
+                request, It.IsAny<Channel>()), Times.Once);
+        }
+
+        [TestMethod]
         [Owner("askagarw")]
         public async Task TransportExceptionsContainsSubStatus()
         {
