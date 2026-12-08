@@ -830,6 +830,55 @@
                 "Multiple regions in HedgeContext confirms hedging was triggered.");
         }
 
+        [DataTestMethod]
+        [DataRow(1)]
+        [DataRow(2)]
+        [Timeout(10000)]
+        public async Task ResponseRegionIdentifiesWinningSecondaryHedge(int winningRegionIndex)
+        {
+            using CosmosClient client = CreateMockClientWithRegions(3);
+            string[] regions = client.DocumentClient.GlobalEndpointManager.GetApplicableRegions(null, isReadRequest: true).ToArray();
+            using ITrace trace = Trace.GetRootTrace(nameof(ResponseRegionIdentifiesWinningSecondaryHedge));
+            using RequestMessage request = new(
+                HttpMethod.Get,
+                "/dbs/testdb/colls/testcontainer/docs/testId",
+                trace)
+            {
+                ResourceType = ResourceType.Document,
+                OperationType = OperationType.Read
+            };
+            CrossRegionHedgingAvailabilityStrategy strategy = new(
+                threshold: TimeSpan.FromMilliseconds(10),
+                thresholdStep: TimeSpan.FromMilliseconds(10));
+            int sends = 0;
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
+            using ResponseMessage response = await strategy.ExecuteAvailabilityStrategyAsync(
+                async (outgoingRequest, token) =>
+                {
+                    Interlocked.Increment(ref sends);
+                    string targetRegion = regions.Except(outgoingRequest.RequestOptions.ExcludeRegions ?? Enumerable.Empty<string>()).First();
+                    if (targetRegion != regions[winningRegionIndex])
+                    {
+                        await Task.Delay(Timeout.Infinite, token);
+                    }
+
+                    return new ResponseMessage(HttpStatusCode.OK) { Trace = outgoingRequest.Trace };
+                },
+                client,
+                request,
+                timeout.Token);
+
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.IsTrue(sends >= winningRegionIndex + 1 && sends <= regions.Length);
+            CosmosTraceDiagnostics diagnostics = (CosmosTraceDiagnostics)response.Diagnostics;
+            Assert.IsTrue(diagnostics.Value.TryGetDatum("Hedge Context", out object hedgeContext));
+            CollectionAssert.AreEqual(
+                regions.Take(sends).ToArray(),
+                ((IEnumerable<string>)hedgeContext).ToArray());
+            Assert.IsTrue(diagnostics.Value.TryGetDatum("Response Region", out object responseRegion));
+            Assert.AreEqual(regions[winningRegionIndex], responseRegion);
+        }
+
         /// <summary>
         /// Verifies that CrossRegionAvailabilityContext propagates the hub region header flag
         /// across hedged request clones via the shared Properties dictionary.

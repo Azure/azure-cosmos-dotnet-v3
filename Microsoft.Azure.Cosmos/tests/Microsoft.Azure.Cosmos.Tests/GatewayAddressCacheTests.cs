@@ -1311,7 +1311,8 @@ namespace Microsoft.Azure.Cosmos
             this.ConfigureReplicationPolicy(replicaSetSize);
 
             // Arrange.
-            ManualResetEvent manualResetEvent = new(initialState: false);
+            using ManualResetEvent manualResetEvent = new(initialState: false);
+            TaskCompletionSource<bool> openConnectionGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
             Mock<IHttpHandler> mockHttpHandler = new(MockBehavior.Strict);
             string oldAddress = "rntbd://dummytenant.documents.azure.com:14003/apps/APPGUID/services/SERVICEGUID/partitions/PARTITIONGUID/replicas/4s";
             string newAddress = "rntbd://dummytenant.documents.azure.com:14003/apps/APPGUID/services/SERVICEGUID/partitions/PARTITIONGUID/replicas/5s";
@@ -1340,7 +1341,8 @@ namespace Microsoft.Azure.Cosmos
                 {
                     { 0, new HashSet<int>() { 1 } }
                 },
-                manualResetEvent: manualResetEvent);
+                manualResetEvent: manualResetEvent,
+                openConnectionGate: openConnectionGate.Task);
 
             HttpClient httpClient = new(new HttpHandlerHelper(mockHttpHandler.Object));
             GatewayAddressCache cache = new(
@@ -1369,11 +1371,6 @@ namespace Microsoft.Azure.Cosmos
                 .Get(Documents.Client.Protocol.Tcp)?
                 .ReplicaTransportAddressUris
                 .Single(x => x.ToString().Equals(addressTobeMarkedUnhealthy));
-
-            // Waits until a completion signal from the background task is received.
-            GatewayAddressCacheTests.WaitForManualResetEventSignal(
-                manualResetEvent: manualResetEvent,
-                shouldReset: true);
 
             GatewayAddressCacheTests.ValidateHealthStatesInDiagnostics(
                 addressInfo: addressInfo,
@@ -1406,20 +1403,29 @@ namespace Microsoft.Azure.Cosmos
                         uriString: addressTobeMarkedUnhealthy)),
                 value: true);
 
-            addressInfo = await cache.TryGetAddressesAsync(
-                request: request,
-                partitionKeyRangeIdentity: this.testPartitionKeyRangeIdentity,
-                serviceIdentity: this.serviceIdentity,
-                forceRefreshPartitionAddresses: true,
-                cancellationToken: CancellationToken.None);
+            try
+            {
+                addressInfo = await cache.TryGetAddressesAsync(
+                    request: request,
+                    partitionKeyRangeIdentity: this.testPartitionKeyRangeIdentity,
+                    serviceIdentity: this.serviceIdentity,
+                    forceRefreshPartitionAddresses: true,
+                    cancellationToken: CancellationToken.None);
+            }
+            finally
+            {
+                // Capture the pending-state snapshot before validation changes the live health state.
+                openConnectionGate.TrySetResult(true);
+            }
 
             Assert.AreEqual(this.targetReplicaSetSize, addressInfo.AllAddresses.Count);
             Assert.AreEqual(0, addressInfo.AllAddresses.Count(x => x.PhysicalUri == oldAddress));
             Assert.AreEqual(1, addressInfo.AllAddresses.Count(x => x.PhysicalUri == newAddress));
 
             // Waits until a completion signal from the background task is received.
-            GatewayAddressCacheTests.WaitForManualResetEventSignal(
+            await GatewayAddressCacheTests.WaitForManualResetEventSignalAsync(
                 manualResetEvent: manualResetEvent,
+                timeout: TimeSpan.FromSeconds(10),
                 shouldReset: true);
 
             // During the replica validation flow, the connection attempt was not successful thus the replica
@@ -1463,8 +1469,9 @@ namespace Microsoft.Azure.Cosmos
                 cancellationToken: CancellationToken.None);
 
             // Waits until a completion signal from the background task is received.
-            GatewayAddressCacheTests.WaitForManualResetEventSignal(
+            await GatewayAddressCacheTests.WaitForManualResetEventSignalAsync(
                 manualResetEvent: manualResetEvent,
+                timeout: TimeSpan.FromSeconds(10),
                 shouldReset: false);
 
             Assert.AreEqual(this.targetReplicaSetSize, addressInfo.AllAddresses.Count);
@@ -2176,6 +2183,7 @@ namespace Microsoft.Azure.Cosmos
             private readonly bool useAttemptBasedFailingIndexs;
             private readonly ManualResetEvent manualResetEvent;
             private readonly Dictionary<int, HashSet<int>> failIndexesByAttempts;
+            private readonly Task openConnectionGate;
 
             public FakeOpenConnectionHandler(
                 HashSet<int> failingIndexes,
@@ -2190,12 +2198,14 @@ namespace Microsoft.Azure.Cosmos
             public FakeOpenConnectionHandler(
                 Dictionary<int, HashSet<int>> failIndexesByAttempts,
                 ManualResetEvent manualResetEvent = null,
-                int openConnectionDelayInSeconds = 0)
+                int openConnectionDelayInSeconds = 0,
+                Task openConnectionGate = null)
             {
                 this.useAttemptBasedFailingIndexs = true;
                 this.failIndexesByAttempts = failIndexesByAttempts;
                 this.manualResetEvent = manualResetEvent;
                 this.openConnectionDelayInSeconds = openConnectionDelayInSeconds;
+                this.openConnectionGate = openConnectionGate;
             }
 
             public int GetTotalSuccessfulInvocationCount()
@@ -2228,6 +2238,11 @@ namespace Microsoft.Azure.Cosmos
                 if (this.openConnectionDelayInSeconds > 0)
                 {
                     await Task.Delay(TimeSpan.FromSeconds(this.openConnectionDelayInSeconds));
+                }
+
+                if (this.openConnectionGate != null)
+                {
+                    await this.openConnectionGate;
                 }
 
                 foreach (TransportAddressUri transportAddress in addresses)
