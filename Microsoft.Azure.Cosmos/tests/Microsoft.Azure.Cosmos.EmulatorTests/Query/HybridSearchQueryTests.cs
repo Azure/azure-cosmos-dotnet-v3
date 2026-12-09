@@ -447,6 +447,35 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
         }
 
         [TestMethod]
+        [TestCategory("LinuxQueryPlanInteropLive")]
+        public async Task MissingComponentPropertyTests()
+        {
+            // Documents without a ranked property receive the backend's missing-score sentinel for that component.
+            IEnumerable<string> documents = new[]
+            {
+                @"{ ""id"": ""100"", ""index"": 100, ""text"": ""John moved to the United States."" }",
+                @"{ ""id"": ""101"", ""index"": 101, ""text"": ""The United States and the United States."" }",
+                @"{ ""id"": ""102"", ""index"": 102, ""title"": ""John"" }",
+            };
+
+            const string Prefix = @"
+                    SELECT c.index AS Index, c.title AS Title, c.text AS Text
+                    FROM c
+                    WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'United States')
+                    ORDER BY RANK ";
+            List<SanityTestCase> testCases = new List<SanityTestCase>
+            {
+                MakeSanityTest(Prefix + "RRF(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
+                MakeSanityTest(Prefix + "RRF(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, 1])"),
+                MakeSanityTest(Prefix + "COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
+                MakeSanityTest(Prefix + "COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1])"),
+                MakeSanityTest(Prefix + "COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, 1])"),
+            };
+
+            await this.RunTests(testCases, additionalDocuments: documents);
+        }
+
+        [TestMethod]
         public async Task HybridSearchRrfOrdinalRankingProducesExpectedRanks()
         {
             // One document matches the full-text terms while the other 999 receive the same lexical score.
@@ -657,10 +686,15 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
             StatisticsCacheRun afterWrite = await cached.RunAsync(container, rankQuery, FullTextScoreScope.Global);
             Assert.AreEqual(0, afterWrite.StatisticsRequestCount, "After write");
         }
-        private async Task RunTests(IEnumerable<SanityTestCase> testCases, bool enableFullTextPreviewFeatures = false)
+        private async Task RunTests(
+            IEnumerable<SanityTestCase> testCases,
+            bool enableFullTextPreviewFeatures = false,
+            IEnumerable<string> additionalDocuments = null)
         {
             CosmosArray documentsArray = await LoadDocuments();
-            IEnumerable<string> documents = documentsArray.Select(document => document.ToString());
+            IEnumerable<string> documents = documentsArray
+                .Select(document => document.ToString())
+                .Concat(additionalDocuments ?? Enumerable.Empty<string>());
 
             await this.CreateIngestQueryDeleteAsync(
                 connectionModes: ConnectionModes.Direct, // | ConnectionModes.Gateway,
@@ -862,12 +896,14 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 }
 
                 double weight = useDefaultComponentWeight ? 1 : hybridSearchQueryInfo.ComponentWeights[componentIndex];
+
+                // The component query projects the raw score; missing scores use the sentinel for the component's direction.
+                double RawScore(ComponentScoreDocument document) => document.Score ?? (queryWeight < 0 ? UndefinedComponentScore : -1);
                 if (isCombinedScore)
                 {
                     foreach (ComponentScoreDocument document in documents)
                     {
-                        // The component query projects the raw score; missing scores use the sentinel for the component's direction.
-                        double rawScore = document.Score ?? (queryWeight < 0 ? UndefinedComponentScore : -1);
+                        double rawScore = RawScore(document);
                         scores.TryGetValue(document.Index, out double score);
                         scores[document.Index] = score + (weight * (queryWeight < 0 ? -rawScore : rawScore));
                     }
@@ -875,7 +911,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     continue;
                 }
 
-                double ComponentScore(ComponentScoreDocument document) => scoreSign * (document.Score ?? UndefinedComponentScore);
+                double ComponentScore(ComponentScoreDocument document) => scoreSign * RawScore(document);
                 ulong DocumentRid(ComponentScoreDocument document) => Documents.ResourceId.Parse(document.Rid).Document;
                 IOrderedEnumerable<ComponentScoreDocument> ordered = sortOrder == SortOrder.Ascending
                     ? documents.OrderBy(ComponentScore).ThenBy(DocumentRid)
