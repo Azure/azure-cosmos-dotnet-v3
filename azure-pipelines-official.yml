@@ -2,6 +2,12 @@ trigger: none
 
 pr: none
 
+parameters:
+  - name: ManualPartnerUpload
+    displayName: 'Manual partner upload (skip automatic blob upload)'
+    type: boolean
+    default: false
+
 variables:
   ReleaseArguments: ' --filter "TestCategory!=Quarantine" --verbosity normal ' 
   BuildConfiguration: Release
@@ -71,5 +77,6 @@ stages:
         BuildConfiguration: Release
         VmImage: '${{ variables.VmImage }}'
         ReleasePackage: true
+        ManualPartnerUpload: ${{ parameters.ManualPartnerUpload }}
         OutputPath: '$(Build.ArtifactStagingDirectory)/bin/AnyCPU/Release/Microsoft.Azure.Cosmos'
         BlobVersion: $(BlobVersion)
