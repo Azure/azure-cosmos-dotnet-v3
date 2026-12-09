@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Direct: Builds and bundles the managed transport implementation from SDK source instead of the separate Direct package, and obtains Windows native query planning from Microsoft.Azure.Cosmos.ServiceInterop 1.0.6. Existing Linux query-planning support is unchanged.
 - Direct: Aligns the bundled transport library's file and informational versions with its existing assembly version, 3.44.4.0, independent of SDK release versions.
 - [6082](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6082) Distributed Transactions (preview): Malformed per-operation session tokens now surface as an `InvalidOperationException` instead of being silently discarded, and valid tokens from the same response are recorded only when every capture-eligible token is valid.
+- [6083](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6083) Distributed Transactions (preview): Rejects malformed or legacy LSN-only caller-supplied session tokens, automatically applies cached tokens to reads and writes on Session-consistency accounts, inherits parent-partition session progress after splits or merges, and refreshes routing when responses indicate a move from the range resolved for an automatic token. Required routing lookup failures prevent dispatch instead of omitting session progress.
 
 ### <a name="3.65.0-preview.0"/> [3.65.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.65.0-preview.0) - 2026-11-06
 
