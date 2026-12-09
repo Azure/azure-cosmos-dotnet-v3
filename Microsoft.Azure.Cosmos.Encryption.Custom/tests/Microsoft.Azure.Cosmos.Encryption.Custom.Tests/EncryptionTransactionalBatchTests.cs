@@ -652,6 +652,40 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.IsNull(decryptedResult.ResourceStream);
         }
 
+#if NET8_0_OR_GREATER
+        [TestMethod]
+        public void Dispose_ClosesPooledDecryptedResultButLeavesPassThroughResultOpen()
+        {
+            using RentArrayBufferWriter writer = new ();
+            writer.GetSpan(1)[0] = 42;
+            writer.Advance(1);
+            using Stream decryptedStream = new ReadOnlyBufferWriterStream(writer);
+            using TrackingStream passThroughStream = new (new byte[] { 17 });
+            Mock<TransactionalBatchOperationResult> passThroughResult = new ();
+            passThroughResult.SetupGet(result => result.ResourceStream).Returns(passThroughStream);
+            using EncryptionTransactionalBatchResponse response = new (
+                new TransactionalBatchOperationResult[]
+                {
+                    new EncryptionTransactionalBatchOperationResult(
+                        Mock.Of<TransactionalBatchOperationResult>(), decryptedStream),
+                    passThroughResult.Object,
+                },
+                Mock.Of<TransactionalBatchResponse>(),
+                Mock.Of<CosmosSerializer>());
+
+            Stream retainedStream = response[0].ResourceStream;
+            Assert.AreEqual(42, retainedStream.ReadByte());
+
+            response.Dispose();
+
+            Assert.ThrowsException<ObjectDisposedException>(() => retainedStream.ReadByte());
+            Assert.ThrowsException<ObjectDisposedException>(() => { _ = writer.BytesWritten; });
+            Assert.AreSame(passThroughResult.Object, response[1]);
+            Assert.AreEqual(0, passThroughStream.DisposeCount);
+            Assert.AreEqual(17, response[1].ResourceStream.ReadByte());
+        }
+#endif
+
         [DataTestMethod]
         [DataRow("Newtonsoft", false)]
         [DataRow("Newtonsoft", true)]
