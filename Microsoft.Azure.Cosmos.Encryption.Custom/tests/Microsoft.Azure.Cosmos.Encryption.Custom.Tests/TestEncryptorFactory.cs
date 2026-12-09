@@ -31,7 +31,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
             public Encryptor Object => this;
 
-            public override Task<DataEncryptionKey> GetEncryptionKeyAsync(
+            public Task<DataEncryptionKey> GetEncryptionKeyAsync(
                 string dataEncryptionKeyId,
                 string encryptionAlgorithm,
                 CancellationToken cancellationToken = default)
