@@ -340,7 +340,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
                 QueryPage page = sourceStage.Current.Result;
 
-                HybridSearchDebugTraceHelpers.TraceQueryResultTSVHeader(1);
+                HybridSearchDebugTraceHelpers.TraceQueryResultTSVHeader(1, ScoreCombinationKind.Rrf);
 
                 List<CosmosElement> documents = new List<CosmosElement>(page.Documents.Count);
                 foreach (CosmosElement cosmosElement in page.Documents)
@@ -499,7 +499,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage emptyPage)>.FromResult((queryResults, emptyPage));
             }
 
-            HybridSearchDebugTraceHelpers.TraceQueryResults(queryResults, queryPipelineStages.Count);
+            HybridSearchDebugTraceHelpers.TraceQueryResults(queryResults, queryPipelineStages.Count, scoreCombinationKind);
 
             queryResults.Sort((x, y) => y.DocumentRid.CompareTo(x.DocumentRid));
 
@@ -550,7 +550,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                     : y.DocumentRid.CompareTo(x.DocumentRid);
             });
 
-            HybridSearchDebugTraceHelpers.TraceQueryResults(queryResults, queryPipelineStages.Count);
+            HybridSearchDebugTraceHelpers.TraceQueryResults(queryResults, queryPipelineStages.Count, scoreCombinationKind);
 
             return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromResult((queryResults, emptyPage));
         }
@@ -1084,11 +1084,11 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             }
 
             [Conditional("DEBUG")]
-            public static void TraceQueryResults(IReadOnlyList<HybridSearchQueryResult> queryResults, int componentCount)
+            public static void TraceQueryResults(IReadOnlyList<HybridSearchQueryResult> queryResults, int componentCount, ScoreCombinationKind scoreCombinationKind)
             {
                 if (Enabled)
                 {
-                    TraceQueryResultTSVHeader(componentCount);
+                    TraceQueryResultTSVHeader(componentCount, scoreCombinationKind);
 
                     foreach (HybridSearchQueryResult queryResult in queryResults)
                     {
@@ -1160,7 +1160,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             }
 
             [Conditional("DEBUG")]
-            public static void TraceQueryResultTSVHeader(int componentCount)
+            public static void TraceQueryResultTSVHeader(int componentCount, ScoreCombinationKind scoreCombinationKind)
             {
                 if (Enabled)
                 {
@@ -1176,7 +1176,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                         builder.Append("\t");
                     }
 
-                    builder.Append("Score");
+                    builder.Append(scoreCombinationKind == ScoreCombinationKind.CombinedScore ? "CombinedScore" : "RRFScore");
                     builder.Append("\t");
 
                     builder.Remove(builder.Length - 1, 1); // remove extra tab
