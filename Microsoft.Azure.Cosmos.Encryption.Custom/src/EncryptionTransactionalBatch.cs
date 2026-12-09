@@ -39,6 +39,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             T item,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
+            ArgumentValidation.ThrowIfNull(item, nameof(item));
             if (requestOptions is not EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions ||
                 encryptionItemRequestOptions.EncryptionOptions == null)
             {
@@ -69,43 +70,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Stream streamPayload,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            bool isEncryptedWrite = requestOptions is EncryptionTransactionalBatchItemRequestOptions
-            {
-                EncryptionOptions: not null,
-            };
-            requestOptions = SelectAndSanitize(
-                requestOptions,
-                isEncryptedWrite ? JsonProcessor.Newtonsoft : this.defaultJsonProcessor,
-                storeSelectedProcessor: isEncryptedWrite,
-                out JsonProcessor jsonProcessor,
-                out JsonProcessor? jsonProcessorOverride);
-
-            if (requestOptions is EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions &&
-                encryptionItemRequestOptions.EncryptionOptions != null)
-            {
-                CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
-                using (diagnosticsContext.CreateScope("EncryptItemStream"))
-                {
-                    streamPayload = EncryptionProcessor.EncryptAsync(
-                        streamPayload,
-                        this.encryptor,
-                        CreateProcessorPinnedRequestOptions(
-                            encryptionItemRequestOptions.EncryptionOptions,
-                            jsonProcessor),
-                        diagnosticsContext,
-                        cancellationToken: default).Result;
-                }
-            }
-
-            lock (this.operationStateLock)
-            {
-                this.transactionalBatch = this.transactionalBatch.CreateItemStream(
-                    streamPayload,
-                    requestOptions);
-                this.operationJsonProcessorOverrides.Add(jsonProcessorOverride);
-            }
-
-            return this;
+            return this.EnqueueStreamWrite(StreamWriteOperation.Create, streamPayload, requestOptions);
         }
 
         public override TransactionalBatch DeleteItem(
@@ -155,6 +120,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             T item,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
+            ArgumentValidation.ThrowIfNull(id, nameof(id));
+            ArgumentValidation.ThrowIfNull(item, nameof(item));
             if (requestOptions is not EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions ||
                 encryptionItemRequestOptions.EncryptionOptions == null)
             {
@@ -188,50 +155,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Stream streamPayload,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            bool isEncryptedWrite = requestOptions is EncryptionTransactionalBatchItemRequestOptions
-            {
-                EncryptionOptions: not null,
-            };
-            requestOptions = SelectAndSanitize(
-                requestOptions,
-                isEncryptedWrite ? JsonProcessor.Newtonsoft : this.defaultJsonProcessor,
-                storeSelectedProcessor: isEncryptedWrite,
-                out JsonProcessor jsonProcessor,
-                out JsonProcessor? jsonProcessorOverride);
-
-            if (requestOptions is EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions &&
-                encryptionItemRequestOptions.EncryptionOptions != null)
-            {
-                CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
-                using (diagnosticsContext.CreateScope("EncryptItemStream"))
-                {
-                    streamPayload = EncryptionProcessor.EncryptAsync(
-                        streamPayload,
-                        this.encryptor,
-                        CreateProcessorPinnedRequestOptions(
-                            encryptionItemRequestOptions.EncryptionOptions,
-                            jsonProcessor),
-                        diagnosticsContext,
-                        cancellationToken: default).Result;
-                }
-            }
-
-            lock (this.operationStateLock)
-            {
-                this.transactionalBatch = this.transactionalBatch.ReplaceItemStream(
-                    id,
-                    streamPayload,
-                    requestOptions);
-                this.operationJsonProcessorOverrides.Add(jsonProcessorOverride);
-            }
-
-            return this;
+            ArgumentValidation.ThrowIfNull(id, nameof(id));
+            return this.EnqueueStreamWrite(StreamWriteOperation.Replace, streamPayload, requestOptions, id);
         }
 
         public override TransactionalBatch UpsertItem<T>(
             T item,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
+            ArgumentValidation.ThrowIfNull(item, nameof(item));
             if (requestOptions is not EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions ||
                 encryptionItemRequestOptions.EncryptionOptions == null)
             {
@@ -262,40 +194,85 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Stream streamPayload,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            bool isEncryptedWrite = requestOptions is EncryptionTransactionalBatchItemRequestOptions
-            {
-                EncryptionOptions: not null,
-            };
+            return this.EnqueueStreamWrite(StreamWriteOperation.Upsert, streamPayload, requestOptions);
+        }
+
+        private enum StreamWriteOperation
+        {
+            Create,
+            Replace,
+            Upsert,
+        }
+
+        private TransactionalBatch EnqueueStreamWrite(
+            StreamWriteOperation operation,
+            Stream streamPayload,
+            TransactionalBatchItemRequestOptions requestOptions,
+            string id = null)
+        {
+            ArgumentValidation.ThrowIfNull(streamPayload, nameof(streamPayload));
+            EncryptionOptions encryptionOptions = (requestOptions as EncryptionTransactionalBatchItemRequestOptions)?.EncryptionOptions;
             requestOptions = SelectAndSanitize(
                 requestOptions,
-                isEncryptedWrite ? JsonProcessor.Newtonsoft : this.defaultJsonProcessor,
-                storeSelectedProcessor: isEncryptedWrite,
+                encryptionOptions != null ? JsonProcessor.Newtonsoft : this.defaultJsonProcessor,
+                storeSelectedProcessor: encryptionOptions != null,
                 out JsonProcessor jsonProcessor,
                 out JsonProcessor? jsonProcessorOverride);
 
-            if (requestOptions is EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions &&
-                encryptionItemRequestOptions.EncryptionOptions != null)
+            Stream queuedStream = streamPayload;
+            try
             {
-                CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
-                using (diagnosticsContext.CreateScope("EncryptItemStream"))
+                if (encryptionOptions != null)
                 {
-                    streamPayload = EncryptionProcessor.EncryptAsync(
-                        streamPayload,
-                        this.encryptor,
-                        CreateProcessorPinnedRequestOptions(
-                            encryptionItemRequestOptions.EncryptionOptions,
-                            jsonProcessor),
-                        diagnosticsContext,
-                        cancellationToken: default).Result;
+                    CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
+                    using (diagnosticsContext.CreateScope("EncryptItemStream"))
+                    {
+                        queuedStream = EncryptionProcessor.EncryptAsync(
+                            streamPayload,
+                            this.encryptor,
+                            CreateProcessorPinnedRequestOptions(encryptionOptions, jsonProcessor),
+                            diagnosticsContext,
+                            cancellationToken: default).Result;
+                    }
+                }
+
+                lock (this.operationStateLock)
+                {
+                    // Reserve the metadata before transferring ownership of the stream to the inner batch.
+                    List<JsonProcessor?> overrides = this.operationJsonProcessorOverrides;
+                    overrides.Add(jsonProcessorOverride);
+                    try
+                    {
+                        this.transactionalBatch = operation switch
+                        {
+                            StreamWriteOperation.Create => this.transactionalBatch.CreateItemStream(queuedStream, requestOptions),
+                            StreamWriteOperation.Replace => this.transactionalBatch.ReplaceItemStream(id, queuedStream, requestOptions),
+                            StreamWriteOperation.Upsert => this.transactionalBatch.UpsertItemStream(queuedStream, requestOptions),
+                            _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+                        };
+                    }
+                    catch
+                    {
+                        overrides.RemoveAt(overrides.Count - 1);
+                        throw;
+                    }
                 }
             }
-
-            lock (this.operationStateLock)
+            catch
             {
-                this.transactionalBatch = this.transactionalBatch.UpsertItemStream(
-                    streamPayload,
-                    requestOptions);
-                this.operationJsonProcessorOverrides.Add(jsonProcessorOverride);
+                if (!ReferenceEquals(queuedStream, streamPayload))
+                {
+                    try
+                    {
+                        queuedStream.Dispose();
+                    }
+                    catch (Exception exception)
+                    {
+                        System.Diagnostics.Trace.TraceWarning("Rejected batch stream cleanup failed: {0}", exception.GetType().Name);
+                    }
+                }
+
+                throw;
             }
 
             return this;
@@ -315,7 +292,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     this.defaultJsonProcessor,
                     operationJsonProcessorOverrides,
                     diagnosticsContext,
-                    cancellationToken);
+                    cancellationToken,
+                    DecryptResultAsync);
             }
         }
 
@@ -340,7 +318,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     jsonProcessor,
                     operationJsonProcessorOverrides,
                     diagnosticsContext,
-                    cancellationToken);
+                    cancellationToken,
+                    DecryptResultAsync);
             }
         }
 
@@ -366,12 +345,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             }
         }
 
-        private async Task<TransactionalBatchResponse> DecryptTransactionalBatchResponseAsync(
+        internal async Task<TransactionalBatchResponse> DecryptTransactionalBatchResponseAsync(
             TransactionalBatchResponse response,
             JsonProcessor batchJsonProcessor,
             IReadOnlyList<JsonProcessor?> operationJsonProcessorOverrides,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Func<Stream, Encryptor, JsonProcessor, CosmosDiagnosticsContext, CancellationToken, Task<(Stream, DecryptionContext)>> decryptResult)
         {
             List<TransactionalBatchOperationResult> decryptedTransactionalBatchOperationResults = new ();
             EncryptionTransactionalBatchResponse decryptedResponse = new (
@@ -399,26 +379,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     if (response.IsSuccessStatusCode && resourceStream != null)
                     {
                         JsonProcessor jsonProcessor = operationJsonProcessorOverrides[operationIndex] ?? batchJsonProcessor;
-                        Stream decryptedStream;
-                        if (jsonProcessor == JsonProcessor.Newtonsoft)
-                        {
-                            (decryptedStream, _) = await EncryptionProcessor.DecryptAsync(
-                                resourceStream,
-                                this.encryptor,
-                                diagnosticsContext,
-                                requestOptions: null,
-                                cancellationToken);
-                        }
-                        else
-                        {
-                            (decryptedStream, _) = await EncryptionProcessor.DecryptAsync(
-                                resourceStream,
-                                this.encryptor,
-                                jsonProcessor,
-                                legacyFallback: true,
-                                diagnosticsContext,
-                                cancellationToken);
-                        }
+                        (Stream decryptedStream, _) = await decryptResult(
+                            resourceStream, this.encryptor, jsonProcessor, diagnosticsContext, cancellationToken);
 
                         decryptedTransactionalBatchOperationResults.Add(
                             ReferenceEquals(resourceStream, decryptedStream)
@@ -455,6 +417,26 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             }
         }
 
+        internal static Task<(Stream, DecryptionContext)> DecryptResultAsync(
+            Stream stream,
+            Encryptor encryptor,
+            JsonProcessor jsonProcessor,
+            CosmosDiagnosticsContext diagnosticsContext,
+            CancellationToken cancellationToken)
+        {
+            if (jsonProcessor == JsonProcessor.Newtonsoft)
+            {
+                if (!stream.CanSeek)
+                {
+                    throw new NotSupportedException("Newtonsoft batch result decryption requires a seekable stream.");
+                }
+
+                return EncryptionProcessor.DecryptAsync(stream, encryptor, diagnosticsContext, requestOptions: null, cancellationToken);
+            }
+
+            return EncryptionProcessor.DecryptAsync(stream, encryptor, jsonProcessor, legacyFallback: true, diagnosticsContext, cancellationToken);
+        }
+
         private static InvalidOperationException CreateResultCountMismatchException(
             int operationCount,
             int resultCount)
@@ -471,15 +453,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             out JsonProcessor? jsonProcessorOverride)
             where TRequestOptions : RequestOptions
         {
-            bool hasOverride = requestOptions.TryReadJsonProcessorOverride(out jsonProcessor);
+            bool hasSelector = TryGetBatchJsonProcessorProperty(requestOptions, out object selector);
+            bool hasOverride = JsonProcessorRequestOptionsExtensions.TryParseJsonProcessor(selector, out jsonProcessor);
             if (!hasOverride)
             {
                 jsonProcessor = defaultJsonProcessor;
             }
 
             jsonProcessorOverride = hasOverride || storeSelectedProcessor ? jsonProcessor : null;
-            if (requestOptions?.Properties == null ||
-                !requestOptions.Properties.ContainsKey(JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey))
+            if (!hasSelector)
             {
                 return requestOptions;
             }
@@ -488,7 +470,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Dictionary<string, object> properties = new ();
             foreach (KeyValuePair<string, object> property in requestOptions.Properties)
             {
-                if (property.Key != JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey)
+                if (!IsBatchJsonProcessorProperty(property.Key))
                 {
                     properties[property.Key] = property.Value;
                 }
@@ -496,6 +478,36 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
             sanitizedOptions.Properties = properties.Count == 0 ? null : properties;
             return sanitizedOptions;
+        }
+
+        private static bool TryGetBatchJsonProcessorProperty(RequestOptions requestOptions, out object value)
+        {
+            value = null;
+            bool found = false;
+            if (requestOptions?.Properties != null)
+            {
+                foreach (KeyValuePair<string, object> property in requestOptions.Properties)
+                {
+                    if (property.Key == JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey)
+                    {
+                        value = property.Value;
+                        return true;
+                    }
+
+                    if (!found && IsBatchJsonProcessorProperty(property.Key))
+                    {
+                        value = property.Value;
+                        found = true;
+                    }
+                }
+            }
+
+            return found;
+        }
+
+        private static bool IsBatchJsonProcessorProperty(string key)
+        {
+            return string.Equals(key, JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey, StringComparison.OrdinalIgnoreCase);
         }
 
         private static EncryptionTransactionalBatchItemRequestOptions CreateProcessorPinnedRequestOptions(

@@ -8,9 +8,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
     using System.Collections;
     using System.Collections.Generic;
     using System.Diagnostics;
+    using System.Diagnostics.Tracing;
     using System.IO;
     using System.Linq;
     using System.Net;
+    using System.Runtime.CompilerServices;
     using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
@@ -27,9 +29,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [TestMethod]
         public async Task ExecuteAsync_SnapshotsReusedOptionsForMixedOperationsByIndex()
         {
-            Dictionary<string, object> firstProperties = new ()
+            const string selector = "Encryption-Json-Processor";
+            Dictionary<string, object> firstProperties = new (StringComparer.OrdinalIgnoreCase)
             {
-                { JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey, "Stream" },
+                { selector, "Stream" },
                 { "custom-property", "first" },
             };
             TransactionalBatchItemRequestOptions itemOptions = new ()
@@ -65,17 +68,22 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
             List<Activity> activities = await ExecuteAndCaptureActivitiesAsync(() => batch.ExecuteAsync());
 
-            Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream));
-            Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft));
+            CollectionAssert.AreEqual(
+                new[]
+                {
+                    CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream,
+                    CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft,
+                },
+                activities.Select(activity => activity.DisplayName)
+                    .Where(name => name.StartsWith(CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix, StringComparison.Ordinal))
+                    .ToArray());
             Assert.AreEqual(2, forwardedOptions.Count);
             Assert.IsTrue(forwardedOptions.All(options =>
                 !ReferenceEquals(options, itemOptions) &&
-                !options.Properties.ContainsKey(JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey)));
+                !options.Properties.Keys.Any(key => string.Equals(key, selector, StringComparison.OrdinalIgnoreCase))));
             Assert.AreEqual("first", forwardedOptions[0].Properties["custom-property"]);
             Assert.AreEqual("second", forwardedOptions[1].Properties["custom-property"]);
-            Assert.AreEqual("Stream", firstProperties[JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey]);
+            Assert.AreEqual("Stream", firstProperties[selector]);
             Assert.AreSame(secondProperties, itemOptions.Properties);
             Assert.AreEqual("Newtonsoft", itemOptions.Properties[JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey]);
         }
@@ -110,6 +118,71 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey));
             Assert.AreEqual("Stream", requestOptions.Properties[
                 JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey]);
+        }
+
+        [DataTestMethod]
+        [DataRow("Create")]
+        [DataRow("Replace")]
+        [DataRow("Upsert")]
+        public async Task StreamWrite_WhenInnerEnqueueRejects_DisposesOnlyReplacement(string operation)
+        {
+            Mock<TransactionalBatch> inner = new ();
+            InvalidOperationException rejection = new ("The inner batch rejected the operation.");
+            Stream queued = null;
+            inner.Setup(b => b.CreateItemStream(It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => queued = stream)
+                .Throws(rejection);
+            inner.Setup(b => b.ReplaceItemStream("id", It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
+                .Callback<string, Stream, TransactionalBatchItemRequestOptions>((_, stream, _) => queued = stream)
+                .Throws(rejection);
+            inner.Setup(b => b.UpsertItemStream(It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => queued = stream)
+                .Throws(rejection);
+            inner.Setup(b => b.ReadItem("next", null)).Returns(inner.Object);
+            inner.Setup(b => b.ExecuteAsync(It.IsAny<CancellationToken>())).ReturnsAsync(CreateResponse().Object);
+            EncryptionTransactionalBatch batch = CreateBatch(inner, TestEncryptorFactory.CreateMde("dekId"));
+            using TrackingStream callerStream = new (Encoding.UTF8.GetBytes("{\"id\":\"doc1\",\"Sensitive\":\"secret\"}"));
+            EncryptionTransactionalBatchItemRequestOptions options = CreateMdeStreamWriteOptions();
+
+            void Add(Stream payload, TransactionalBatchItemRequestOptions writeOptions)
+            {
+                _ = operation switch
+                {
+                    "Create" => batch.CreateItemStream(payload, writeOptions),
+                    "Replace" => batch.ReplaceItemStream("id", payload, writeOptions),
+                    "Upsert" => batch.UpsertItemStream(payload, writeOptions),
+                    _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+                };
+            }
+
+            Assert.AreSame(rejection, Assert.ThrowsException<InvalidOperationException>(() => Add(callerStream, null)));
+            Assert.AreSame(callerStream, queued);
+            Assert.AreEqual(0, callerStream.DisposeCount);
+            Assert.AreEqual(0L, callerStream.Position);
+
+            Assert.AreSame(rejection, Assert.ThrowsException<InvalidOperationException>(() => Add(callerStream, options)));
+            Assert.AreNotSame(callerStream, queued);
+            Assert.IsInstanceOfType(queued, typeof(PooledMemoryStream));
+            Assert.ThrowsException<ObjectDisposedException>(() => queued.ReadByte());
+
+            batch.ReadItem("next");
+            using TransactionalBatchResponse response = await batch.ExecuteAsync();
+            Assert.AreEqual(1, response.Count);
+        }
+
+        [TestMethod]
+        public void ReplaceItemStream_NullId_DoesNotConsumeCallerStreamOrQueue()
+        {
+            Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
+            EncryptionTransactionalBatch batch = CreateBatch(inner, TestEncryptorFactory.CreateMde("dekId"));
+            using TrackingStream callerStream = new (Encoding.UTF8.GetBytes("{\"id\":\"doc1\",\"Sensitive\":\"secret\"}"));
+
+            ArgumentNullException failure = Assert.ThrowsException<ArgumentNullException>(
+                () => batch.ReplaceItemStream(null, callerStream, CreateMdeStreamWriteOptions()));
+
+            Assert.AreEqual("id", failure.ParamName);
+            Assert.AreEqual(0, callerStream.DisposeCount);
+            Assert.AreEqual(0L, callerStream.Position);
         }
 
         [DataTestMethod]
@@ -684,6 +757,36 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.AreEqual(0, passThroughStream.DisposeCount);
             Assert.AreEqual(17, response[1].ResourceStream.ReadByte());
         }
+
+        [TestMethod]
+        public async Task Dispose_ConcurrentRetainedStreamAndResponse_ReturnBufferOnce()
+        {
+            using RentArrayBufferWriter writer = new ();
+            writer.GetSpan(1)[0] = 42;
+            writer.Advance(1);
+            int bufferId = RuntimeHelpers.GetHashCode(writer.WrittenBuffer.Item1);
+            using PoolReturnListener listener = new (bufferId);
+            using Stream stream = new ReadOnlyBufferWriterStream(writer);
+            using EncryptionTransactionalBatchResponse response = new (
+                new[] { new EncryptionTransactionalBatchOperationResult(Mock.Of<TransactionalBatchOperationResult>(), stream) },
+                Mock.Of<TransactionalBatchResponse>(),
+                Mock.Of<CosmosSerializer>());
+            Stream retained = response[0].ResourceStream;
+            Task responseDisposal = Task.Run(response.Dispose);
+            try
+            {
+                await listener.FirstReturn.WaitAsync(TimeSpan.FromSeconds(10));
+                retained.Dispose();
+            }
+            finally
+            {
+                listener.AllowReturnToFinish();
+                await responseDisposal;
+            }
+
+            Assert.AreEqual(1, listener.ReturnCount);
+            Assert.ThrowsException<ObjectDisposedException>(() => retained.ReadByte());
+        }
 #endif
 
         [DataTestMethod]
@@ -763,17 +866,24 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [DataTestMethod]
-        [DataRow(0)]
-        [DataRow(2)]
+        [DataRow(0, 0)]
+        [DataRow(2, 2)]
+        [DataRow(0, 1)]
+        [DataRow(2, 1)]
         public async Task ExecuteAsync_WhenResultCountDoesNotMatchOperations_DisposesInnerResponse(
-            int resultCount)
+            int resultCount,
+            int declaredCount)
         {
             int innerDisposeCount = 0;
             Mock<TransactionalBatchResponse> mismatchedResponse = CreateResponse(
                 resultCount: resultCount,
-                setupResponse: response => response.Protected()
-                    .Setup("Dispose", ItExpr.IsAny<bool>())
-                    .Callback(() => innerDisposeCount++));
+                setupResponse: response =>
+                {
+                    response.SetupGet(r => r.Count).Returns(declaredCount);
+                    response.Protected()
+                        .Setup("Dispose", ItExpr.IsAny<bool>())
+                        .Callback(() => innerDisposeCount++);
+                });
             Mock<TransactionalBatchResponse> successfulResponse = CreateResponse();
             Mock<TransactionalBatch> inner = new ();
             inner.Setup(b => b.ReadItem(
@@ -797,47 +907,114 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.AreEqual(1, response.Count);
         }
 
-        [TestMethod]
-        public async Task ExecuteAsync_WhenLaterResultDecryptionFails_ConsumesMetadataAndDisposesInnerResponse()
+        [DataTestMethod]
+        [DataRow("Newtonsoft")]
+#if NET8_0_OR_GREATER
+        [DataRow("Stream")]
+#endif
+        public async Task DecryptResponse_WhenSecondResultFails_ClosesFirstReplacementOnce(string processor)
         {
             Encryptor encryptor = TestEncryptorFactory.CreateMde("dekId");
-            TrackingStream encryptedStream = await CreateTrackingEncryptedPayloadAsync(encryptor);
-            MemoryStream malformedStream = new (Encoding.UTF8.GetBytes("{not-json"));
-            int innerDisposeCount = 0;
-            Mock<TransactionalBatchResponse> failedResponse = CreateResponse(
+            using TrackingStream encrypted = await CreateTrackingEncryptedPayloadAsync(encryptor);
+            IOException originalFailure = new ("Second result failed.");
+            using Stream subsequent = new FailingReadStream(originalFailure);
+            Mock<Stream> observedReplacement = new () { CallBase = true };
+            Stream decrypted = null;
+            int disposeCount = 0;
+            observedReplacement.Protected().Setup("Dispose", true).Callback(() =>
+            {
+                disposeCount++;
+                decrypted.Dispose();
+            });
+            Mock<TransactionalBatchResponse> innerResponse = CreateResponse(
                 resultCount: 2,
-                resultStreamFactory: index => index == 0 ? encryptedStream : malformedStream,
-                setupResponse: response => response.Protected()
-                    .Setup("Dispose", ItExpr.IsAny<bool>())
-                    .Callback(() =>
-                    {
-                        innerDisposeCount++;
-                        throw new IOException("cleanup failure");
-                    }));
-            Mock<TransactionalBatchResponse> successfulResponse = CreateResponse();
-            Mock<TransactionalBatch> inner = new ();
-            inner.Setup(b => b.ReadItem(
-                    It.IsAny<string>(),
-                    It.IsAny<TransactionalBatchItemRequestOptions>()))
+                resultStreamFactory: index => index == 0 ? encrypted : subsequent,
+                setupResponse: response => response.Protected().Setup("Dispose", true).Throws(new IOException("Cleanup failed.")));
+            EncryptionTransactionalBatch batch = CreateBatch(new Mock<TransactionalBatch>(), encryptor);
+            JsonProcessor selected = Enum.Parse<JsonProcessor>(processor);
+
+            async Task<(Stream, DecryptionContext)> DecryptResult(
+                Stream input,
+                Encryptor resultEncryptor,
+                JsonProcessor actual,
+                CosmosDiagnosticsContext diagnostics,
+                CancellationToken cancellationToken)
+            {
+                Assert.AreEqual(selected, actual);
+                if (ReferenceEquals(input, subsequent))
+                {
+                    Assert.IsTrue(decrypted.CanRead);
+                    return await EncryptionTransactionalBatch.DecryptResultAsync(
+                        input, resultEncryptor, actual, diagnostics, cancellationToken);
+                }
+
+                (decrypted, DecryptionContext context) = await EncryptionTransactionalBatch.DecryptResultAsync(
+                    input, resultEncryptor, actual, diagnostics, cancellationToken);
+                Assert.AreNotSame(input, decrypted);
+                return (observedReplacement.Object, context);
+            }
+
+            IOException failure = await Assert.ThrowsExceptionAsync<IOException>(() => batch.DecryptTransactionalBatchResponseAsync(
+                innerResponse.Object, selected, new JsonProcessor?[2], new CosmosDiagnosticsContext(), CancellationToken.None, DecryptResult));
+
+            Assert.AreSame(originalFailure, failure);
+            Assert.AreEqual(1, disposeCount);
+            Assert.AreEqual(1, encrypted.DisposeCount);
+            Assert.ThrowsException<ObjectDisposedException>(() => decrypted.ReadByte());
+            innerResponse.Protected().Verify("Dispose", Times.Once(), true);
+        }
+
+        [TestMethod]
+        public void PatchItem_ThrowsWithoutDelegating()
+        {
+            Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
+            EncryptionTransactionalBatch batch = CreateBatch(inner);
+
+            Assert.ThrowsException<NotImplementedException>(() => batch.PatchItem("id", new[] { PatchOperation.Remove("/Sensitive") }));
+        }
+
+        [TestMethod]
+        public async Task ExecuteAsync_NonSeekableNewtonsoftResult_FailsWithoutReturningAResponse()
+        {
+            using Stream nonSeekable = new NonSeekableInputStream(Encoding.UTF8.GetBytes("{\"id\":\"doc1\"}"));
+            int disposed = 0;
+            EncryptionTransactionalBatch batch = CreateBatch(
+                setupOperation: inner => inner.Setup(b => b.ReadItem("id", null)).Returns(inner.Object),
+                resultStreamFactory: _ => nonSeekable,
+                setupResponse: response => response.Protected().Setup("Dispose", true).Callback(() => disposed++));
+            batch.ReadItem("id");
+
+            await Assert.ThrowsExceptionAsync<NotSupportedException>(() => batch.ExecuteAsync());
+            Assert.AreEqual(1, disposed);
+        }
+
+        [TestMethod]
+        public void CreateItemStream_NonSeekableNewtonsoftInput_CanBeEncryptedAndQueued()
+        {
+            Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
+            Stream queued = null;
+            inner.Setup(b => b.CreateItemStream(It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => queued = stream)
                 .Returns(inner.Object);
-            inner.SetupSequence(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
-                .ReturnsAsync(failedResponse.Object)
-                .ReturnsAsync(successfulResponse.Object);
-            EncryptionTransactionalBatch batch = CreateBatch(inner, encryptor);
-            batch.ReadItem("valid");
-            batch.ReadItem("invalid");
+            EncryptionTransactionalBatch batch = CreateBatch(inner, TestEncryptorFactory.CreateMde("dekId"));
+            using Stream callerStream = new NonSeekableInputStream(Encoding.UTF8.GetBytes("{\"id\":\"doc1\",\"Sensitive\":\"secret\"}"));
+            EncryptionTransactionalBatchItemRequestOptions options = new ()
+            {
+                EncryptionOptions = new EncryptionOptions
+                {
+                    DataEncryptionKeyId = "dekId",
+                    EncryptionAlgorithm = CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized,
+                    PathsToEncrypt = new[] { "/Sensitive" },
+                },
+            };
 
-            Newtonsoft.Json.JsonReaderException exception =
-                await Assert.ThrowsExceptionAsync<Newtonsoft.Json.JsonReaderException>(
-                () => batch.ExecuteAsync());
+            batch.CreateItemStream(callerStream, options);
 
-            StringAssert.Contains(exception.Message, "Invalid JavaScript");
-            Assert.AreEqual(1, innerDisposeCount);
-            Assert.AreEqual(1, encryptedStream.DisposeCount);
-
-            batch.ReadItem("next", CreateItemOptions(JsonProcessor.Newtonsoft));
-            using TransactionalBatchResponse response = await batch.ExecuteAsync();
-            Assert.AreEqual(1, response.Count);
+            using (queued)
+            {
+                Assert.IsNotNull(queued);
+                Assert.AreNotSame(callerStream, queued);
+            }
         }
 
         private static EncryptionTransactionalBatch CreateBatch(
@@ -922,6 +1099,61 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 },
             };
         }
+
+#if NET8_0_OR_GREATER
+        private static EncryptionTransactionalBatchItemRequestOptions CreateMdeStreamWriteOptions()
+        {
+            return new EncryptionTransactionalBatchItemRequestOptions
+            {
+                EncryptionOptions = new EncryptionOptions
+                {
+                    DataEncryptionKeyId = "dekId",
+                    EncryptionAlgorithm = CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized,
+                    PathsToEncrypt = new[] { "/Sensitive" },
+                },
+                Properties = CreateItemOptions(JsonProcessor.Stream).Properties,
+            };
+        }
+
+        private sealed class PoolReturnListener : EventListener
+        {
+            private readonly int bufferId;
+            private readonly TaskCompletionSource<bool> firstReturn = new (TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly TaskCompletionSource<bool> release = new (TaskCreationOptions.RunContinuationsAsynchronously);
+            private int returnCount;
+
+            public PoolReturnListener(int bufferId)
+            {
+                this.bufferId = bufferId;
+            }
+
+            public Task FirstReturn => this.firstReturn.Task;
+
+            public int ReturnCount => Volatile.Read(ref this.returnCount);
+
+            public void AllowReturnToFinish() => this.release.TrySetResult(true);
+
+            protected override void OnEventSourceCreated(EventSource eventSource)
+            {
+                if (eventSource.Name == "System.Buffers.ArrayPoolEventSource")
+                {
+                    this.EnableEvents(eventSource, EventLevel.Verbose);
+                }
+            }
+
+            protected override void OnEventWritten(EventWrittenEventArgs eventData)
+            {
+                if (eventData.EventName == "BufferReturned" &&
+                    eventData.Payload?[0] is int returnedBufferId &&
+                    returnedBufferId == this.bufferId &&
+                    Interlocked.Increment(ref this.returnCount) == 1)
+                {
+                    this.firstReturn.TrySetResult(true);
+                    this.release.Task.Wait(TimeSpan.FromSeconds(10));
+                }
+            }
+        }
+#endif
 
         private static Task<TransactionalBatchResponse> ExecuteAsync(
             EncryptionTransactionalBatch batch,
@@ -1059,6 +1291,45 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             }
 
             IEnumerator IEnumerable.GetEnumerator() => this.GetEnumerator();
+        }
+
+        private sealed class NonSeekableInputStream : MemoryStream
+        {
+            public NonSeekableInputStream(byte[] payload)
+                : base(payload)
+            {
+            }
+
+            public override bool CanSeek => false;
+
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            public override long Seek(long offset, SeekOrigin loc) => throw new NotSupportedException();
+        }
+
+        private sealed class FailingReadStream : MemoryStream
+        {
+            private readonly IOException failure;
+
+            public FailingReadStream(IOException failure)
+                : base(new byte[] { 1 })
+            {
+                this.failure = failure;
+            }
+
+            public override int Read(byte[] buffer, int offset, int count) => throw this.failure;
+
+            public override int Read(Span<byte> buffer) => throw this.failure;
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                Task.FromException<int>(this.failure);
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+                new (Task.FromException<int>(this.failure));
         }
 
         private sealed class TrackingStream : MemoryStream
