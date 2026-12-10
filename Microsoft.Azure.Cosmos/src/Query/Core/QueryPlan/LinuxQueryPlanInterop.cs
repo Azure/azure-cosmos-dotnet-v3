@@ -28,7 +28,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryPlan
 
         public bool BypassQueryParsing()
         {
-            return !ConfigurationManager.IsQueryInteropEnabled() || !this.libraryLoaded.Value;
+            return !ConfigurationManager.IsLinuxQueryPlanInteropEnabled() || !this.libraryLoaded.Value;
         }
 
         public uint CreateServiceProvider(string configuration, out IntPtr serviceProvider)
