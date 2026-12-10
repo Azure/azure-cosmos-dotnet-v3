@@ -6,94 +6,70 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 {
     using System;
     using System.Collections.Generic;
+    using System.Diagnostics;
     using System.IO;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos;
 
-    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD002:Avoid problematic synchronous waits", Justification = "To be fixed, tracked in issue #1575")]
     internal sealed class EncryptionTransactionalBatch : TransactionalBatch
     {
+        private readonly Func<TransactionalBatch> createBatch;
         private readonly Encryptor encryptor;
         private readonly CosmosSerializer cosmosSerializer;
-        private TransactionalBatch transactionalBatch;
+        private readonly object pendingOperationsLock = new ();
+        private List<PendingOperation> pendingOperations = new ();
 
         public EncryptionTransactionalBatch(
-            TransactionalBatch transactionalBatch,
+            Func<TransactionalBatch> createBatch,
             Encryptor encryptor,
             CosmosSerializer cosmosSerializer)
         {
-            this.transactionalBatch = transactionalBatch ?? throw new ArgumentNullException(nameof(transactionalBatch));
+            this.createBatch = createBatch ?? throw new ArgumentNullException(nameof(createBatch));
             this.encryptor = encryptor ?? throw new ArgumentNullException(nameof(encryptor));
             this.cosmosSerializer = cosmosSerializer ?? throw new ArgumentNullException(nameof(cosmosSerializer));
         }
+
+        private enum WriteOperation
+        {
+            Create,
+            Replace,
+            Upsert,
+        }
+
+        private delegate ValueTask<TransactionalBatch> PendingOperation(
+            TransactionalBatch batch,
+            List<Stream> ownedPayloads,
+            CancellationToken cancellationToken);
 
         public override TransactionalBatch CreateItem<T>(
             T item,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            if (requestOptions is not EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions ||
-                encryptionItemRequestOptions.EncryptionOptions == null)
-            {
-                this.transactionalBatch = this.transactionalBatch.CreateItem(
-                    item,
-                    requestOptions);
-
-                return this;
-            }
-
-            Stream itemStream = this.cosmosSerializer.ToStream<T>(item);
-            return this.CreateItemStream(
-                itemStream,
-                requestOptions);
+            return this.AddItem(WriteOperation.Create, id: null, item, requestOptions);
         }
 
         public override TransactionalBatch CreateItemStream(
             Stream streamPayload,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            if (requestOptions is EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions &&
-                encryptionItemRequestOptions.EncryptionOptions != null)
-            {
-                CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
-                using (diagnosticsContext.CreateScope("EncryptItemStream"))
-                {
-                    streamPayload = EncryptionProcessor.EncryptAsync(
-                        streamPayload,
-                        this.encryptor,
-                        encryptionItemRequestOptions,
-                        diagnosticsContext,
-                        cancellationToken: default).Result;
-                }
-            }
-
-            this.transactionalBatch = this.transactionalBatch.CreateItemStream(
-                streamPayload,
-                requestOptions);
-
-            return this;
+            return this.AddItemStream(WriteOperation.Create, id: null, streamPayload, requestOptions);
         }
 
         public override TransactionalBatch DeleteItem(
             string id,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            this.transactionalBatch = this.transactionalBatch.DeleteItem(
-                id,
-                requestOptions);
-
-            return this;
+            ArgumentValidation.ThrowIfNull(id, nameof(id));
+            return this.AddOperation((batch, _, _) => new ValueTask<TransactionalBatch>(batch.DeleteItem(id, requestOptions)));
         }
 
         public override TransactionalBatch ReadItem(
             string id,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            this.transactionalBatch = this.transactionalBatch.ReadItem(
-                id,
-                requestOptions);
-
-            return this;
+            ArgumentValidation.ThrowIfNull(id, nameof(id));
+            return this.AddOperation((batch, _, _) => new ValueTask<TransactionalBatch>(batch.ReadItem(id, requestOptions)));
         }
 
         public override TransactionalBatch ReplaceItem<T>(
@@ -101,22 +77,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             T item,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            if (requestOptions is not EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions ||
-                encryptionItemRequestOptions.EncryptionOptions == null)
-            {
-                this.transactionalBatch = this.transactionalBatch.ReplaceItem(
-                    id,
-                    item,
-                    requestOptions);
-
-                return this;
-            }
-
-            Stream itemStream = this.cosmosSerializer.ToStream<T>(item);
-            return this.ReplaceItemStream(
-                id,
-                itemStream,
-                requestOptions);
+            ArgumentValidation.ThrowIfNull(id, nameof(id));
+            return this.AddItem(WriteOperation.Replace, id, item, requestOptions);
         }
 
         public override TransactionalBatch ReplaceItemStream(
@@ -124,97 +86,198 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Stream streamPayload,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            if (requestOptions is EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions &&
-                encryptionItemRequestOptions.EncryptionOptions != null)
-            {
-                CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
-                using (diagnosticsContext.CreateScope("EncryptItemStream"))
-                {
-                    streamPayload = EncryptionProcessor.EncryptAsync(
-                        streamPayload,
-                        this.encryptor,
-                        encryptionItemRequestOptions,
-                        diagnosticsContext,
-                        cancellationToken: default).Result;
-                }
-            }
-
-            this.transactionalBatch = this.transactionalBatch.ReplaceItemStream(
-                id,
-                streamPayload,
-                requestOptions);
-
-            return this;
+            ArgumentValidation.ThrowIfNull(id, nameof(id));
+            return this.AddItemStream(WriteOperation.Replace, id, streamPayload, requestOptions);
         }
 
         public override TransactionalBatch UpsertItem<T>(
             T item,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            if (requestOptions is not EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions ||
-                encryptionItemRequestOptions.EncryptionOptions == null)
-            {
-                this.transactionalBatch = this.transactionalBatch.UpsertItem(
-                    item,
-                    requestOptions);
-
-                return this;
-            }
-
-            Stream itemStream = this.cosmosSerializer.ToStream<T>(item);
-            return this.UpsertItemStream(
-                itemStream,
-                requestOptions);
+            return this.AddItem(WriteOperation.Upsert, id: null, item, requestOptions);
         }
 
         public override TransactionalBatch UpsertItemStream(
             Stream streamPayload,
             TransactionalBatchItemRequestOptions requestOptions = null)
         {
-            if (requestOptions is EncryptionTransactionalBatchItemRequestOptions encryptionItemRequestOptions &&
-                encryptionItemRequestOptions.EncryptionOptions != null)
-            {
-                CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
-                using (diagnosticsContext.CreateScope("EncryptItemStream"))
-                {
-                    streamPayload = EncryptionProcessor.EncryptAsync(
-                        streamPayload,
-                        this.encryptor,
-                        encryptionItemRequestOptions,
-                        diagnosticsContext,
-                        cancellationToken: default).Result;
-                }
-            }
+            return this.AddItemStream(WriteOperation.Upsert, id: null, streamPayload, requestOptions);
+        }
 
-            this.transactionalBatch = this.transactionalBatch.UpsertItemStream(
-                streamPayload,
-                requestOptions);
+        public override Task<TransactionalBatchResponse> ExecuteAsync(
+            CancellationToken cancellationToken = default)
+        {
+            return this.ExecuteCoreAsync(requestOptions: null, withRequestOptions: false, cancellationToken);
+        }
+
+        public override Task<TransactionalBatchResponse> ExecuteAsync(
+            TransactionalBatchRequestOptions requestOptions,
+            CancellationToken cancellationToken = default)
+        {
+            return this.ExecuteCoreAsync(requestOptions, withRequestOptions: true, cancellationToken);
+        }
+
+        private TransactionalBatch AddOperation(PendingOperation operation)
+        {
+            lock (this.pendingOperationsLock)
+            {
+                this.pendingOperations.Add(operation);
+            }
 
             return this;
         }
 
-        public override async Task<TransactionalBatchResponse> ExecuteAsync(
-            CancellationToken cancellationToken = default)
+        private TransactionalBatch AddItem<T>(
+            WriteOperation operation,
+            string id,
+            T item,
+            TransactionalBatchItemRequestOptions requestOptions)
         {
-            CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(options: null);
-            using (diagnosticsContext.CreateScope("TransactionalBatch.ExecuteAsync"))
+            if (item is null)
             {
-                TransactionalBatchResponse response = await this.transactionalBatch.ExecuteAsync(cancellationToken);
-                return await this.DecryptTransactionalBatchResponseAsync(
-                    response,
-                    diagnosticsContext,
-                    cancellationToken);
+                throw new ArgumentNullException(nameof(item));
+            }
+
+            return this.AddOperation((batch, ownedPayloads, cancellationToken) =>
+            {
+                if (requestOptions is EncryptionTransactionalBatchItemRequestOptions { EncryptionOptions: not null } encryptionOptions)
+                {
+                    return this.AddEncryptedStreamAsync(
+                        batch, operation, id, this.cosmosSerializer.ToStream(item), encryptionOptions, ownedPayloads, ownsInput: true, cancellationToken);
+                }
+
+                return new ValueTask<TransactionalBatch>(operation switch
+                {
+                    WriteOperation.Create => batch.CreateItem(item, requestOptions),
+                    WriteOperation.Replace => batch.ReplaceItem(id, item, requestOptions),
+                    WriteOperation.Upsert => batch.UpsertItem(item, requestOptions),
+                    _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+                });
+            });
+        }
+
+        private TransactionalBatch AddItemStream(
+            WriteOperation operation,
+            string id,
+            Stream streamPayload,
+            TransactionalBatchItemRequestOptions requestOptions)
+        {
+            ArgumentValidation.ThrowIfNull(streamPayload, nameof(streamPayload));
+            return this.AddOperation((batch, ownedPayloads, cancellationToken) =>
+                requestOptions is EncryptionTransactionalBatchItemRequestOptions { EncryptionOptions: not null } encryptionOptions
+                    ? this.AddEncryptedStreamAsync(batch, operation, id, streamPayload, encryptionOptions, ownedPayloads, ownsInput: false, cancellationToken)
+                    : new ValueTask<TransactionalBatch>(AddStream(batch, operation, id, streamPayload, requestOptions)));
+        }
+
+        private async ValueTask<TransactionalBatch> AddEncryptedStreamAsync(
+            TransactionalBatch batch,
+            WriteOperation operation,
+            string id,
+            Stream streamPayload,
+            EncryptionTransactionalBatchItemRequestOptions requestOptions,
+            List<Stream> ownedPayloads,
+            bool ownsInput,
+            CancellationToken cancellationToken)
+        {
+            CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
+            Stream encrypted;
+            using (diagnosticsContext.CreateScope("EncryptItemStream"))
+            {
+                try
+                {
+                    encrypted = await EncryptionProcessor.EncryptAsync(
+                        streamPayload, this.encryptor, requestOptions, diagnosticsContext, cancellationToken);
+                }
+                catch
+                {
+                    if (ownsInput && streamPayload != null)
+                    {
+                        DisposePayloadAfterFailure(streamPayload);
+                    }
+
+                    throw;
+                }
+
+                // No selected paths can return the original stream; do not take ownership of caller input here.
+                if (ownsInput || !ReferenceEquals(encrypted, streamPayload))
+                {
+                    ownedPayloads.Add(encrypted);
+                }
+            }
+
+            return AddStream(batch, operation, id, encrypted, requestOptions);
+        }
+
+        private static TransactionalBatch AddStream(
+            TransactionalBatch batch,
+            WriteOperation operation,
+            string id,
+            Stream streamPayload,
+            TransactionalBatchItemRequestOptions requestOptions)
+        {
+            return operation switch
+            {
+                WriteOperation.Create => batch.CreateItemStream(streamPayload, requestOptions),
+                WriteOperation.Replace => batch.ReplaceItemStream(id, streamPayload, requestOptions),
+                WriteOperation.Upsert => batch.UpsertItemStream(streamPayload, requestOptions),
+                _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+            };
+        }
+
+        private static void DisposePayloadAfterFailure(Stream stream)
+        {
+            try
+            {
+                stream.Dispose();
+            }
+            catch (Exception exception)
+            {
+                // A cleanup failure must not hide the original encryption or batch-building exception.
+                Trace.TraceWarning("Failed to dispose a transactional batch payload: {0}", exception.GetType().FullName);
             }
         }
 
-        public override async Task<TransactionalBatchResponse> ExecuteAsync(
+        private async Task<TransactionalBatchResponse> ExecuteCoreAsync(
             TransactionalBatchRequestOptions requestOptions,
-            CancellationToken cancellationToken = default)
+            bool withRequestOptions,
+            CancellationToken cancellationToken)
         {
-            CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(options: null);
-            using (diagnosticsContext.CreateScope("TransactionalBatch.ExecuteAsync.WithRequestOptions"))
+            List<PendingOperation> operations;
+            lock (this.pendingOperationsLock)
             {
-                TransactionalBatchResponse response = await this.transactionalBatch.ExecuteAsync(requestOptions, cancellationToken);
+                operations = this.pendingOperations;
+                this.pendingOperations = new List<PendingOperation>();
+            }
+
+            CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(options: null);
+            using (diagnosticsContext.CreateScope(withRequestOptions
+                ? "TransactionalBatch.ExecuteAsync.WithRequestOptions"
+                : "TransactionalBatch.ExecuteAsync"))
+            {
+                TransactionalBatch batch = this.createBatch();
+                List<Stream> ownedPayloads = new ();
+                TransactionalBatchResponse response;
+                try
+                {
+                    foreach (PendingOperation operation in operations)
+                    {
+                        batch = await operation(batch, ownedPayloads, cancellationToken);
+                    }
+
+                    response = withRequestOptions
+                        ? await batch.ExecuteAsync(requestOptions, cancellationToken)
+                        : await batch.ExecuteAsync(cancellationToken);
+                }
+                catch
+                {
+                    foreach (Stream payload in ownedPayloads)
+                    {
+                        DisposePayloadAfterFailure(payload);
+                    }
+
+                    throw;
+                }
+
                 return await this.DecryptTransactionalBatchResponseAsync(
                     response,
                     diagnosticsContext,
