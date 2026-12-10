@@ -19,6 +19,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
+- [6233](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6233) Query: Updates Linux x64 and ARM64 native query planning to Microsoft.Azure.Cosmos.QueryPlanInterop 1.0.1 and adds opt-in Windows ARM64 support. Set `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=true` before process startup to enable native planning on Linux or Windows ARM64. The existing Linux-only `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX` flag remains supported when `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` is unset; `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` takes precedence if both are set. Windows x64 continues to use ServiceInterop, and unavailable native libraries fallback to gateway planning.
+#### Breaking Changes
+
+#### Bugs Fixed
+
+#### Other Changes
+
+### <a name="3.66.0-preview.0"/> [3.66.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.0) - 2026-12-07
+
+### <a name="3.65.0"/> [3.65.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.65.0) - 2026-12-07
+
+#### Features Added
+
 - [6220](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6220) Regions: Applications can use `Regions.NetherlandsNortheast` and `Regions.USNatNorth` when configuring preferred regions.
 - [6191](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6191) Query: Adds `CosmosClientOptions.FullTextStatisticsCacheMaxAge` to opt in to caching the full-text statistics used by Global-scoped hybrid search queries. While the cached document, word, and term counts are younger than the configured age (at least two minutes), queries skip the cross-partition statistics request, reducing latency and request charge. Reused statistics may not reflect recent writes. The cache is disabled by default. `CosmosClientOptions.FullTextStatisticsCacheMaxEntries` (default 256) limits the number of cached counts per client.
 
@@ -27,21 +40,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Bugs Fixed
 
 - [6277](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6277) Gateway diagnostics: Reports the actual region when retrying to a regional client endpoint and clears unresolved region names instead of retaining the previous attempt's region.
+- [6239](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6239) Query: Gateway query planning no longer makes redundant requests for partition key ranges or container metadata when per-partition automatic failover or the partition-level circuit breaker is enabled. This applies to queries with or without a partition key.
 - [6230](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6230) Direct mode: When refreshing replica addresses still finds no primary for a write, the SDK stops retrying in that region. It can then retry in another eligible write region or return HTTP 503 with substatus 21015 (primary not found).
+- [6271](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6271) Query: Reduces unnecessary request charges for hierarchical partition-key queries and Gateway V2 queries by avoiding redundant effective partition-key filtering. Partial-key queries retain a full-prefix range fallback for compatibility with backends that do not yet honor partial-key headers, while preserving physical routing, explicit feed ranges, and continuation boundaries.
 - [6225](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6225) Query: Prevents hierarchical-partition-key queries from failing when a query plan contains redundant ranges fully covered by another range, including equivalent zero-padded boundaries when length-aware comparison is enabled. Errors for remaining invalid overlaps now identify the conflicting ranges.
 - [6214](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6214) Gateway V2 (thin client): Fixes requests that set an explicit session token covering multiple partition key ranges failing with 400 "Session token specified is invalid.". The token is now narrowed to the target partition key range.
 - [6210](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6210) Partition routing: Resumes partition-key range cache initialization from the last successfully read change-feed page after throttling retries are exhausted, avoiding redundant rereads from the beginning.
+- [6147](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6147) Change Feed Processor: Fixes stale lease ETags after successful updates, avoiding unnecessary precondition failures and recovery reads during sequential checkpoints while preserving retries for concurrent updates.
 
-#### Other Changes
-
-- Direct: Builds and bundles the managed transport implementation from SDK source instead of the separate Direct package, and obtains Windows native query planning from Microsoft.Azure.Cosmos.ServiceInterop 1.0.6. Existing Linux query-planning support is unchanged.
-- Direct: Aligns the bundled transport library's file and informational versions with its existing assembly version, 3.44.4.0, independent of SDK release versions.
 
 ### <a name="3.65.0-preview.0"/> [3.65.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.65.0-preview.0) - 2026-11-06
 
 #### Bugs Fixed
 
-- [6147](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6147) Change Feed Processor: Fixes stale lease ETags after successful updates, avoiding unnecessary precondition failures and recovery reads during sequential checkpoints while preserving retries for concurrent updates.
 - [6141](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6141) Distributed Transactions (preview): Fixes operation results synthesized from bodyless or unusable responses reporting index `0` for every operation instead of the corresponding zero-based request index.
 - [6119](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6119) Distributed Transactions (preview): Isolates submitted operations from later additions to a read or write transaction, avoiding incorrect failures when interpreting a successful response. Each transaction instance still supports only one nonempty execution attempt.
 - [6119](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6119) Distributed Transactions (preview): Captures ETags, session tokens, and typed-patch conditions consistently when constructing the request, preventing changes to caller options during payload preparation from producing inconsistent option values.
