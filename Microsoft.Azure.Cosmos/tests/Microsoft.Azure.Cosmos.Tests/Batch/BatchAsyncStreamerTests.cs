@@ -153,6 +153,42 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [TestMethod]
+        public async Task DisposeCancelsBufferedOperationsAsync()
+        {
+            Mock<TimerWheel> mockTimerWheel = new Mock<TimerWheel>();
+            mockTimerWheel
+                .Setup(t => t.CreateTimer(It.IsAny<TimeSpan>()))
+                .Returns(() =>
+                {
+                    TaskCompletionSource<object> tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Mock<TimerWheelTimer> mockTimer = new Mock<TimerWheelTimer>();
+                    mockTimer.Setup(m => m.StartTimerAsync()).Returns(tcs.Task);
+                    mockTimer.Setup(m => m.CancelTimer()).Returns(() => tcs.TrySetCanceled());
+                    return mockTimer.Object;
+                });
+
+            BatchAsyncStreamer batchAsyncStreamer = new BatchAsyncStreamer(
+                2,
+                MaxBatchByteSize,
+                mockTimerWheel.Object,
+                this.limiter,
+                1,
+                MockCosmosUtil.Serializer,
+                this.Executor,
+                this.Retrier,
+                this.GetMockClientContext());
+            ItemBatchOperation operation = new ItemBatchOperation(OperationType.Create, 0, Cosmos.PartitionKey.Null, "buffered");
+            ItemBatchOperationContext context = AttachContext(operation);
+
+            batchAsyncStreamer.Add(operation);
+            batchAsyncStreamer.Dispose();
+
+            Task completed = await Task.WhenAny(context.OperationTask, Task.Delay(TimeSpan.FromSeconds(2)));
+            Assert.AreSame(context.OperationTask, completed, "Buffered operation task should complete when streamer is disposed.");
+            Assert.IsTrue(context.OperationTask.IsCanceled);
+        }
+
+        [TestMethod]
         public async Task ValidatesCongestionControlAsync()
         {
             SemaphoreSlim newLimiter = new SemaphoreSlim(1, defaultMaxDegreeOfConcurrency);

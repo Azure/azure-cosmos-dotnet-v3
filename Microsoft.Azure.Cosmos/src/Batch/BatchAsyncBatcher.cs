@@ -120,6 +120,22 @@ namespace Microsoft.Azure.Cosmos
             return true;
         }
 
+        public virtual void Cancel(CancellationToken cancellationToken)
+        {
+            if (this.dispatched)
+            {
+                return;
+            }
+
+            this.dispatched = true;
+            foreach (ItemBatchOperation itemBatchOperation in this.batchOperations)
+            {
+                itemBatchOperation.Context.Cancel(this, cancellationToken);
+            }
+
+            this.batchOperations.Clear();
+        }
+
         public virtual async Task DispatchAsync(
             BatchPartitionMetric partitionMetric,
             CancellationToken cancellationToken = default)
