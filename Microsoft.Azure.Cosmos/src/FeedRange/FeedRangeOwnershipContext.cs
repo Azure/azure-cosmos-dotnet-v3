@@ -18,19 +18,19 @@ namespace Microsoft.Azure.Cosmos
     /// </summary>
     /// <remarks>
     /// Create with <see cref="Container.CreateFeedRangeOwnershipContextAsync"/> and pass to
-    /// <see cref="Container.TryGetFeedRangeForPartitionKey"/> on the creating container instance.
+    /// <see cref="Container.GetFeedRangeForPartitionKey"/> on the creating container instance.
     /// Recreate after assignment or metadata changes; contexts do not refresh automatically.
     /// </remarks>
     public sealed class FeedRangeOwnershipContext
     {
         private readonly ContainerCore container;
-        private readonly ContainerCore.FeedRangeEpkIndex index;
+        private readonly FeedRangeEpkIndex index;
         private readonly PartitionKeyDefinition partitionKeyDefinition;
         private readonly PartitionKeyInternal nonePartitionKey;
 
         internal FeedRangeOwnershipContext(
             ContainerCore container,
-            ContainerCore.FeedRangeEpkIndex index,
+            FeedRangeEpkIndex index,
             PartitionKeyDefinition partitionKeyDefinition,
             PartitionKeyInternal nonePartitionKey)
         {
@@ -48,7 +48,7 @@ namespace Microsoft.Azure.Cosmos
             this.nonePartitionKey = nonePartitionKey;
         }
 
-        internal FeedRange? TryGetFeedRange(
+        internal FeedRange? GetFeedRange(
             ContainerCore container,
             PartitionKey partitionKey,
             CancellationToken cancellationToken)
@@ -72,7 +72,7 @@ namespace Microsoft.Azure.Cosmos
 
             string effectivePartitionKey = internalKey.GetEffectivePartitionKeyString(this.partitionKeyDefinition);
             cancellationToken.ThrowIfCancellationRequested();
-            return this.index.TryGetFeedRange(effectivePartitionKey);
+            return this.index.GetFeedRange(effectivePartitionKey);
         }
     }
 }

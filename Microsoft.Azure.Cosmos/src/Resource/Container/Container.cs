@@ -1934,8 +1934,8 @@ namespace Microsoft.Azure.Cosmos
         /// <example>
         /// <code language="csharp">
         /// FeedRangeOwnershipContext context = await container.CreateFeedRangeOwnershipContextAsync(feedRanges);
-        /// FeedRange? owner = container.TryGetFeedRangeForPartitionKey(context, new PartitionKey("WA"));
-        /// FeedRange? anotherOwner = container.TryGetFeedRangeForPartitionKey(context, new PartitionKey("CA"));
+        /// FeedRange? owner = container.GetFeedRangeForPartitionKey(context, new PartitionKey("WA"));
+        /// FeedRange? anotherOwner = container.GetFeedRangeForPartitionKey(context, new PartitionKey("CA"));
         /// </code>
         /// </example>
         /// <exception cref="ArgumentNullException"><paramref name="context"/> is null.</exception>
@@ -1943,7 +1943,7 @@ namespace Microsoft.Azure.Cosmos
         /// The context belongs to another container instance, or the key has missing or extra components.
         /// </exception>
         /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
-        public virtual FeedRange? TryGetFeedRangeForPartitionKey(
+        public virtual FeedRange? GetFeedRangeForPartitionKey(
             FeedRangeOwnershipContext context,
             PartitionKey partitionKey,
             CancellationToken cancellationToken = default)

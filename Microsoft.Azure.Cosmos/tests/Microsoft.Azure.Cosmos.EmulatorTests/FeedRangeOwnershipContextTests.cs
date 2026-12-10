@@ -55,17 +55,17 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             Assert.IsTrue(ranges.Count > 1);
             FeedRangeOwnershipContext context = await container.CreateFeedRangeOwnershipContextAsync(ranges);
             Container other = this.database.GetContainer(container.Id);
-            Assert.ThrowsException<ArgumentException>(() => other.TryGetFeedRangeForPartitionKey(context, new PartitionKey("WA")));
+            Assert.ThrowsException<ArgumentException>(() => other.GetFeedRangeForPartitionKey(context, new PartitionKey("WA")));
             foreach (PartitionKey key in new[] { new PartitionKey("WA"), new PartitionKey(42), new PartitionKey(true), PartitionKey.Null, default, PartitionKey.None })
             {
-                FeedRange owner = container.TryGetFeedRangeForPartitionKey(context, key);
+                FeedRange owner = container.GetFeedRangeForPartitionKey(context, key);
                 Assert.IsNotNull(owner);
                 Assert.IsTrue(ranges.Any(range => object.ReferenceEquals(range, owner)));
                 FeedRangeOwnershipContext subset = await container.CreateFeedRangeOwnershipContextAsync(new[] { owner });
-                Assert.AreSame(owner, container.TryGetFeedRangeForPartitionKey(subset, key));
+                Assert.AreSame(owner, container.GetFeedRangeForPartitionKey(subset, key));
                 FeedRangeOwnershipContext missing = await container.CreateFeedRangeOwnershipContextAsync(
                     ranges.Where(range => !object.ReferenceEquals(range, owner)).ToArray());
-                Assert.IsNull(container.TryGetFeedRangeForPartitionKey(missing, key));
+                Assert.IsNull(container.GetFeedRangeForPartitionKey(missing, key));
                 if (!key.IsNone)
                 {
                     Assert.IsTrue(await container.IsFeedRangePartOfAsync(owner, FeedRange.FromPartitionKey(key.InternalKey == null ? PartitionKey.Null : key)));
@@ -82,12 +82,12 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             IReadOnlyList<FeedRange> ranges = await container.GetFeedRangesAsync();
             PartitionKey key = new PartitionKeyBuilder().Add("Redmond").Add("WA").Build();
             FeedRangeOwnershipContext context = await container.CreateFeedRangeOwnershipContextAsync(ranges);
-            FeedRange owner = container.TryGetFeedRangeForPartitionKey(context, key);
+            FeedRange owner = container.GetFeedRangeForPartitionKey(context, key);
             Assert.IsNotNull(owner);
             Assert.IsTrue(ranges.Any(range => object.ReferenceEquals(range, owner)));
             Assert.IsTrue(await container.IsFeedRangePartOfAsync(owner, FeedRange.FromPartitionKey(key)));
             Assert.ThrowsException<ArgumentException>(
-                () => container.TryGetFeedRangeForPartitionKey(context, new PartitionKey("Redmond")));
+                () => container.GetFeedRangeForPartitionKey(context, new PartitionKey("Redmond")));
         }
     }
 }

@@ -3,12 +3,12 @@
     "Microsoft.Azure.Cosmos.Container;System.Object;IsAbstract:True;IsSealed:False;IsInterface:False;IsEnum:False;IsClass:True;IsValueType:False;IsNested:False;IsGenericType:False;IsSerializable:False": {
       "Subclasses": {},
       "Members": {
-        "Microsoft.Azure.Cosmos.FeedRange TryGetFeedRangeForPartitionKey(Microsoft.Azure.Cosmos.FeedRangeOwnershipContext, Microsoft.Azure.Cosmos.PartitionKey, System.Threading.CancellationToken)[System.Runtime.CompilerServices.NullableContextAttribute((Byte)1)]": {
+        "Microsoft.Azure.Cosmos.FeedRange GetFeedRangeForPartitionKey(Microsoft.Azure.Cosmos.FeedRangeOwnershipContext, Microsoft.Azure.Cosmos.PartitionKey, System.Threading.CancellationToken)[System.Runtime.CompilerServices.NullableContextAttribute((Byte)1)]": {
           "Type": "Method",
           "Attributes": [
             "NullableContextAttribute"
           ],
-          "MethodInfo": "Microsoft.Azure.Cosmos.FeedRange TryGetFeedRangeForPartitionKey(Microsoft.Azure.Cosmos.FeedRangeOwnershipContext, Microsoft.Azure.Cosmos.PartitionKey, System.Threading.CancellationToken);IsAbstract:False;IsStatic:False;IsVirtual:True;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+          "MethodInfo": "Microsoft.Azure.Cosmos.FeedRange GetFeedRangeForPartitionKey(Microsoft.Azure.Cosmos.FeedRangeOwnershipContext, Microsoft.Azure.Cosmos.PartitionKey, System.Threading.CancellationToken);IsAbstract:False;IsStatic:False;IsVirtual:True;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
         },
         "System.Threading.Tasks.Task`1[Microsoft.Azure.Cosmos.FeedRangeOwnershipContext] CreateFeedRangeOwnershipContextAsync(System.Collections.Generic.IReadOnlyList`1[Microsoft.Azure.Cosmos.FeedRange], System.Threading.CancellationToken)[System.Runtime.CompilerServices.NullableContextAttribute((Byte)1)]": {
           "Type": "Method",

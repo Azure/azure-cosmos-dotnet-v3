@@ -138,7 +138,7 @@ namespace Microsoft.Azure.Cosmos.Performance.Tests.Benchmarks
             this.container.CreateFeedRangeOwnershipContextAsync(input);
 
         internal FeedRange LookupContext(FeedRangeOwnershipContext prepared) =>
-            this.container.TryGetFeedRangeForPartitionKey(prepared, this.partitionKey);
+            this.container.GetFeedRangeForPartitionKey(prepared, this.partitionKey);
     }
 }
 #endif

@@ -21,7 +21,7 @@ When doing this you can specify the name of the benchmark or benchmark class bet
 ## Feed range ownership benchmarks
 
 Preview-only fixtures for `CreateFeedRangeOwnershipContextAsync` and
-`TryGetFeedRangeForPartitionKey`. Both use a mocked client, synthetic ranges
+`GetFeedRangeForPartitionKey`. Both use a mocked client, synthetic ranges
 (100 or 4,000), First/Middle/Last/Missing owners, and Sorted/Shuffled/Reversed
 inputs. From this directory, build Release preview and run the built DLL to
 avoid Windows apphost path-length limits:

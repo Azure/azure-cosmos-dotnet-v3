@@ -1418,7 +1418,7 @@ namespace Microsoft.Azure.Cosmos
         /// <param name="paramName">The name of the parameter being converted, used for exception messages.</param>
         /// <returns>The converted FeedRangeInternal object.</returns>
         /// <exception cref="ArgumentException">Thrown when the provided feed range cannot be parsed into a known format.</exception>
-        private static FeedRangeInternal ConvertToFeedRangeInternal(FeedRange feedRange, string paramName)
+        internal static FeedRangeInternal ConvertToFeedRangeInternal(FeedRange feedRange, string paramName)
         {
             if (feedRange is not FeedRangeInternal feedRangeInternal)
             {
