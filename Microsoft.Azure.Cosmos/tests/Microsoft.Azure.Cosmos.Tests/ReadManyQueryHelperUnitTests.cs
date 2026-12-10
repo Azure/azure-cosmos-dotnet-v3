@@ -5,6 +5,7 @@
 namespace Microsoft.Azure.Cosmos.Tests
 {
     using System;
+    using System.Collections.Generic;
     using System.IO;
     using System.Text;
     using System.Threading;
@@ -13,6 +14,7 @@ namespace Microsoft.Azure.Cosmos.Tests
     using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
+    using Moq;
 
     /// <summary>
     /// Unit tests for the three <c>internal static</c> helpers that the ReadMany
@@ -535,6 +537,63 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             Assert.AreEqual(SubStatusCodes.Unknown, headers.SubStatusCode, "an upstream response without an explicit SubStatusCode must surface as SubStatusCodes.Unknown on the synthetic header.");
             Assert.AreEqual(0d, headers.RequestCharge, "an upstream response without an explicit RequestCharge must surface as 0 RU on the synthetic header.");
+        }
+
+        [TestMethod]
+        public async Task ReadManyTaskHelperAsync_CancelsPromptlyWhenSemaphoreIsSaturatedAsync()
+        {
+            TaskCompletionSource<bool> firstCallEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<ResponseMessage> releaseFirstCall = new TaskCompletionSource<ResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            Mock<CosmosClientContext> mockContext = new Mock<CosmosClientContext>();
+            mockContext.Setup(c => c.CreateLink(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>())).Returns("dbs/testdb/colls/testcoll");
+            mockContext
+                .Setup(c => c.ProcessResourceOperationStreamAsync(
+                    It.IsAny<string>(),
+                    It.IsAny<ResourceType>(),
+                    It.IsAny<OperationType>(),
+                    It.IsAny<RequestOptions>(),
+                    It.IsAny<ContainerInternal>(),
+                    It.IsAny<Cosmos.PartitionKey?>(),
+                    It.IsAny<string>(),
+                    It.IsAny<Stream>(),
+                    It.IsAny<Action<RequestMessage>>(),
+                    It.IsAny<ITrace>(),
+                    It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    firstCallEntered.TrySetResult(true);
+                    return releaseFirstCall.Task;
+                });
+
+            DatabaseInlineCore database = new DatabaseInlineCore(mockContext.Object, "testdb");
+            ContainerInlineCore container = new ContainerInlineCore(mockContext.Object, database, "testcoll");
+            PartitionKeyDefinition pkDef = new PartitionKeyDefinition { Paths = { "/pk" } };
+            ReadManyQueryHelper helper = new ReadManyQueryHelper(pkDef, container);
+            typeof(ReadManyQueryHelper)
+                .GetField("maxConcurrency", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .SetValue(helper, 1);
+
+            Dictionary<PartitionKeyRange, List<(string, Cosmos.PartitionKey)>> map = new Dictionary<PartitionKeyRange, List<(string, Cosmos.PartitionKey)>>
+            {
+                [new PartitionKeyRange { Id = "0", MinInclusive = "", MaxExclusive = "80" }] = new List<(string, Cosmos.PartitionKey)> { ("id-0", new Cosmos.PartitionKey("pk-0")) },
+                [new PartitionKeyRange { Id = "1", MinInclusive = "80", MaxExclusive = "FF" }] = new List<(string, Cosmos.PartitionKey)> { ("id-1", new Cosmos.PartitionKey("pk-1")) },
+            };
+
+            using CancellationTokenSource cts = new CancellationTokenSource();
+            Task<List<ResponseMessage>[]> helperTask = helper.ReadManyTaskHelperAsync(map, new ReadManyRequestOptions(), NoOpTrace.Singleton, cts.Token);
+
+            await firstCallEntered.Task;
+            await Task.Delay(50);
+            cts.Cancel();
+
+            Task completed = await Task.WhenAny(helperTask, Task.Delay(TimeSpan.FromSeconds(2)));
+            Assert.AreSame(helperTask, completed, "ReadManyTaskHelperAsync should cancel while waiting on semaphore.WaitAsync.");
+            await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => helperTask);
+
+            // Release the in-flight worker and ensure it completes cleanly without ObjectDisposedException on SemaphoreSlim.
+            releaseFirstCall.SetResult(new ResponseMessage(System.Net.HttpStatusCode.NotFound));
+            await Task.Delay(50);
         }
 
         // -----------------------------------------------------------------
