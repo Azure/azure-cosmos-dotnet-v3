@@ -18,17 +18,15 @@ namespace Microsoft.Azure.Cosmos
 
     internal abstract partial class ContainerCore
     {
-        public override Task<FeedRange?> TryGetFeedRangeForPartitionKeyAsync(
+        public override Task<FeedRangeOwnershipContext> CreateFeedRangeOwnershipContextAsync(
             IReadOnlyList<FeedRange> feedRanges,
-            PartitionKey partitionKey,
             CancellationToken cancellationToken = default)
         {
-            return this.TryGetFeedRangeForPartitionKeyAsync(feedRanges, partitionKey, NoOpTrace.Singleton, cancellationToken);
+            return this.CreateFeedRangeOwnershipContextAsync(feedRanges, NoOpTrace.Singleton, cancellationToken);
         }
 
-        internal async Task<FeedRange?> TryGetFeedRangeForPartitionKeyAsync(
+        internal async Task<FeedRangeOwnershipContext> CreateFeedRangeOwnershipContextAsync(
             IReadOnlyList<FeedRange> feedRanges,
-            PartitionKey partitionKey,
             ITrace trace,
             CancellationToken cancellationToken)
         {
@@ -39,21 +37,14 @@ namespace Microsoft.Azure.Cosmos
 
             try
             {
-                PartitionKeyDefinition partitionKeyDefinition = await this.GetPartitionKeyDefinitionAsync(trace, cancellationToken);
-                PartitionKeyInternal internalKey = partitionKey.IsNone
-                    ? await this.GetNonePartitionKeyValueAsync(trace, cancellationToken)
-                    : partitionKey.InternalKey ?? PartitionKey.Null.InternalKey;
-
-                // Empty is the complete missing-key representation for legacy, unpartitioned containers.
-                if (!(partitionKey.IsNone && internalKey.Equals(PartitionKeyInternal.Empty)) &&
-                    internalKey.Components.Count != partitionKeyDefinition.Paths.Count)
-                {
-                    throw new ArgumentException("The partition key must specify every component of the container's partition key.", nameof(partitionKey));
-                }
-
-                string effectivePartitionKey = internalKey.GetEffectivePartitionKeyString(partitionKeyDefinition);
+                ContainerProperties properties = await this.GetCachedContainerPropertiesAsync(
+                    forceRefresh: false,
+                    trace,
+                    cancellationToken);
+                FeedRangeOwnershipContext context = new FeedRangeOwnershipContext(
+                    this, index, properties.PartitionKey, properties.GetNoneValue());
                 cancellationToken.ThrowIfCancellationRequested();
-                return index.TryGetFeedRange(effectivePartitionKey);
+                return context;
             }
             catch (DocumentClientException exception)
             {
@@ -61,20 +52,41 @@ namespace Microsoft.Azure.Cosmos
             }
         }
 
+        public override FeedRange? TryGetFeedRangeForPartitionKey(
+            FeedRangeOwnershipContext context,
+            PartitionKey partitionKey,
+            CancellationToken cancellationToken = default)
+        {
+            if (context == null)
+            {
+                throw new ArgumentNullException(nameof(context));
+            }
+
+            try
+            {
+                return context.TryGetFeedRange(this, partitionKey, cancellationToken);
+            }
+            catch (DocumentClientException exception)
+            {
+                throw CosmosExceptionFactory.Create(exception, NoOpTrace.Singleton);
+            }
+        }
+
         internal sealed class FeedRangeEpkIndex
         {
+            private static readonly IComparer<(FeedRange? Original, Range<string> Range)> OrdinalEntryMinComparer = CreateEntryMinComparer(false);
+            private static readonly IComparer<(FeedRange? Original, Range<string> Range)> LengthAwareEntryMinComparer = CreateEntryMinComparer(true);
             private readonly (FeedRange? Original, Range<string> Range)[] entries;
             private readonly IComparer<(FeedRange? Original, Range<string> Range)> entryMinComparer;
             private readonly IComparer<Range<string>> maxComparer;
 
             private FeedRangeEpkIndex(
                 (FeedRange? Original, Range<string> Range)[] entries,
-                IComparer<Range<string>> minComparer,
+                IComparer<(FeedRange? Original, Range<string> Range)> entryMinComparer,
                 IComparer<Range<string>> maxComparer)
             {
                 this.entries = entries;
-                this.entryMinComparer = Comparer<(FeedRange? Original, Range<string> Range)>.Create(
-                    (left, right) => minComparer.Compare(left.Range, right.Range));
+                this.entryMinComparer = entryMinComparer;
                 this.maxComparer = maxComparer;
             }
 
@@ -91,6 +103,9 @@ namespace Microsoft.Azure.Cosmos
                 cancellationToken.ThrowIfCancellationRequested();
                 (IComparer<Range<string>> minComparer, IComparer<Range<string>> maxComparer) =
                     RangeComparerProvider.GetComparers(useLengthAwareRangeComparer);
+                IComparer<(FeedRange? Original, Range<string> Range)> entryMinComparer = useLengthAwareRangeComparer
+                    ? LengthAwareEntryMinComparer
+                    : OrdinalEntryMinComparer;
                 (FeedRange? Original, Range<string> Range)[] entries = new (FeedRange?, Range<string>)[feedRanges.Count];
                 Range<string> maximumBoundary = Range<string>.GetPointRange(PartitionKeyInternal.MaximumExclusiveEffectivePartitionKey);
                 bool isSorted = true;
@@ -143,8 +158,7 @@ namespace Microsoft.Azure.Cosmos
                         throw new ArgumentException("The list contains an empty or inverted effective partition key range.", nameof(feedRanges));
                     }
 
-                    // Copy boundaries so the index never depends on mutable range objects.
-                    entries[i] = (original, new Range<string>(range.Min, range.Max, range.IsMinInclusive, range.IsMaxInclusive));
+                    entries[i] = (original, range);
 
                     if (isSorted && i > 0 && minComparer.Compare(entries[i - 1].Range, entries[i].Range) > 0)
                     {
@@ -154,12 +168,19 @@ namespace Microsoft.Azure.Cosmos
 
                 if (!isSorted)
                 {
-                    Array.Sort(entries, (left, right) => minComparer.Compare(left.Range, right.Range));
+                    Array.Sort(entries, entryMinComparer);
                 }
 
                 ValidateNonOverlappingRanges(entries, maxComparer, cancellationToken);
 
-                return new FeedRangeEpkIndex(entries, minComparer, maxComparer);
+                return new FeedRangeEpkIndex(entries, entryMinComparer, maxComparer);
+            }
+
+            private static IComparer<(FeedRange? Original, Range<string> Range)> CreateEntryMinComparer(bool lengthAware)
+            {
+                (IComparer<Range<string>> minComparer, _) = RangeComparerProvider.GetComparers(lengthAware);
+                return Comparer<(FeedRange? Original, Range<string> Range)>.Create(
+                    (left, right) => minComparer.Compare(left.Range, right.Range));
             }
 
             private static void ValidateNonOverlappingRanges(

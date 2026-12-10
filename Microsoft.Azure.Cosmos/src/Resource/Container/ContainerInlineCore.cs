@@ -680,18 +680,17 @@ namespace Microsoft.Azure.Cosmos
 
 #if PREVIEW
 #nullable enable annotations
-        public override Task<FeedRange?> TryGetFeedRangeForPartitionKeyAsync(
+        public override Task<FeedRangeOwnershipContext> CreateFeedRangeOwnershipContextAsync(
             IReadOnlyList<FeedRange> feedRanges,
-            PartitionKey partitionKey,
             CancellationToken cancellationToken = default)
         {
             return this.ClientContext.OperationHelperAsync(
-                operationName: nameof(TryGetFeedRangeForPartitionKeyAsync),
+                operationName: nameof(CreateFeedRangeOwnershipContextAsync),
                 containerName: this.Id,
                 databaseName: this.Database.Id,
                 operationType: Documents.OperationType.ReadFeed,
                 requestOptions: null,
-                task: (trace) => base.TryGetFeedRangeForPartitionKeyAsync(feedRanges, partitionKey, trace, cancellationToken));
+                task: (trace) => base.CreateFeedRangeOwnershipContextAsync(feedRanges, trace, cancellationToken));
         }
 #nullable restore annotations
 #endif

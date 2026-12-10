@@ -1422,10 +1422,11 @@ namespace Microsoft.Azure.Cosmos
         {
             if (feedRange is not FeedRangeInternal feedRangeInternal)
             {
-                if (!FeedRangeInternal.TryParse(feedRange.ToJsonString(), out feedRangeInternal))
+                string feedRangeJson = feedRange.ToJsonString();
+                if (!FeedRangeInternal.TryParse(feedRangeJson, out feedRangeInternal))
                 {
                     throw new ArgumentException(
-                        string.Format("The provided string, '{0}', for '{1}', does not represent any known format.", feedRange.ToJsonString(), paramName));
+                        string.Format("The provided string, '{0}', for '{1}', does not represent any known format.", feedRangeJson, paramName));
                 }
             }
 

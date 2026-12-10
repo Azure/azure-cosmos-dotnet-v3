@@ -12,6 +12,7 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
     using System.Linq;
     using System.Net;
     using System.Net.Http;
+    using System.Reflection;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Routing;
@@ -168,7 +169,7 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
         [TestMethod]
         [DataRow(false)]
         [DataRow(true)]
-        public async Task LookupRejectsInvalidAndOverlappingListsBeforeMetadata(bool lengthAware)
+        public async Task FactoryRejectsInvalidAndOverlappingListsBeforeMetadata(bool lengthAware)
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
             client.ClientContext.ClientOptions.UseLengthAwareRangeComparer = lengthAware;
@@ -211,13 +212,13 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             foreach (IReadOnlyList<FeedRange> ranges in invalidLists)
             {
                 ArgumentException exception = await Assert.ThrowsExceptionAsync<ArgumentException>(
-                    () => container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, key));
+                    () => container.Object.CreateFeedRangeOwnershipContextAsync(ranges));
                 Assert.AreEqual("feedRanges", exception.ParamName);
             }
 
             await Assert.ThrowsExceptionAsync<ArgumentNullException>(
-                () => container.Object.TryGetFeedRangeForPartitionKeyAsync(null, new PartitionKey("value")));
-            container.Verify(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
+                () => container.Object.CreateFeedRangeOwnershipContextAsync(null));
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
         }
 
         [TestMethod]
@@ -234,8 +235,10 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
                     string epk = (key.InternalKey ?? PartitionKey.Null.InternalKey).GetEffectivePartitionKeyString(definition);
                     FeedRange owner = CreateRange(epk, "FF");
                     FeedRange before = CreateRange("", epk);
-                    Assert.AreSame(owner, await container.Object.TryGetFeedRangeForPartitionKeyAsync(new[] { owner, before }, key));
-                    Assert.IsNull(await container.Object.TryGetFeedRangeForPartitionKeyAsync(new[] { before }, key));
+                    FeedRangeOwnershipContext context = await container.Object.CreateFeedRangeOwnershipContextAsync(new[] { owner, before });
+                    Assert.AreSame(owner, container.Object.TryGetFeedRangeForPartitionKey(context, key));
+                    FeedRangeOwnershipContext subset = await container.Object.CreateFeedRangeOwnershipContextAsync(new[] { before });
+                    Assert.IsNull(container.Object.TryGetFeedRangeForPartitionKey(subset, key));
                 }
             }
         }
@@ -254,11 +257,12 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             FeedRange left = CreateRange("", paddedBoundary);
             FeedRange right = CreateRange(paddedBoundary, "FF");
             FeedRange[] ranges = { right, left };
-            Assert.AreSame(lengthAware ? right : left,
-                await container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, key));
+            FeedRangeOwnershipContext context = await container.Object.CreateFeedRangeOwnershipContextAsync(ranges);
+            Assert.AreSame(lengthAware ? right : left, container.Object.TryGetFeedRangeForPartitionKey(context, key));
             client.ClientContext.ClientOptions.UseLengthAwareRangeComparer = !lengthAware;
-            Assert.AreSame(lengthAware ? left : right,
-                await container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, key));
+            Assert.AreSame(lengthAware ? right : left, container.Object.TryGetFeedRangeForPartitionKey(context, key));
+            FeedRangeOwnershipContext updated = await container.Object.CreateFeedRangeOwnershipContextAsync(ranges);
+            Assert.AreSame(lengthAware ? left : right, container.Object.TryGetFeedRangeForPartitionKey(updated, key));
         }
 
         [TestMethod]
@@ -271,56 +275,65 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             PartitionKey complete = new PartitionKeyBuilder().Add("Redmond").Add("WA").Build();
             FeedRange owner = FeedRangeEpk.FullRange;
             FeedRange[] ranges = { owner };
-            Assert.AreSame(owner, await container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, complete));
+            FeedRangeOwnershipContext context = await container.Object.CreateFeedRangeOwnershipContextAsync(ranges);
+            Assert.AreSame(owner, container.Object.TryGetFeedRangeForPartitionKey(context, complete));
 
             foreach (PartitionKey incomplete in new[] { new PartitionKey("Redmond"), PartitionKey.Null, default, PartitionKey.None })
             {
-                ArgumentException exception = await Assert.ThrowsExceptionAsync<ArgumentException>(
-                    () => container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, incomplete));
+                ArgumentException exception = Assert.ThrowsException<ArgumentException>(
+                    () => container.Object.TryGetFeedRangeForPartitionKey(context, incomplete));
                 Assert.AreEqual("partitionKey", exception.ParamName);
             }
 
             PartitionKey extra = new PartitionKeyBuilder().Add("Redmond").Add("WA").Add("US").Build();
-            await Assert.ThrowsExceptionAsync<ArgumentException>(
-                () => container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, extra));
+            Assert.ThrowsException<ArgumentException>(
+                () => container.Object.TryGetFeedRangeForPartitionKey(context, extra));
         }
 
         [TestMethod]
         public async Task LookupResolvesMissingKeysWithContainerMetadata()
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
-            foreach (bool legacy in new[] { false, true })
+            foreach (int missingKeyKind in new[] { 0, 1, 2 })
             {
-                PartitionKeyDefinition definition = legacy
+                PartitionKeyDefinition definition = missingKeyKind == 1
                     ? CreateDefinition(PartitionKeyDefinitionVersion.V1)
                     : CreateDefinition(PartitionKeyDefinitionVersion.V2);
-                if (legacy)
+                if (missingKeyKind == 1)
                 {
                     definition.Paths = new Collection<string>();
                 }
-                Mock<ContainerCore> container = CreateContainer(client, definition);
-                PartitionKeyInternal none = legacy ? PartitionKeyInternal.Empty : PartitionKeyInternal.Undefined;
-                container.Setup(c => c.GetNonePartitionKeyValueAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).ReturnsAsync(none);
-                string epk = none.GetEffectivePartitionKeyString(definition);
-                FeedRange owner = CreateRange(epk, "FF");
 
-                Assert.AreSame(owner, await container.Object.TryGetFeedRangeForPartitionKeyAsync(new[] { owner }, PartitionKey.None));
-                container.Verify(c => c.GetNonePartitionKeyValueAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Once);
+                if (missingKeyKind == 2)
+                {
+                    definition.IsSystemKey = true;
+                }
+
+                Mock<ContainerCore> container = CreateContainer(client, definition);
+                PartitionKeyInternal none = missingKeyKind == 0 ? PartitionKeyInternal.Undefined : PartitionKeyInternal.Empty;
+                string epk = none.GetEffectivePartitionKeyString(definition);
+                FeedRange owner = CreateRange(epk, epk, maxInclusive: true);
+
+                FeedRangeOwnershipContext context = await container.Object.CreateFeedRangeOwnershipContextAsync(new[] { owner });
+                Assert.AreSame(owner, container.Object.TryGetFeedRangeForPartitionKey(context, PartitionKey.None));
+                Assert.AreSame(owner, container.Object.TryGetFeedRangeForPartitionKey(context, PartitionKey.None));
+                container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Once);
+                container.Verify(c => c.GetNonePartitionKeyValueAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
             }
         }
 
         [TestMethod]
         [DataRow(false)]
         [DataRow(true)]
-        public async Task LookupCapturesSourceOnceOnEveryCall(bool reverse)
+        public async Task FactoryCapturesSourceBeforeAwaitAndLookupNeverRereadsIt(bool reverse)
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
             PartitionKeyDefinition definition = CreateDefinition(PartitionKeyDefinitionVersion.V2);
             Mock<ContainerCore> container = CreateContainer(client, definition);
-            FeedRange[] ranges = Enumerable.Range(0, 4000)
-                .Select(i => CreateRange(i == 0 ? "" : i.ToString("X32"), i == 3999 ? "FF" : (i + 1).ToString("X32")))
+            FeedRange[] ranges = Enumerable.Range(0, 4097)
+                .Select(i => CreateRange(i == 0 ? "" : i.ToString("X32"), i == 4096 ? "FF" : (i + 1).ToString("X32")))
                 .ToArray();
-            FeedRange expected = ranges[3999];
+            FeedRange expected = ranges[4096];
             if (reverse)
             {
                 Array.Reverse(ranges);
@@ -330,19 +343,27 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
 
             for (int i = 1; i <= 3; i++)
             {
-                TaskCompletionSource<PartitionKeyDefinition> metadata = new TaskCompletionSource<PartitionKeyDefinition>(TaskCreationOptions.RunContinuationsAsynchronously);
-                container.Setup(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).Returns(metadata.Task);
-                Task<FeedRange> lookup = container.Object.TryGetFeedRangeForPartitionKeyAsync(source, new PartitionKey("value"));
-                Assert.IsFalse(lookup.IsCompleted);
+                TaskCompletionSource<ContainerProperties> metadata = new TaskCompletionSource<ContainerProperties>(TaskCreationOptions.RunContinuationsAsynchronously);
+                container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).Returns(metadata.Task);
+                Task<FeedRangeOwnershipContext> preparation = container.Object.CreateFeedRangeOwnershipContextAsync(source);
+                Assert.IsFalse(preparation.IsCompleted);
                 Assert.AreEqual(i * ranges.Length, source.Reads, "Each invocation must capture every entry before awaiting metadata.");
-                metadata.SetResult(definition);
-                Assert.AreSame(expected, await lookup);
+                metadata.SetResult(new ContainerProperties { PartitionKey = definition });
+                FeedRangeOwnershipContext context = await preparation;
+                for (int lookup = 0; lookup < 10; lookup++)
+                {
+                    Assert.AreSame(expected, container.Object.TryGetFeedRangeForPartitionKey(context, new PartitionKey("value")));
+                }
+
                 Assert.AreEqual(i * ranges.Length, source.Reads, "Lookup must not reread the caller list after capture.");
             }
 
-            container.Setup(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).ReturnsAsync(definition);
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Exactly(3));
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ContainerProperties { PartitionKey = definition });
             CountingFeedRanges replacement = new CountingFeedRanges(ranges);
-            Assert.AreSame(expected, await container.Object.TryGetFeedRangeForPartitionKeyAsync(replacement, new PartitionKey("value")));
+            FeedRangeOwnershipContext replaced = await container.Object.CreateFeedRangeOwnershipContextAsync(replacement);
+            Assert.AreSame(expected, container.Object.TryGetFeedRangeForPartitionKey(replaced, new PartitionKey("value")));
             Assert.AreEqual(ranges.Length, replacement.Reads);
         }
 
@@ -353,15 +374,19 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             Mock<ContainerCore> container = CreateContainer(client, CreateDefinition(PartitionKeyDefinitionVersion.V2));
             JsonFeedRange original = new JsonFeedRange(FeedRangeEpk.FullRange.ToJsonString());
             FeedRange[] ranges = { original };
+            FeedRangeOwnershipContext context = await container.Object.CreateFeedRangeOwnershipContextAsync(ranges);
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .Throws(new InvalidOperationException("Lookup must not request metadata."));
             FeedRange[] results = await Task.WhenAll(Enumerable.Range(0, 20).Select(
-                _ => Task.Run(() => container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value")))));
+                _ => Task.Run(() => container.Object.TryGetFeedRangeForPartitionKey(context, new PartitionKey("value")))));
             foreach (FeedRange result in results)
             {
                 Assert.AreSame(original, result);
             }
 
-            Assert.AreSame(original, await container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value")));
-            Assert.AreEqual(21, original.Serializations);
+            Assert.AreSame(original, container.Object.TryGetFeedRangeForPartitionKey(context, new PartitionKey("value")));
+            Assert.AreEqual(1, original.Serializations);
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [TestMethod]
@@ -370,7 +395,7 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
         [DataRow("Remove")]
         [DataRow("Reorder")]
         [DataRow("Add")]
-        public async Task LookupIsolatesCapturedMembershipAndNextCallSeesChanges(string mutation)
+        public async Task ContextIsolatesCapturedMembershipAndNewContextSeesChanges(string mutation)
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
             PartitionKeyDefinition definition = CreateDefinition(PartitionKeyDefinitionVersion.V2);
@@ -380,10 +405,10 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             FeedRange owner = CreateRange(epk, "FF");
             FeedRange before = CreateRange("", epk);
             List<FeedRange> source = new List<FeedRange> { owner, before };
-            TaskCompletionSource<PartitionKeyDefinition> metadata = new TaskCompletionSource<PartitionKeyDefinition>(TaskCreationOptions.RunContinuationsAsynchronously);
-            container.Setup(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).Returns(metadata.Task);
-            Task<FeedRange> lookup = container.Object.TryGetFeedRangeForPartitionKeyAsync(source, key);
-            Assert.IsFalse(lookup.IsCompleted);
+            TaskCompletionSource<ContainerProperties> metadata = new TaskCompletionSource<ContainerProperties>(TaskCreationOptions.RunContinuationsAsynchronously);
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).Returns(metadata.Task);
+            Task<FeedRangeOwnershipContext> preparation = container.Object.CreateFeedRangeOwnershipContextAsync(source);
+            Assert.IsFalse(preparation.IsCompleted);
             CollectionAssert.AreEqual(new[] { owner, before }, source);
 
             switch (mutation)
@@ -408,33 +433,36 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
                     break;
             }
 
-            metadata.SetResult(definition);
-            Assert.AreSame(owner, await lookup);
+            metadata.SetResult(new ContainerProperties { PartitionKey = definition });
+            FeedRangeOwnershipContext context = await preparation;
+            Assert.AreSame(owner, container.Object.TryGetFeedRangeForPartitionKey(context, key));
             switch (mutation)
             {
                 case "Clear":
                 case "Remove":
-                    Assert.IsNull(await container.Object.TryGetFeedRangeForPartitionKeyAsync(source, key));
+                    Assert.IsNull(await CreateAndLookupAsync(container.Object, source, key));
                     source.Add(owner);
-                    Assert.AreSame(owner, await container.Object.TryGetFeedRangeForPartitionKeyAsync(source, key));
+                    Assert.AreSame(owner, await CreateAndLookupAsync(container.Object, source, key));
                     break;
                 case "Replace":
-                    Assert.AreSame(source[0], await container.Object.TryGetFeedRangeForPartitionKeyAsync(source, key));
+                    Assert.AreSame(source[0], await CreateAndLookupAsync(container.Object, source, key));
                     break;
                 case "Reorder":
-                    Assert.AreSame(owner, await container.Object.TryGetFeedRangeForPartitionKeyAsync(source, key));
+                    Assert.AreSame(owner, await CreateAndLookupAsync(container.Object, source, key));
                     CollectionAssert.AreEqual(new[] { before, owner }, source);
                     break;
                 case "Add":
                     ArgumentException exception = await Assert.ThrowsExceptionAsync<ArgumentException>(
-                        () => container.Object.TryGetFeedRangeForPartitionKeyAsync(source, key));
+                        () => container.Object.CreateFeedRangeOwnershipContextAsync(source));
                     Assert.AreEqual("feedRanges", exception.ParamName);
                     break;
             }
+
+            Assert.AreSame(owner, container.Object.TryGetFeedRangeForPartitionKey(context, key));
         }
 
         [TestMethod]
-        public async Task LookupIsolatesCapturedBoundariesAndNextCallSeesChanges()
+        public async Task ContextIsolatesCapturedBoundariesAndNewContextSeesChanges()
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
             PartitionKeyDefinition definition = CreateDefinition(PartitionKeyDefinitionVersion.V2);
@@ -443,20 +471,22 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             string epk = key.InternalKey.GetEffectivePartitionKeyString(definition);
             JsonFeedRange original = new JsonFeedRange(CreateRange(epk, "FF").ToJsonString());
             FeedRange[] ranges = { original };
-            TaskCompletionSource<PartitionKeyDefinition> metadata = new TaskCompletionSource<PartitionKeyDefinition>(TaskCreationOptions.RunContinuationsAsynchronously);
-            container.Setup(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).Returns(metadata.Task);
-            Task<FeedRange> lookup = container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, key);
-            Assert.IsFalse(lookup.IsCompleted);
+            TaskCompletionSource<ContainerProperties> metadata = new TaskCompletionSource<ContainerProperties>(TaskCreationOptions.RunContinuationsAsynchronously);
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).Returns(metadata.Task);
+            Task<FeedRangeOwnershipContext> preparation = container.Object.CreateFeedRangeOwnershipContextAsync(ranges);
+            Assert.IsFalse(preparation.IsCompleted);
             Assert.AreEqual(1, original.Serializations);
             original.Json = CreateRange("", epk).ToJsonString();
 
-            metadata.SetResult(definition);
-            Assert.AreSame(original, await lookup);
+            metadata.SetResult(new ContainerProperties { PartitionKey = definition });
+            FeedRangeOwnershipContext context = await preparation;
+            Assert.AreSame(original, container.Object.TryGetFeedRangeForPartitionKey(context, key));
             Assert.AreEqual(1, original.Serializations);
-            Assert.IsNull(await container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, key));
+            Assert.IsNull(await CreateAndLookupAsync(container.Object, ranges, key));
             Assert.AreEqual(2, original.Serializations);
+            Assert.AreSame(original, container.Object.TryGetFeedRangeForPartitionKey(context, key));
             original.Json = CreateRange(epk, "FF").ToJsonString();
-            Assert.AreSame(original, await container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, key));
+            Assert.AreSame(original, await CreateAndLookupAsync(container.Object, ranges, key));
             Assert.AreEqual(3, original.Serializations);
         }
 
@@ -471,15 +501,17 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             FeedRange parent = FeedRange.FromJsonString(FeedRangeEpk.FullRange.ToJsonString());
             FeedRange[] parentRanges = { parent };
             FeedRange[] children = { CreateRange("", epk), CreateRange(epk, "FF") };
-            Assert.AreSame(parent, await container.Object.TryGetFeedRangeForPartitionKeyAsync(parentRanges, key));
-            Assert.AreSame(children[1], await container.Object.TryGetFeedRangeForPartitionKeyAsync(children, key));
-            Assert.AreSame(parent, await container.Object.TryGetFeedRangeForPartitionKeyAsync(parentRanges, key));
+            FeedRangeOwnershipContext parentContext = await container.Object.CreateFeedRangeOwnershipContextAsync(parentRanges);
+            FeedRangeOwnershipContext childrenContext = await container.Object.CreateFeedRangeOwnershipContextAsync(children);
+            Assert.AreSame(parent, container.Object.TryGetFeedRangeForPartitionKey(parentContext, key));
+            Assert.AreSame(children[1], container.Object.TryGetFeedRangeForPartitionKey(childrenContext, key));
+            Assert.AreSame(parent, container.Object.TryGetFeedRangeForPartitionKey(parentContext, key));
             container.Verify(c => c.GetRoutingMapAsync(It.IsAny<CancellationToken>()), Times.Never);
             container.Verify(c => c.GetCachedRIDAsync(It.IsAny<bool>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
         }
 
         [TestMethod]
-        public async Task LookupHonorsCancellationDuringCaptureAndAllowsSubsequentCalls()
+        public async Task FactoryHonorsCancellationDuringCaptureAndAllowsSubsequentCalls()
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
             PartitionKeyDefinition definition = CreateDefinition(PartitionKeyDefinitionVersion.V2);
@@ -490,52 +522,53 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             JsonFeedRange original = new JsonFeedRange(CreateRange(epk, "FF").ToJsonString(), cancellation.Cancel);
             FeedRange[] source = { CreateRange("", epk), original };
             await Assert.ThrowsExceptionAsync<OperationCanceledException>(
-                () => container.Object.TryGetFeedRangeForPartitionKeyAsync(source, key, cancellation.Token));
+                () => container.Object.CreateFeedRangeOwnershipContextAsync(source, cancellation.Token));
             int serializations = original.Serializations;
             await Assert.ThrowsExceptionAsync<OperationCanceledException>(
-                () => container.Object.TryGetFeedRangeForPartitionKeyAsync(source, key, cancellation.Token));
-            Assert.AreEqual(serializations, original.Serializations, "Pre-canceled lookup must not read range representations.");
-            Assert.AreSame(original, await container.Object.TryGetFeedRangeForPartitionKeyAsync(source, key));
-            container.Verify(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), cancellation.Token), Times.Never);
+                () => container.Object.CreateFeedRangeOwnershipContextAsync(source, cancellation.Token));
+            Assert.AreEqual(serializations, original.Serializations, "Pre-canceled preparation must not read range representations.");
+            Assert.AreSame(original, await CreateAndLookupAsync(container.Object, source, key));
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), cancellation.Token), Times.Never);
         }
 
         [TestMethod]
-        public async Task LookupPropagatesMetadataCancellationAndConvertsDocumentClientErrors()
+        public async Task FactoryPropagatesMetadataCancellationAndConvertsDocumentClientErrors()
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
             Mock<ContainerCore> container = CreateContainer(client, CreateDefinition(PartitionKeyDefinitionVersion.V2));
             FeedRange[] ranges = { FeedRangeEpk.FullRange };
             using CancellationTokenSource cancellation = new CancellationTokenSource();
-            container.Setup(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), cancellation.Token))
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), cancellation.Token))
                 .Returns(() =>
                 {
                     cancellation.Cancel();
-                    return Task.FromCanceled<PartitionKeyDefinition>(cancellation.Token);
+                    return Task.FromCanceled<ContainerProperties>(cancellation.Token);
                 });
             await Assert.ThrowsExceptionAsync<TaskCanceledException>(
-                () => container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value"), cancellation.Token));
-            container.Setup(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                () => container.Object.CreateFeedRangeOwnershipContextAsync(ranges, cancellation.Token));
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new DocumentClientException("Metadata unavailable", innerException: null, statusCode: HttpStatusCode.ServiceUnavailable));
             CosmosException exception = await Assert.ThrowsExceptionAsync<CosmosException>(
-                () => container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value")));
+                () => container.Object.CreateFeedRangeOwnershipContextAsync(ranges));
             Assert.AreEqual(HttpStatusCode.ServiceUnavailable, exception.StatusCode);
         }
 
         [TestMethod]
-        public async Task LookupValidatesNullAndEmptyLists()
+        public async Task FactoryValidatesNullAndEmptyLists()
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
             Mock<ContainerCore> container = CreateContainer(client, CreateDefinition(PartitionKeyDefinitionVersion.V2));
             ArgumentNullException exception = await Assert.ThrowsExceptionAsync<ArgumentNullException>(
-                () => container.Object.TryGetFeedRangeForPartitionKeyAsync(null, new PartitionKey("value")));
+                () => container.Object.CreateFeedRangeOwnershipContextAsync(null));
             Assert.AreEqual("feedRanges", exception.ParamName);
-            container.Verify(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
-            Assert.IsNull(await container.Object.TryGetFeedRangeForPartitionKeyAsync(Array.Empty<FeedRange>(), new PartitionKey("value")));
-            container.Verify(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Once);
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
+            FeedRangeOwnershipContext empty = await container.Object.CreateFeedRangeOwnershipContextAsync(Array.Empty<FeedRange>());
+            Assert.IsNull(container.Object.TryGetFeedRangeForPartitionKey(empty, new PartitionKey("value")));
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [TestMethod]
-        public async Task LookupSupportsSameResourceHandlesWithoutBoundSnapshots()
+        public async Task LookupRejectsNullForeignContextsAndCancellation()
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
             PartitionKeyDefinition definition = CreateDefinition(PartitionKeyDefinitionVersion.V2);
@@ -543,8 +576,16 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             FeedRange original = FeedRangeEpk.FullRange;
             FeedRange[] ranges = { original };
             Mock<ContainerCore> sameResource = CreateContainer(client, definition);
-            Assert.AreSame(original, await creator.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value")));
-            Assert.AreSame(original, await sameResource.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value")));
+            FeedRangeOwnershipContext context = await creator.Object.CreateFeedRangeOwnershipContextAsync(ranges);
+            PartitionKey key = new PartitionKey("value");
+            Assert.AreEqual("context", Assert.ThrowsException<ArgumentNullException>(
+                () => creator.Object.TryGetFeedRangeForPartitionKey(null, key)).ParamName);
+            Assert.AreEqual("context", Assert.ThrowsException<ArgumentException>(
+                () => sameResource.Object.TryGetFeedRangeForPartitionKey(context, key)).ParamName);
+            Assert.ThrowsException<OperationCanceledException>(
+                () => creator.Object.TryGetFeedRangeForPartitionKey(context, key, new CancellationToken(canceled: true)));
+            Assert.AreSame(original, creator.Object.TryGetFeedRangeForPartitionKey(context, key));
+            sameResource.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
         }
 
         [TestMethod]
@@ -555,14 +596,77 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             JsonFeedRange range = new JsonFeedRange("not-json");
             FeedRange[] ranges = { range };
             await Assert.ThrowsExceptionAsync<ArgumentException>(
-                () => container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value")));
-            container.Verify(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
+                () => container.Object.CreateFeedRangeOwnershipContextAsync(ranges));
+            Assert.AreEqual(1, range.Serializations, "Invalid custom ranges must not be serialized again to format the error.");
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
             container.Verify(c => c.GetNonePartitionKeyValueAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
             range.Json = FeedRangeEpk.FullRange.ToJsonString();
-            Assert.AreSame(range, await container.Object.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value")));
-            container.Verify(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Once);
+            Assert.AreSame(range, await CreateAndLookupAsync(container.Object, ranges, new PartitionKey("value")));
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Once);
             container.Verify(c => c.GetRoutingMapAsync(It.IsAny<CancellationToken>()), Times.Never);
             container.Verify(c => c.GetCachedRIDAsync(It.IsAny<bool>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        [TestMethod]
+        public void ContextHasNoDeclaredPublicSurface()
+        {
+            Type context = typeof(FeedRangeOwnershipContext);
+            Assert.IsTrue(context.IsSealed);
+            Assert.AreEqual(0, context.GetMembers(
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly).Length);
+        }
+
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ContextSnapshotsMutablePartitionKeyMetadata(bool useV2)
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+            PartitionKeyDefinitionVersion version = useV2 ? PartitionKeyDefinitionVersion.V2 : PartitionKeyDefinitionVersion.V1;
+            PartitionKeyDefinition definition = CreateDefinition(version);
+            definition.Paths = new Collection<string> { "/pk" };
+            Mock<ContainerCore> container = CreateContainer(client, definition);
+            PartitionKey key = new PartitionKey("value");
+            string keyEpk = key.InternalKey.GetEffectivePartitionKeyString(definition);
+            string noneEpk = PartitionKeyInternal.Undefined.GetEffectivePartitionKeyString(definition);
+            FeedRange owner = CreateRange(keyEpk, keyEpk, maxInclusive: true);
+            FeedRange noneOwner = CreateRange(noneEpk, noneEpk, maxInclusive: true);
+            FeedRange[] ranges = { owner, noneOwner };
+            FeedRangeOwnershipContext context = await container.Object.CreateFeedRangeOwnershipContextAsync(ranges);
+
+            definition.Version = version == PartitionKeyDefinitionVersion.V1
+                ? PartitionKeyDefinitionVersion.V2 : PartitionKeyDefinitionVersion.V1;
+            Assert.AreSame(owner, container.Object.TryGetFeedRangeForPartitionKey(context, key));
+            definition.Kind = PartitionKind.MultiHash;
+            definition.IsSystemKey = true;
+            definition.Paths.Clear();
+            definition.Paths.Add("/city");
+            definition.Paths.Add("/state");
+            Assert.AreSame(owner, container.Object.TryGetFeedRangeForPartitionKey(context, key));
+            Assert.AreSame(noneOwner, container.Object.TryGetFeedRangeForPartitionKey(context, PartitionKey.None));
+            container.Verify(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()), Times.Once);
+
+            FeedRangeOwnershipContext updated = await container.Object.CreateFeedRangeOwnershipContextAsync(ranges);
+            Assert.ThrowsException<ArgumentException>(() => container.Object.TryGetFeedRangeForPartitionKey(updated, key));
+        }
+
+        [TestMethod]
+        public async Task FactoryObservesCancellationAfterMetadataCompletes()
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+            PartitionKeyDefinition definition = CreateDefinition(PartitionKeyDefinitionVersion.V2);
+            Mock<ContainerCore> container = CreateContainer(client, definition);
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), cancellation.Token))
+                .Returns(() =>
+                {
+                    cancellation.Cancel();
+                    return Task.FromResult(new ContainerProperties { PartitionKey = definition });
+                });
+            await Assert.ThrowsExceptionAsync<OperationCanceledException>(
+                () => container.Object.CreateFeedRangeOwnershipContextAsync(new[] { FeedRangeEpk.FullRange }, cancellation.Token));
+            FeedRangeOwnershipContext context = await container.Object.CreateFeedRangeOwnershipContextAsync(new[] { FeedRangeEpk.FullRange });
+            Assert.AreSame(FeedRangeEpk.FullRange, container.Object.TryGetFeedRangeForPartitionKey(context, PartitionKey.None));
         }
 
         [TestMethod]
@@ -591,7 +695,7 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
         [TestMethod]
         [DataRow(false)]
         [DataRow(true)]
-        public async Task LookupPreservesColdMetadataDiagnostics(bool failMetadata)
+        public async Task FactoryPreservesColdMetadataDiagnostics(bool failMetadata)
         {
             Mock<IHttpHandler> httpHandler = new Mock<IHttpHandler>();
             Uri endpoint = MockSetupsHelper.SetupSingleRegionAccount(
@@ -616,7 +720,7 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
                     HttpClientFactory = () => new HttpClient(new HttpHandlerHelper(httpHandler.Object)),
                 });
             ContainerCore container = (ContainerCore)client.GetContainer("database", "container");
-            using ITrace trace = Trace.GetRootTrace(nameof(LookupPreservesColdMetadataDiagnostics));
+            using ITrace trace = Trace.GetRootTrace(nameof(FactoryPreservesColdMetadataDiagnostics));
             FeedRange original = FeedRangeEpk.FullRange;
             httpHandler.Verify(handler => handler.SendAsync(
                 It.Is<HttpRequestMessage>(request => request.RequestUri == metadataUri), It.IsAny<CancellationToken>()), Times.Never);
@@ -625,18 +729,18 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             if (failMetadata)
             {
                 CosmosException exception = await Assert.ThrowsExceptionAsync<CosmosException>(() =>
-                    container.TryGetFeedRangeForPartitionKeyAsync(new[] { original }, new PartitionKey("value"), trace, default));
+                    container.CreateFeedRangeOwnershipContextAsync(new[] { original }, trace, default));
                 Assert.AreEqual(HttpStatusCode.BadRequest, exception.StatusCode);
                 diagnostics = exception.Diagnostics.ToString();
             }
             else
             {
-                Assert.AreSame(original, await container.TryGetFeedRangeForPartitionKeyAsync(
-                    new[] { original }, new PartitionKey("value"), trace, default));
+                FeedRangeOwnershipContext context = await container.CreateFeedRangeOwnershipContextAsync(new[] { original }, trace, default);
+                Assert.AreSame(original, container.TryGetFeedRangeForPartitionKey(context, new PartitionKey("value")));
                 diagnostics = new Diagnostics.CosmosTraceDiagnostics(trace).ToString();
             }
 
-            StringAssert.Contains(diagnostics, nameof(LookupPreservesColdMetadataDiagnostics));
+            StringAssert.Contains(diagnostics, nameof(FactoryPreservesColdMetadataDiagnostics));
             StringAssert.Contains(diagnostics, metadataUri.AbsoluteUri);
             httpHandler.Verify(handler => handler.SendAsync(
                 It.Is<HttpRequestMessage>(request => request.RequestUri == metadataUri), It.IsAny<CancellationToken>()), Times.Once);
@@ -667,10 +771,14 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
                 It.Is<HttpRequestMessage>(request => request.RequestUri.AbsolutePath != "/"), It.IsAny<CancellationToken>()), Times.Never);
             Container other = client.GetContainer("database", "container");
             Assert.AreNotSame(container, other);
-            Assert.AreSame(original, await other.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value")));
-            Assert.AreSame(original, await container.TryGetFeedRangeForPartitionKeyAsync(ranges, new PartitionKey("value")));
-            Assert.AreSame(original, await container.TryGetFeedRangeForPartitionKeyAsync(ranges, default));
-            Assert.AreSame(original, await container.TryGetFeedRangeForPartitionKeyAsync(ranges, PartitionKey.None));
+            FeedRangeOwnershipContext context = await container.CreateFeedRangeOwnershipContextAsync(ranges);
+            Assert.ThrowsException<ArgumentException>(() => other.TryGetFeedRangeForPartitionKey(context, new PartitionKey("value")));
+            Assert.AreSame(original, container.TryGetFeedRangeForPartitionKey(context, new PartitionKey("value")));
+            Assert.AreSame(original, container.TryGetFeedRangeForPartitionKey(context, default));
+            Assert.AreSame(original, container.TryGetFeedRangeForPartitionKey(context, PartitionKey.None));
+            httpHandler.Verify(handler => handler.SendAsync(
+                It.Is<HttpRequestMessage>(request => request.RequestUri.AbsoluteUri == $"{regionEndpoint}/dbs/database/colls/container"),
+                It.IsAny<CancellationToken>()), Times.Once);
             httpHandler.Verify(handler => handler.SendAsync(
                 It.Is<HttpRequestMessage>(request => request.RequestUri == routingUri), It.IsAny<CancellationToken>()), Times.Never);
         }
@@ -701,9 +809,15 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             {
                 CallBase = true,
             };
-            container.Setup(c => c.GetPartitionKeyDefinitionAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).ReturnsAsync(definition);
-            container.Setup(c => c.GetNonePartitionKeyValueAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>())).ReturnsAsync(PartitionKeyInternal.Undefined);
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ContainerProperties { PartitionKey = definition });
             return container;
+        }
+
+        private static async Task<FeedRange> CreateAndLookupAsync(Container container, IReadOnlyList<FeedRange> ranges, PartitionKey key)
+        {
+            FeedRangeOwnershipContext context = await container.CreateFeedRangeOwnershipContextAsync(ranges);
+            return container.TryGetFeedRangeForPartitionKey(context, key);
         }
 
         private sealed class JsonFeedRange : FeedRange

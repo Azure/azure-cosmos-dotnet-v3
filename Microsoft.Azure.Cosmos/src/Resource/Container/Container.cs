@@ -1882,42 +1882,69 @@ namespace Microsoft.Azure.Cosmos
 #if PREVIEW
 #nullable enable annotations
         /// <summary>
-        /// Finds the <see cref="FeedRange"/> in the supplied list that owns the specified <see cref="PartitionKey"/> as an asynchronous operation.
+        /// Prepares feed ranges and partition-key metadata for repeated ownership lookups.
         /// </summary>
         /// <param name="feedRanges">
-        /// A list of non-overlapping effective partition key ranges belonging to this container.
-        /// Supports ranges returned by <see cref="Container.GetFeedRangesAsync(CancellationToken)"/>,
-        /// subsets in any order, and effective partition key ranges restored from their JSON representations.
-        /// Ranges created by <see cref="FeedRange.FromPartitionKey(PartitionKey)"/> and physical partition key range ID representations are not supported.
-        /// </param>
-        /// <param name="partitionKey">
-        /// The complete partition key to locate. Hierarchical partition key prefixes are not supported.
-        /// <c>default(PartitionKey)</c> is treated as <see cref="PartitionKey.Null"/>.
-        /// <see cref="PartitionKey.None"/> uses this container's missing-key representation.
+        /// Non-overlapping effective partition key ranges from this container, in any order.
+        /// Supports <see cref="Container.GetFeedRangesAsync(CancellationToken)"/> results, subsets, and JSON-restored ranges.
+        /// Ranges from <see cref="FeedRange.FromPartitionKey(PartitionKey)"/> and physical partition key range IDs are unsupported.
         /// </param>
         /// <param name="cancellationToken">(Optional) <see cref="CancellationToken"/> representing request cancellation.</param>
-        /// <returns>
-        /// A <see cref="Task"/> containing the original <see cref="FeedRange"/> instance from <paramref name="feedRanges"/> that owns the partition key,
-        /// or <see langword="null"/> if the list contains no matching range.
-        /// </returns>
+        /// <returns>A reusable context for this container instance.</returns>
         /// <remarks>
         /// <para>
-        /// Each call copies and validates the entire supplied list and its range boundaries without modifying the list.
-        /// Later changes do not affect the captured boundaries. Avoid modifying the list or ranges until the operation completes.
+        /// Preparation validates and sorts captured ranges without modifying the input.
+        /// Later input or metadata changes do not affect lookup state; returned ranges are not cloned.
+        /// Do not modify input during preparation.
         /// </para>
         /// <para>
-        /// Ownership is determined from the supplied ranges, which may contain gaps or predate partition splits.
-        /// The method does not refresh the ranges to match the current physical partitions.
+        /// Gaps and pre-split ranges are supported. Recreate the context when assignments or metadata become stale,
+        /// including after container recreation. Metadata uses the client cache or a service request on a cache miss;
+        /// recreating a context does not force a metadata refresh.
         /// </para>
         /// </remarks>
         /// <exception cref="ArgumentNullException"><paramref name="feedRanges"/> is null.</exception>
         /// <exception cref="ArgumentException">
-        /// The list contains null, unsupported, invalid, or overlapping ranges,
-        /// or the number of partition key components does not match the container's partition key definition.
+        /// The list contains null, unsupported, invalid, or overlapping ranges.
+        /// </exception>
+        /// <exception cref="CosmosException">The service request to load container metadata failed.</exception>
+        /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
+        public virtual Task<FeedRangeOwnershipContext> CreateFeedRangeOwnershipContextAsync(
+            IReadOnlyList<FeedRange> feedRanges,
+            CancellationToken cancellationToken = default)
+        {
+            throw new NotSupportedException("Deriving classes are expected to override this method with a valid implementation");
+        }
+
+        /// <summary>
+        /// Finds the feed range owning a partition key in the prepared context.
+        /// </summary>
+        /// <param name="context">A context created by this exact container instance.</param>
+        /// <param name="partitionKey">
+        /// The complete partition key. Hierarchical prefixes are unsupported.
+        /// <c>default(PartitionKey)</c> means <see cref="PartitionKey.Null"/>;
+        /// <see cref="PartitionKey.None"/> uses the captured missing-key representation.
+        /// </param>
+        /// <param name="cancellationToken">(Optional) <see cref="CancellationToken"/> representing cancellation.</param>
+        /// <returns>The original <see cref="FeedRange"/> instance, or null if no prepared range owns the key.</returns>
+        /// <remarks>
+        /// Lookups use captured state without requests or source-list access.
+        /// Contexts support concurrent lookups but cannot be shared between container instances, even for the same resource.
+        /// </remarks>
+        /// <example>
+        /// <code language="csharp">
+        /// FeedRangeOwnershipContext context = await container.CreateFeedRangeOwnershipContextAsync(feedRanges);
+        /// FeedRange? owner = container.TryGetFeedRangeForPartitionKey(context, new PartitionKey("WA"));
+        /// FeedRange? anotherOwner = container.TryGetFeedRangeForPartitionKey(context, new PartitionKey("CA"));
+        /// </code>
+        /// </example>
+        /// <exception cref="ArgumentNullException"><paramref name="context"/> is null.</exception>
+        /// <exception cref="ArgumentException">
+        /// The context belongs to another container instance, or the key has missing or extra components.
         /// </exception>
         /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
-        public virtual Task<FeedRange?> TryGetFeedRangeForPartitionKeyAsync(
-            IReadOnlyList<FeedRange> feedRanges,
+        public virtual FeedRange? TryGetFeedRangeForPartitionKey(
+            FeedRangeOwnershipContext context,
             PartitionKey partitionKey,
             CancellationToken cancellationToken = default)
         {

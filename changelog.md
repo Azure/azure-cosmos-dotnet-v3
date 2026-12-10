@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
-- [6196](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6196) Added preview `Container.TryGetFeedRangeForPartitionKeyAsync` to find the original feed range that owns a partition key within a caller-supplied list of effective partition key ranges. Each call copies and validates the entire supplied list and its range boundaries without reordering the list or consulting current physical partition ownership. Already ordered lists avoid unnecessary sorting.
+- [6196](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6196) Added preview APIs to prepare feed-range ownership once and perform repeated synchronous partition-key lookups. `Container.CreateFeedRangeOwnershipContextAsync` captures and validates caller-supplied ranges and partition-key metadata without changing the source order. `Container.TryGetFeedRangeForPartitionKey` reuses that context on the same container instance, returning the original owning range or null without repeating preparation or accessing metadata. Create a new context when the assignment or metadata changes; lookups do not refresh physical partition ownership.
 
 #### Breaking Changes
 
