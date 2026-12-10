@@ -74,12 +74,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
                 throw;
             }
 
-            if (metadata == null)
-            {
-                this.TryRemoveEntry(sourceCollectionRid, currentEntry);
-                return null;
-            }
-
             CacheEntry refreshedEntry = new CacheEntry(
                 metadata,
                 CreateMembershipFingerprint(source),
