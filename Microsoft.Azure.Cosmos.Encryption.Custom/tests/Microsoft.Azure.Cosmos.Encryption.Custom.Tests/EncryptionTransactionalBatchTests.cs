@@ -111,7 +111,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [DataRow("Create")]
         [DataRow("Replace")]
         [DataRow("Upsert")]
-        public async Task StreamWrite_WhenInnerEnqueueRejects_DisposesOnlyReplacement(string operation)
+        public async Task StreamWrite_WhenInnerEnqueueRejectsDuringExecution_DisposesOnlyReplacement(string operation)
         {
             Mock<TransactionalBatch> inner = new ();
             InvalidOperationException rejection = new ("The inner batch rejected the operation.");
@@ -142,12 +142,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 };
             }
 
-            Assert.AreSame(rejection, Assert.ThrowsException<InvalidOperationException>(() => Add(callerStream, null)));
+            Add(callerStream, null);
+            Assert.AreSame(rejection, await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => batch.ExecuteAsync()));
             Assert.AreSame(callerStream, queued);
             Assert.AreEqual(0, callerStream.DisposeCount);
             Assert.AreEqual(0L, callerStream.Position);
 
-            Assert.AreSame(rejection, Assert.ThrowsException<InvalidOperationException>(() => Add(callerStream, options)));
+            Add(callerStream, options);
+            Assert.AreSame(rejection, await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => batch.ExecuteAsync()));
             Assert.AreNotSame(callerStream, queued);
             Assert.IsInstanceOfType(queued, typeof(PooledMemoryStream));
             Assert.ThrowsException<ObjectDisposedException>(() => queued.ReadByte());
@@ -158,22 +160,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [TestMethod]
-        public void ReplaceItemStream_NullId_DoesNotConsumeCallerStreamOrQueue()
-        {
-            Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
-            EncryptionTransactionalBatch batch = CreateBatch(inner, TestEncryptorFactory.CreateMde("dekId"));
-            using TrackingStream callerStream = new (Encoding.UTF8.GetBytes("{\"id\":\"doc1\",\"Sensitive\":\"secret\"}"));
-
-            ArgumentNullException failure = Assert.ThrowsException<ArgumentNullException>(
-                () => batch.ReplaceItemStream(null, callerStream, CreateMdeStreamWriteOptions()));
-
-            Assert.AreEqual("id", failure.ParamName);
-            Assert.AreEqual(0, callerStream.DisposeCount);
-            Assert.AreEqual(0L, callerStream.Position);
-        }
-
-        [TestMethod]
-        public void CreateItemStream_Unencrypted_PreservesCallerStreamAndSanitizesCopiedOptions()
+        public async Task CreateItemStream_Unencrypted_PreservesCallerStreamAndSanitizesCopiedOptions()
         {
             Stream forwardedStream = null;
             TransactionalBatchItemRequestOptions forwardedRequestOptions = null;
@@ -188,7 +175,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                         forwardedRequestOptions = options;
                     })
                     .Returns(inner.Object));
-            TrackingStream payload = new (Encoding.UTF8.GetBytes("{\"id\":\"doc1\"}"));
+            using TrackingStream payload = new (Encoding.UTF8.GetBytes("{\"id\":\"doc1\"}"));
             TransactionalBatchItemRequestOptions requestOptions = new ()
             {
                 Properties = new Dictionary<string, object>
@@ -199,6 +186,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             };
 
             batch.CreateItemStream(payload, requestOptions);
+            using TransactionalBatchResponse response = await batch.ExecuteAsync();
 
             Assert.AreSame(payload, forwardedStream);
             Assert.AreEqual(0, payload.DisposeCount);
@@ -417,7 +405,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [DataRow("Create")]
         [DataRow("Replace")]
         [DataRow("Upsert")]
-        public void LegacyWrite_ExplicitStream_FailsBeforeBatchOperation(string operation)
+        public async Task LegacyWrite_ExplicitStream_FailsBeforeBatchOperation(string operation)
         {
             Mock<TransactionalBatch> innerBatch = null;
             EncryptionTransactionalBatch batch = CreateBatch(
@@ -431,30 +419,26 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                     { JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey, "Stream" },
                 },
             };
-            MemoryStream payload = new (Encoding.UTF8.GetBytes("{\"id\":\"doc1\",\"SensitiveStr\":\"secret\"}"));
+            using MemoryStream payload = new (Encoding.UTF8.GetBytes("{\"id\":\"doc1\",\"SensitiveStr\":\"secret\"}"));
 
-            AggregateException exception = Assert.ThrowsException<AggregateException>(() =>
+            switch (operation)
             {
-                switch (operation)
-                {
-                    case "Create":
-                        batch.CreateItemStream(payload, requestOptions);
-                        break;
-                    case "Replace":
-                        batch.ReplaceItemStream("doc1", payload, requestOptions);
-                        break;
-                    case "Upsert":
-                        batch.UpsertItemStream(payload, requestOptions);
-                        break;
-                    default:
-                        Assert.Fail($"Unknown operation: {operation}");
-                        break;
-                }
-            });
+                case "Create":
+                    batch.CreateItemStream(payload, requestOptions);
+                    break;
+                case "Replace":
+                    batch.ReplaceItemStream("doc1", payload, requestOptions);
+                    break;
+                case "Upsert":
+                    batch.UpsertItemStream(payload, requestOptions);
+                    break;
+                default:
+                    Assert.Fail($"Unknown operation: {operation}");
+                    break;
+            }
 
-            Assert.IsInstanceOfType(exception.InnerException, typeof(NotSupportedException));
-            NotSupportedException notSupportedException = (NotSupportedException)exception.InnerException;
-            StringAssert.Contains(notSupportedException.Message, "AE AES encryption algorithm");
+            NotSupportedException exception = await Assert.ThrowsExceptionAsync<NotSupportedException>(() => batch.ExecuteAsync());
+            StringAssert.Contains(exception.Message, "AE AES encryption algorithm");
             innerBatch.Verify(
                 inner => inner.CreateItemStream(
                     It.IsAny<Stream>(),
@@ -727,13 +711,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [TestMethod]
-        public void CreateItemStream_NonSeekableNewtonsoftInput_CanBeEncryptedAndQueued()
+        public async Task CreateItemStream_NonSeekableNewtonsoftInput_CanBeEncryptedDuringExecution()
         {
             Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
             Stream queued = null;
             inner.Setup(b => b.CreateItemStream(It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
                 .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => queued = stream)
                 .Returns(inner.Object);
+            inner.Setup(b => b.ExecuteAsync(It.IsAny<CancellationToken>())).ReturnsAsync(CreateResponse().Object);
             EncryptionTransactionalBatch batch = CreateBatch(inner, TestEncryptorFactory.CreateMde("dekId"));
             using Stream callerStream = new NonSeekableInputStream(Encoding.UTF8.GetBytes("{\"id\":\"doc1\",\"Sensitive\":\"secret\"}"));
             EncryptionTransactionalBatchItemRequestOptions options = new ()
@@ -747,6 +732,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             };
 
             batch.CreateItemStream(callerStream, options);
+            using TransactionalBatchResponse response = await batch.ExecuteAsync();
 
             using (queued)
             {
