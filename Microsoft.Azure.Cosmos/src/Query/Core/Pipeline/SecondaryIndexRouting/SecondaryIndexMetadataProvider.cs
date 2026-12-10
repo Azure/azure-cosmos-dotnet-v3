@@ -30,9 +30,9 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
 
         public async Task<IEnumerable<ISecondaryIndexMetadata>> GetSecondaryIndexMetadataAsync(
             ContainerProperties source,
+            bool forceRefresh,
             ITrace trace,
-            CancellationToken cancellationToken,
-            bool forceRefresh = false)
+            CancellationToken cancellationToken)
         {
             if (source == null)
             {

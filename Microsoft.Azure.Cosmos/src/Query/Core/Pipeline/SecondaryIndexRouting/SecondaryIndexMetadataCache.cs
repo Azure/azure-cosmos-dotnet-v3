@@ -7,7 +7,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
     using System;
     using System.Collections.Concurrent;
     using System.Collections.Generic;
-    using System.Text;
+    using System.Linq;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Tracing;
@@ -30,9 +30,9 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
 
         public async Task<IEnumerable<ISecondaryIndexMetadata>> GetSecondaryIndexMetadataAsync(
             ContainerProperties source,
+            bool forceRefresh,
             ITrace trace,
-            CancellationToken cancellationToken,
-            bool forceRefresh = false)
+            CancellationToken cancellationToken)
         {
             if (source == null)
             {
@@ -47,8 +47,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             string sourceCollectionRid = source.ResourceId;
             cancellationToken.ThrowIfCancellationRequested();
 
-            this.entries.TryGetValue(sourceCollectionRid, out CacheEntry currentEntry);
-            if (currentEntry != null
+            if (this.entries.TryGetValue(sourceCollectionRid, out CacheEntry currentEntry)
                 && !forceRefresh
                 && !currentEntry.IsExpired(this.utcNowProvider())
                 && string.Equals(
@@ -64,9 +63,9 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             {
                 metadata = await this.provider.GetSecondaryIndexMetadataAsync(
                     source,
+                    forceRefresh: forceRefresh || currentEntry != null,
                     trace,
-                    cancellationToken,
-                    forceRefresh: forceRefresh || currentEntry != null);
+                    cancellationToken);
             }
             catch
             {
@@ -102,16 +101,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
 
         private static string CreateMembershipFingerprint(ContainerProperties source)
         {
-            StringBuilder fingerprint = new StringBuilder();
-            foreach (MaterializedViewProperties materializedView in source.MaterializedViews)
-            {
-                string resourceId = materializedView.ResourceId;
-                fingerprint.Append(resourceId.Length);
-                fingerprint.Append(':');
-                fingerprint.Append(resourceId);
-            }
-
-            return fingerprint.ToString();
+            return string.Join(",", source.MaterializedViews.Select(view => view.ResourceId));
         }
 
         private bool TryRemoveEntry(string sourceCollectionRid, CacheEntry entry)
@@ -140,8 +130,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             public IEnumerable<ISecondaryIndexMetadata> Metadata { get; }
 
             /// <summary>
-            /// GSI resource identifiers in source order, each prefixed by its character count and a colon
-            /// (for example, "3:abc4:wxyz").
+            /// Comma-separated GSI resource identifiers in source order (for example, "abc,wxyz").
             /// </summary>
             public string MembershipFingerprint { get; }
 

@@ -74,7 +74,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             using ProviderTestContext context = new ProviderTestContext(collections);
 
-            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(2, context.ResolveCount);
             Assert.AreEqual(3, metadata.Count());
@@ -104,7 +104,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             Dictionary<string, ContainerProperties> collections = new Dictionary<string, ContainerProperties>();
             using ProviderTestContext context = new ProviderTestContext(collections);
 
-            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(0, metadata.Count());
             Assert.AreEqual(0, context.ResolveCount);
@@ -133,7 +133,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             await context.ResolveCollectionByRidAsync(SourceRid);
             await context.ResolveCollectionByRidAsync(GsiBRid);
-            await context.Provider.GetSecondaryIndexMetadataAsync(staleSource, NoOpTrace.Singleton, CancellationToken.None);
+            await context.Provider.GetSecondaryIndexMetadataAsync(staleSource, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
 
             collections[SourceRid] = freshSource;
             collections[GsiBRid] = CreateMaterializedView(
@@ -143,9 +143,9 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             IEnumerable<ISecondaryIndexMetadata> refreshed = await context.Provider.GetSecondaryIndexMetadataAsync(
                 staleSource,
+                forceRefresh: true,
                 NoOpTrace.Singleton,
-                CancellationToken.None,
-                forceRefresh: true);
+                CancellationToken.None);
 
             ISecondaryIndexMetadata metadata = refreshed.Single();
             Assert.AreEqual(GsiBRid, metadata.Rid);
@@ -160,7 +160,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             using ProviderTestContext context = new ProviderTestContext(new Dictionary<string, ContainerProperties>());
 
             ArgumentNullException exception = await Assert.ThrowsExceptionAsync<ArgumentNullException>(() =>
-                context.Provider.GetSecondaryIndexMetadataAsync(null, NoOpTrace.Singleton, CancellationToken.None));
+                context.Provider.GetSecondaryIndexMetadataAsync(null, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None));
 
             Assert.AreEqual("source", exception.ParamName);
             Assert.AreEqual(0, context.ResolveCount);
@@ -172,7 +172,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             using ProviderTestContext context = new ProviderTestContext(new Dictionary<string, ContainerProperties>());
 
             ArgumentException exception = await Assert.ThrowsExceptionAsync<ArgumentException>(() =>
-                context.Provider.GetSecondaryIndexMetadataAsync(new ContainerProperties("source", "/pk"), NoOpTrace.Singleton, CancellationToken.None));
+                context.Provider.GetSecondaryIndexMetadataAsync(new ContainerProperties("source", "/pk"), forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None));
 
             Assert.AreEqual("source", exception.ParamName);
             Assert.AreEqual(0, context.ResolveCount);
@@ -186,7 +186,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             cancellationSource.Cancel();
 
             await Assert.ThrowsExceptionAsync<OperationCanceledException>(() =>
-                context.Provider.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, cancellationSource.Token));
+                context.Provider.GetSecondaryIndexMetadataAsync(CreateSource(), forceRefresh: false, NoOpTrace.Singleton, cancellationSource.Token));
 
             Assert.AreEqual(0, context.ResolveCount);
         }
@@ -212,7 +212,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 };
             using ProviderTestContext context = new ProviderTestContext(collections);
 
-            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(0, metadata.Count());
             Assert.AreEqual(1, context.ResolveCount);
@@ -263,7 +263,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 };
             using ProviderTestContext context = new ProviderTestContext(collections);
 
-            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(3, context.ResolveCount);
             Assert.AreEqual(2, metadata.Count());
@@ -369,7 +369,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             };
 
             using ProviderTestContext context = new ProviderTestContext(collections);
-            return await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            return await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
         }
 
         private static ContainerProperties CreateSource(string partitionKeyPath = "/tenantId")

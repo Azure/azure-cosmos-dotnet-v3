@@ -24,8 +24,8 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
         /// <returns>The cached or newly discovered secondary index metadata.</returns>
         Task<IEnumerable<ISecondaryIndexMetadata>> GetSecondaryIndexMetadataAsync(
             ContainerProperties source,
+            bool forceRefresh,
             ITrace trace,
-            CancellationToken cancellationToken,
-            bool forceRefresh = false);
+            CancellationToken cancellationToken);
     }
 }
