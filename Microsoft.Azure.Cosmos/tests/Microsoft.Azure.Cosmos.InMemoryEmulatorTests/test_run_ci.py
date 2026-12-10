@@ -27,7 +27,7 @@ class CoverageGateTests(unittest.TestCase):
         self.assertEqual(14, groups["Items"]["shared"][
             "Microsoft.Azure.Cosmos.SDK.EmulatorTests.BinaryNumericWireTests.PointRoundTripPreservesNumberAndRequestedWireFormat"])
         self.assertEqual(7, sum(groups["Reads"]["shared"].values()))
-        self.assertEqual(34, sum(groups["Items"]["host"].values()))
+        self.assertEqual(35, sum(groups["Items"]["host"].values()))
         self.assertEqual(16, sum(groups["Reads"]["host"].values()))
         contract = {name: count for name, count in groups["Items"]["host"].items() if name in run_ci.HOST_CONTRACT}
         self.assertEqual(run_ci.HOST_CONTRACT, contract)

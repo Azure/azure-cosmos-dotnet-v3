@@ -205,6 +205,31 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             return (parent, children);
         }
 
+        internal async Task<string> MergeAsync(string[] ranges, Func<Task> whileSwapping = null)
+        {
+            Assert.AreEqual(2, ranges.Distinct().Count(), "The merge helper expects two distinct ranges.");
+            JObject operation = await this.SendAsync(HttpMethod.Post,
+                $"databases/{DatabaseId}/containers/{ContainerId}/partitions/merge",
+                new JObject { ["partitionIds"] = new JArray(ranges.Select(int.Parse)), ["progressionMode"] = "manual" },
+                HttpStatusCode.Accepted);
+            Assert.AreEqual("Preparing", (string)operation["phase"]);
+            string operationId = (string)operation["operationId"];
+            Assert.AreEqual("Swapping", (string)(await this.AdvanceAsync(operationId))["phase"]);
+            CollectionAssert.AreEquivalent(ranges,
+                (await this.ReadTopologyAsync()).Select(range => (string)range["id"]).ToArray());
+            if (whileSwapping != null)
+            {
+                await whileSwapping();
+            }
+
+            await this.AdvanceAsync(operationId);
+            string mergedId = (await this.WaitForSuccessAsync(operationId))["into"].ToString();
+            Assert.IsFalse(ranges.Contains(mergedId), "The merge must publish a new range.");
+            CollectionAssert.AreEqual(new[] { mergedId },
+                (await this.ReadTopologyAsync()).Select(range => (string)range["id"]).ToArray());
+            return mergedId;
+        }
+
         public async ValueTask DisposeAsync()
         {
             try
@@ -232,7 +257,8 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
 
     internal sealed record ObservedRequest(
         HttpMethod Method, Uri Endpoint, HttpStatusCode Status, int SubStatus, string SessionToken, string ConsistencyLevel,
-        IReadOnlyDictionary<string, string> Headers, string ResponseETag = null, string ResponseBody = null)
+        IReadOnlyDictionary<string, string> Headers, string ResponseETag = null, string ResponseBody = null,
+        string ResponseActivityId = null, string ResponseRetryAfterMs = null)
     {
         internal string Header(string name)
         {
@@ -320,10 +346,14 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             }
 
             this.requests.Enqueue(new ObservedRequest(
-                request.Method, request.RequestUri, response.StatusCode, subStatus, session, consistency, headers, etag, body));
+                request.Method, request.RequestUri, response.StatusCode, subStatus, session, consistency, headers, etag, body,
+                ResponseHeader("x-ms-activity-id"), ResponseHeader("x-ms-retry-after-ms")));
             return response;
 
             string Header(string name) => request.Headers.TryGetValues(name, out IEnumerable<string> values)
+                ? values.Single() : null;
+
+            string ResponseHeader(string name) => response.Headers.TryGetValues(name, out IEnumerable<string> values)
                 ? values.Single() : null;
         }
     }

@@ -5,6 +5,7 @@
 namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
 {
     using System;
+    using System.Globalization;
     using System.Linq;
     using System.Net;
     using System.Net.Http;
@@ -12,12 +13,14 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Newtonsoft.Json.Linq;
 
-    // Uses the host's per-partition 400 RU/s one-second budget, which answers 429/3200 with x-ms-retry-after-ms.
     [TestClass]
     [TestCategory("InMemoryEmulator")]
     public class ThrottlingRetryTests
     {
-        private const int MaxWrites = 200;
+        // The host charges about 372 RU for this write: too much for either 200-RU child,
+        // but less than the merged range's 400-RU budget even in a fresh window.
+        private const int PayloadSize = 40 * 1024;
+        private const string ItemId = "large-item";
         private EmulatorControlFixture fixture;
         public TestContext TestContext { get; set; }
 
@@ -48,32 +51,11 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             (CosmosClient client, ObservingHttpHandler observer) = this.fixture.CreateClient(options: options);
             Container container = client.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId);
 
-            CosmosException throttled = null;
-            int calls = 0;
-            while (throttled == null && calls < MaxWrites)
-            {
-                calls++;
-                try
-                {
-                    await container.CreateItemAsync(new JObject { ["id"] = "burst-" + calls, ["pk"] = "burst" },
-                        new PartitionKey("burst"), cancellationToken: this.fixture.CancellationToken);
-                }
-                catch (CosmosException error)
-                {
-                    throttled = error;
-                }
-            }
-
-            Assert.IsNotNull(throttled, $"The 400 RU/s budget must throttle within {MaxWrites} serial creates.");
-            Assert.AreEqual((HttpStatusCode)429, throttled.StatusCode);
-            Assert.AreEqual(3200, throttled.SubStatusCode);
-            Assert.IsTrue(throttled.RetryAfter > TimeSpan.Zero, "The host retry-after must be surfaced.");
-            ObservedRequest[] posts = observer.Documents(EmulatorControlFixture.ContainerId)
-                .Where(request => request.Method == HttpMethod.Post).ToArray();
-            Assert.AreEqual(calls, posts.Length, "No rate-limited write may be retried.");
-            Assert.AreEqual(1, posts.Count(post => (int)post.Status == 429));
-            Assert.AreEqual(3200, posts.Last().SubStatus);
-            this.TestContext.WriteLine($"{mode}: first 429/3200 at call {calls}; retryAfter={throttled.RetryAfter}; wire POSTs={posts.Length}.");
+            CosmosException throttled = await Assert.ThrowsExceptionAsync<CosmosException>(() => this.CreateAsync(container));
+            ObservedRequest[] posts = Writes(observer);
+            Assert.AreEqual(1, posts.Length, "The SDK must not retry the rate-limited write.");
+            AssertThrottle(posts[0], throttled);
+            this.TestContext.WriteLine($"{mode}: one wire POST returned 429/3200; retryAfter={throttled.RetryAfter}.");
         }
 
         // G-DIAG-005-1
@@ -84,43 +66,24 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             (CosmosClient client, ObservingHttpHandler observer) = this.fixture.CreateClient(
                 options: new CosmosClientOptions { MaxRetryAttemptsOnRateLimitedRequests = 0 });
             Container container = client.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId);
-            CosmosException throttled = null;
-            int calls = 0;
-            while (throttled == null && calls < MaxWrites)
-            {
-                calls++;
-                try
-                {
-                    await container.CreateItemAsync(new JObject { ["id"] = "fields-" + calls, ["pk"] = "fields" },
-                        new PartitionKey("fields"), cancellationToken: this.fixture.CancellationToken);
-                }
-                catch (CosmosException error)
-                {
-                    throttled = error;
-                }
-            }
-
-            Assert.IsNotNull(throttled, $"The 400 RU/s budget must throttle within {MaxWrites} serial creates.");
-            Assert.AreEqual((HttpStatusCode)429, throttled.StatusCode);
-            Assert.AreEqual(3200, throttled.SubStatusCode);
-            Assert.IsTrue(throttled.RetryAfter > TimeSpan.Zero, "The host retry-after must be surfaced.");
+            CosmosException throttled = await Assert.ThrowsExceptionAsync<CosmosException>(() => this.CreateAsync(container));
+            ObservedRequest rejected = Writes(observer).Single();
+            AssertThrottle(rejected, throttled);
             Assert.IsTrue(throttled.RequestCharge >= 0);
             Assert.IsFalse(string.IsNullOrEmpty(throttled.ActivityId));
-            ObservedRequest rejected = observer.Documents(EmulatorControlFixture.ContainerId)
-                .Single(request => request.Method == HttpMethod.Post && (int)request.Status == 429);
-            Assert.AreEqual(rejected.Header("x-ms-activity-id"), throttled.ActivityId,
+            Assert.AreEqual(rejected.ResponseActivityId, throttled.ActivityId,
                 "The exception must carry the activity id of the throttled exchange.");
             Assert.IsNotNull(throttled.Diagnostics);
             string diagnostics = throttled.Diagnostics.ToString();
             Assert.IsFalse(string.IsNullOrEmpty(diagnostics));
             StringAssert.Contains(throttled.ToString(), diagnostics);
-            this.TestContext.WriteLine($"429/3200 at call {calls}; retryAfter={throttled.RetryAfter}; " +
+            this.TestContext.WriteLine($"429/3200 from one wire POST; retryAfter={throttled.RetryAfter}; " +
                 $"activityId={throttled.ActivityId}; charge={throttled.RequestCharge}.");
         }
 
         [TestMethod]
         [Timeout(60000)]
-        public async Task RateLimitedWritesAreRetriedAfterHostDelay()
+        public async Task RateLimitedWriteRetriesAndSucceedsAfterCapacityIncreases()
         {
             (CosmosClient client, ObservingHttpHandler observer) = this.fixture.CreateClient(options: new CosmosClientOptions
             {
@@ -128,26 +91,65 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
                 MaxRetryWaitTimeOnRateLimitedRequests = TimeSpan.FromSeconds(20),
             });
             Container container = client.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId);
-            const int writes = 120;
-            int retried = 0;
-            for (int index = 0; index < writes; index++)
+            string[] ranges = (await this.fixture.ReadTopologyAsync()).Select(range => (string)range["id"]).ToArray();
+            Assert.AreEqual(2, ranges.Length);
+            string mergedId = null;
+            observer.BeforeSend = async (request, _) =>
             {
-                ItemResponse<JObject> created = await container.CreateItemAsync(
-                    new JObject { ["id"] = "steady-" + index, ["pk"] = "steady" },
-                    new PartitionKey("steady"), cancellationToken: this.fixture.CancellationToken);
-                Assert.AreEqual(HttpStatusCode.Created, created.StatusCode);
-                retried += created.Diagnostics.GetFailedRequestCount();
-            }
+                if (request.Method != HttpMethod.Post || !request.RequestUri.AbsolutePath.EndsWith("/docs", StringComparison.Ordinal))
+                {
+                    return;
+                }
 
-            ObservedRequest[] posts = observer.Documents(EmulatorControlFixture.ContainerId)
-                .Where(request => request.Method == HttpMethod.Post).ToArray();
-            ObservedRequest[] throttled = posts.Where(post => (int)post.Status == 429).ToArray();
-            Assert.IsTrue(throttled.Length > 0, "The burst must exceed the one-second RU budget.");
-            Assert.IsTrue(throttled.All(post => post.SubStatus == 3200));
-            Assert.AreEqual(writes, posts.Count(post => post.Status == HttpStatusCode.Created));
-            Assert.AreEqual(writes + throttled.Length, posts.Length, "Every 429 must be followed by exactly one retry.");
-            this.TestContext.WriteLine($"{writes} creates succeeded; wire 429/3200={throttled.Length}; " +
-                $"diagnostics failed requests={retried}; wire POSTs={posts.Length}.");
+                ObservedRequest first = Writes(observer).SingleOrDefault();
+                if (first != null)
+                {
+                    AssertThrottle(first);
+                    mergedId = await this.fixture.MergeAsync(ranges);
+                }
+            };
+
+            ItemResponse<JObject> created = await this.CreateAsync(container);
+            Assert.AreEqual(HttpStatusCode.Created, created.StatusCode);
+            Assert.AreEqual(ItemId, (string)created.Resource["id"]);
+            Assert.IsTrue(created.RequestCharge > 200 && created.RequestCharge <= 400,
+                $"The write must exceed one child's budget but fit the merged range's budget: {created.RequestCharge} RU.");
+            Assert.IsNotNull(mergedId, "A first-attempt success does not exercise retries.");
+            Assert.AreEqual(mergedId, created.Headers.Session.Split(':')[0]);
+            ObservedRequest[] posts = Writes(observer);
+            CollectionAssert.AreEqual(new[] { HttpStatusCode.TooManyRequests, HttpStatusCode.Created },
+                posts.Select(post => post.Status).ToArray());
+            ItemResponse<JObject> persisted = await container.ReadItemAsync<JObject>(
+                ItemId, new PartitionKey(ItemId), cancellationToken: this.fixture.CancellationToken);
+            Assert.AreEqual(PayloadSize, ((string)persisted.Resource["payload"]).Length);
+            this.TestContext.WriteLine($"One create: 429/3200 -> 201 on range {mergedId}; charge={created.RequestCharge} RU.");
+        }
+
+        private Task<ItemResponse<JObject>> CreateAsync(Container container)
+        {
+            return container.CreateItemAsync(
+                new JObject { ["id"] = ItemId, ["pk"] = ItemId, ["payload"] = new string('x', PayloadSize) },
+                new PartitionKey(ItemId),
+                cancellationToken: this.fixture.CancellationToken);
+        }
+
+        private static ObservedRequest[] Writes(ObservingHttpHandler observer)
+        {
+            return observer.Documents(EmulatorControlFixture.ContainerId).Where(request => request.Method == HttpMethod.Post).ToArray();
+        }
+
+        private static void AssertThrottle(ObservedRequest rejected, CosmosException error = null)
+        {
+            Assert.AreEqual(HttpStatusCode.TooManyRequests, rejected.Status);
+            Assert.AreEqual(3200, rejected.SubStatus);
+            Assert.IsTrue(int.TryParse(rejected.ResponseRetryAfterMs, NumberStyles.None, CultureInfo.InvariantCulture, out int retryAfter)
+                && retryAfter > 0, $"Expected a positive host retry-after, got '{rejected.ResponseRetryAfterMs}'.");
+            if (error != null)
+            {
+                Assert.AreEqual(rejected.Status, error.StatusCode);
+                Assert.AreEqual(rejected.SubStatus, error.SubStatusCode);
+                Assert.AreEqual((TimeSpan?)TimeSpan.FromMilliseconds(retryAfter), error.RetryAfter);
+            }
         }
     }
 }

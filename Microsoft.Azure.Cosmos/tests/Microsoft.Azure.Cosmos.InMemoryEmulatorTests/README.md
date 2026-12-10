@@ -28,15 +28,17 @@ The pin also includes the upstream binary-negotiation fix from
 feature-qualified format tokens still select binary responses without dropping
 the fork's routing, split-retry and regional-endpoint support.
 
+Keep the README and `templates/build-inmemory-emulator.yml` on the same fork
+revision until an official `Azure/azure-sdk-for-rust` revision includes the
+required fixes. The upstream binary-negotiation fix alone does not provide the
+Gateway partition-lock retry option or the distinct global endpoint.
+
 Suspected SDK issue, not fixed here (this is a test-only change): when a single-write
 client's default endpoint is a regional endpoint, `LocationCache.TryGetLocationForGatewayDiagnostics`
 returns no region for that host, and `GatewayStoreModel` leaves the previous attempt's
 `RegionName` on the request. A West→East session-read retry is then reported as
 `West US` for the East authority. `SessionReadRetryRecordsBothContactedRegions` therefore
 uses `globalEndpoint`; pointing it at the East regional endpoint reproduces the mislabel.
-Move the
-pin (here and in `templates/build-inmemory-emulator.yml`) back to
-`Azure/azure-sdk-for-rust` once that fix lands upstream.
 
 ```sh
 source_dir=/absolute/path/cosmos-emulator-source
@@ -125,6 +127,19 @@ the SDK sends. On single-write accounts the pinned host issues `pk:ver#globalLSN
 session tokens with no serving-region entry, so one client can write in East US and
 read from West US.
 
+Gateway lock tests send point reads, creates, queries and change-feed reads during
+both split and merge `Swapping`. The merge test starts its change-feed iterators
+without saved checkpoints; it does not certify resuming saved pre-merge tokens.
+The host honors the original EPK bounds, but renumbers item LSNs on merge without
+translating old change-feed checkpoints. Resuming from two independently saved
+checkpoints can therefore replay already consumed items on this host.
+
+The throttling fixture starts with a 400 RU/s container split across two physical
+ranges. A single write costs more than either range's budget but fits the merged
+range's budget. The retry-success case merges the ranges after the first real
+429 and before sending the SDK retry; it does not depend on filling a timed RU
+window with a burst of writes.
+
 ## Safety and limitations
 
 Fixtures own volatile stores and processes on dynamic loopback HTTP ports; cleanup
@@ -133,11 +148,11 @@ Never use real keys, remote/live endpoints or exposed listeners: the host does n
 enforce authentication. Shared fixtures delete databases; keep them serial within
 a job and do not point them at a shared account.
 
-Only the selected Gateway scenarios are supported here. RID-addressed partition
-metadata, managed item SQL and managed binary transactional batch remain
-incompatible with this pin; do not run unselected candidates as if they were
-certified. Logical-partition topology tests do not establish full routing-cache
-recovery. Retain normal Windows/live coverage for unsupported behavior; a passing
+Only the selected Gateway scenarios are supported here. Passing the selected
+RID-addressed metadata and item SQL paths does not establish general support for
+those paths or for managed binary transactional batch. Do not run unselected
+candidates as if they were certified. Logical-partition topology tests do not
+establish full routing-cache recovery. Retain normal Windows/live coverage for unsupported behavior; a passing
 host run is not complete service or cross-SDK parity.
 
 The shared CI template is `templates/build-inmemory-emulator.yml`. Inspect the

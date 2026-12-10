@@ -19,7 +19,7 @@
         {
           "id": "items",
           "partitionKey": { "paths": ["/pk"], "kind": "Hash", "version": 2 },
-          "partitionCount": 1,
+          "partitionCount": 2,
           "throughput": 400
         }
       ]

@@ -16,9 +16,7 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Newtonsoft.Json.Linq;
 
-    // A split takes the parent range's lock in its Swapping phase. The Gateway 1.x endpoint must absorb the
-    // partition-locked 410/1007 by retrying internally until the topology is published, so requests that reach
-    // the host while the lock is held complete normally once the split finishes.
+    // Gateway 1.x absorbs the partition-locked 410/1007 during Swapping and retries until the new topology is published.
     [TestClass]
     [TestCategory("InMemoryEmulator")]
     public class SplitLockGatewayRetryTests
@@ -156,6 +154,103 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             Assert.AreEqual(HttpStatusCode.OK, persisted.StatusCode);
             this.TestContext.WriteLine($"Split {parent} -> [{string.Join(",", children)}]: read, create, container and " +
                 $"feed-range change feed, and query sent during Swapping all completed after the swap without a 410/1007.");
+        }
+
+        [TestMethod]
+        [Timeout(90000)]
+        public async Task RequestsInFlightDuringMergeSwappingSucceed()
+        {
+            CancellationToken cancellation = this.fixture.CancellationToken;
+            (_, string[] children) = await this.fixture.SplitAsync();
+            Operation read = this.CreateOperation("read");
+            Operation create = this.CreateOperation("create");
+            Operation containerFeed = this.CreateOperation("change feed (container)");
+            Operation rangeFeed = this.CreateOperation("change feed (feed range)");
+            Operation query = this.CreateOperation("query");
+            Operation[] operations = new[] { read, create, containerFeed, rangeFeed, query };
+
+            Dictionary<string, string> rangeBySeed = new Dictionary<string, string>();
+            foreach (string id in Enumerable.Range(0, SeedCount).Select(index => "seed-" + index))
+            {
+                ItemResponse<JObject> seed = await read.Container.CreateItemAsync(
+                    Item(id), new PartitionKey("pk-" + id), cancellationToken: cancellation);
+                rangeBySeed.Add(id, seed.Headers.Session.Split(':')[0]);
+            }
+
+            CollectionAssert.AreEquivalent(children, rangeBySeed.Values.Distinct().ToArray());
+            foreach (Operation operation in operations)
+            {
+                Assert.AreEqual(2, (await operation.Container.GetFeedRangesAsync(cancellation)).Count);
+                operation.Observer.Clear();
+                operation.Observer.BeforeSend = (request, _) =>
+                {
+                    operation.Sent.Enqueue(Classify(request));
+                    return Task.CompletedTask;
+                };
+            }
+
+            FeedRange scope = (await rangeFeed.Container.GetFeedRangesAsync(cancellation))[0];
+            string min = (string)JObject.Parse(scope.ToJsonString()).SelectToken("Range.min");
+            string scopedChild = (string)(await this.fixture.ReadTopologyAsync()).Single(range => (string)range["minInclusive"] == min)["id"];
+            string[] scopedSeeds = rangeBySeed.Where(pair => pair.Value == scopedChild).Select(pair => pair.Key).ToArray();
+            string readId = scopedSeeds[0];
+            string createKey = "pk-" + rangeBySeed.First(pair => pair.Value != scopedChild).Key;
+            const string createId = "during-merge";
+            using FeedIterator<JObject> containerIterator = Incremental(containerFeed.Container, ChangeFeedStartFrom.Beginning());
+            using FeedIterator<JObject> rangeIterator = Incremental(rangeFeed.Container, ChangeFeedStartFrom.Beginning(scope));
+            Task<ItemResponse<JObject>> readTask = null;
+            Task<ItemResponse<JObject>> createTask = null;
+            Task<FeedResponse<JObject>> containerFeedTask = null;
+            Task<FeedResponse<JObject>> rangeFeedTask = null;
+            Task<List<JObject>> queryTask = null;
+
+            string mergedId = await this.fixture.MergeAsync(children, async () =>
+            {
+                readTask = read.Container.ReadItemAsync<JObject>(readId, new PartitionKey("pk-" + readId), cancellationToken: cancellation);
+                createTask = create.Container.CreateItemAsync(
+                    new JObject { ["id"] = createId, ["pk"] = createKey }, new PartitionKey(createKey), cancellationToken: cancellation);
+                containerFeedTask = containerIterator.ReadNextAsync(cancellation);
+                rangeFeedTask = rangeIterator.ReadNextAsync(cancellation);
+                queryTask = DrainQueryAsync(query.Container, cancellation);
+
+                await Task.WhenAll(
+                    WaitUntilSentAsync(read, "GET docs/" + readId, cancellation),
+                    WaitUntilSentAsync(create, "POST docs", cancellation),
+                    WaitUntilSentAsync(containerFeed, "GET change feed", cancellation),
+                    WaitUntilSentAsync(rangeFeed, "GET change feed", cancellation),
+                    WaitUntilSentAsync(query, "POST query", cancellation));
+                await Task.Delay(TimeSpan.FromMilliseconds(500), cancellation);
+                Task[] inFlight = new Task[] { readTask, createTask, containerFeedTask, rangeFeedTask, queryTask };
+                Assert.IsTrue(inFlight.All(task => !task.IsCompleted), "Both input ranges must stay locked until the merge publishes: " +
+                    string.Join("; ", operations.Zip(inFlight, (operation, task) => $"{operation.Name}={Describe(task)}")));
+            });
+
+            ItemResponse<JObject> readResponse = await readTask;
+            ItemResponse<JObject> createResponse = await createTask;
+            Assert.AreEqual(HttpStatusCode.OK, readResponse.StatusCode);
+            Assert.AreEqual(readId, (string)readResponse.Resource["id"]);
+            Assert.AreEqual(HttpStatusCode.Created, createResponse.StatusCode);
+            Assert.AreEqual(mergedId, createResponse.Headers.Session.Split(':')[0]);
+
+            string[] expected = rangeBySeed.Keys.Append(createId).ToArray();
+            CollectionAssert.AreEquivalent(expected, await DrainAfterAsync(await containerFeedTask, containerIterator, expected, cancellation));
+            CollectionAssert.AreEquivalent(scopedSeeds, await DrainAfterAsync(await rangeFeedTask, rangeIterator, scopedSeeds, cancellation));
+            CollectionAssert.AreEquivalent(rangeBySeed.Keys.ToArray(), (await queryTask).Select(item => (string)item["id"]).ToArray());
+            foreach (Operation operation in operations)
+            {
+                Assert.IsTrue(operation.Observer.Documents(EmulatorControlFixture.ContainerId)
+                    .Where(request => request.Status == HttpStatusCode.Gone).All(request => request.SubStatus == 1002),
+                    $"{operation.Name} may see a retired range (410/1002), but never a lock (410/1007).");
+            }
+
+            Assert.IsTrue(rangeFeed.Observer.ChangeFeedReads(EmulatorControlFixture.ContainerId).Any(request =>
+                request.Status == HttpStatusCode.Gone && request.SubStatus == 1002
+                && request.Header("x-ms-documentdb-partitionkeyrangeid") == scopedChild),
+                "The scoped iterator must have sent a read against the old range during the merge.");
+            ItemResponse<JObject> persisted = await read.Container.ReadItemAsync<JObject>(
+                createId, new PartitionKey(createKey), cancellationToken: cancellation);
+            Assert.AreEqual(createId, (string)persisted.Resource["id"]);
+            this.TestContext.WriteLine($"Merge [{string.Join(",", children)}] -> {mergedId}: all held operations completed without a 410/1007.");
         }
 
         private Operation CreateOperation(string name)

@@ -206,14 +206,19 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
                 running.Add(b);
                 Stopwatch takeover = Stopwatch.StartNew();
                 await b.StartAsync();
-                await this.WaitUntilAsync(async () => (await ReadLeasesAsync(leases)).All(lease => (string)lease["Owner"] == "B"),
-                    "B to own every lease");
+                await this.WaitUntilAsync(async () =>
+                {
+                    JObject[] owned = await ReadLeasesAsync(leases);
+                    return owned.Select(lease => (string)lease["LeaseToken"]).SequenceEqual(ranges)
+                        && owned.All(lease => (string)lease["Owner"] == "B");
+                }, "B to own both child leases");
                 Assert.IsTrue(takeover.Elapsed < TimeSpan.FromSeconds(15), $"Takeover took {takeover.Elapsed}.");
 
-                await this.CreateAsync(items, 10, 20);
-                await this.WaitUntilAsync(() => Task.FromResult(!ChangeFeedSplitTests.Ids(10, 20)
-                    .Except(deliveredByA.Concat(deliveredByB)).Any()), "A and B together to deliver all 20 new items");
-                Assert.IsTrue(ChangeFeedSplitTests.Ids(10, 20).Intersect(deliveredByB).Any(), "B must process post-takeover items.");
+                string[] writtenRanges = await this.CreateAsync(items, 10, 20);
+                CollectionAssert.AreEquivalent(ranges, writtenRanges.Distinct().ToArray(),
+                    "Post-takeover writes must reach both child ranges.");
+                await this.WaitUntilAsync(() => Task.FromResult(Covers(deliveredByB, 10, 20)),
+                    "B to deliver every post-takeover item from both child ranges");
                 JObject[] final = await ReadLeasesAsync(leases);
                 CollectionAssert.AreEqual(ranges, final.Select(lease => (string)lease["LeaseToken"]).ToArray());
                 Assert.IsTrue(final.All(lease => (string)lease["Owner"] == "B"), "A must not reclaim either lease.");
@@ -306,13 +311,18 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             Assert.Fail($"Timed out waiting for {description}.");
         }
 
-        private async Task CreateAsync(Container container, int start, int count)
+        private async Task<string[]> CreateAsync(Container container, int start, int count)
         {
+            List<string> ranges = new List<string>(count);
             foreach (string id in ChangeFeedSplitTests.Ids(start, count))
             {
-                await container.CreateItemAsync(new JObject { ["id"] = id, ["pk"] = "pk-" + id }, new PartitionKey("pk-" + id),
+                ItemResponse<JObject> created = await container.CreateItemAsync(
+                    new JObject { ["id"] = id, ["pk"] = "pk-" + id }, new PartitionKey("pk-" + id),
                     cancellationToken: this.fixture.CancellationToken);
+                ranges.Add(created.Headers.Session.Split(':')[0]);
             }
+
+            return ranges.ToArray();
         }
     }
 }

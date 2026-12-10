@@ -24,14 +24,15 @@
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ThrottlingRetryTests": {
         "RateLimitedWriteSurfacesWhenRetriesAreDisabled": 2,
-        "RateLimitedWritesAreRetriedAfterHostDelay": 1,
+        "RateLimitedWriteRetriesAndSucceedsAfterCapacityIncreases": 1,
         "RateLimitedExceptionCarriesDiagnosticFields": 1
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.DiagnosticsTests": {
         "GatewayCreateDiagnosticsJsonContainsGatewayStatistics": 1
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.SplitLockGatewayRetryTests": {
-        "RequestsInFlightDuringSplitSwappingSucceed": 1
+        "RequestsInFlightDuringSplitSwappingSucceed": 1,
+        "RequestsInFlightDuringMergeSwappingSucceed": 1
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedSplitTests": {
         "SplitDuringPullDrainFansOutWithParentContinuation": 1,

@@ -171,15 +171,7 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             string splitETag = LastFeedETag(splitRefresh);
             Assert.AreNotEqual(warmETag, splitETag);
 
-            JObject merge = await this.fixture.SendAsync(HttpMethod.Post,
-                "databases/complexdb/containers/items/partitions/merge",
-                new JObject { ["partitionIds"] = new JArray(children.Select(int.Parse)), ["progressionMode"] = "manual" },
-                HttpStatusCode.Accepted);
-            string mergeId = (string)merge["operationId"];
-            await this.fixture.AdvanceAsync(mergeId);
-            await this.fixture.AdvanceAsync(mergeId);
-            string mergedId = (await this.fixture.WaitForSuccessAsync(mergeId))["into"].ToString();
-            CollectionAssert.AreEquivalent(new[] { mergedId }, Ids(await this.fixture.ReadTopologyAsync()));
+            string mergedId = await this.fixture.MergeAsync(children);
 
             observer.Clear();
             IReadOnlyList<FeedRange> mergedRanges = await container.GetFeedRangesAsync(this.fixture.CancellationToken);
@@ -258,7 +250,7 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
                 childClients[index] = await this.CreateRangeClientAsync(itemByChild[children[index]], children[index]);
             }
 
-            string mergedId = await this.MergeAsync(children);
+            string mergedId = await this.fixture.MergeAsync(children);
             foreach (RangeClient client in childClients.Append(control))
             {
                 client.Observer.Clear();
@@ -293,20 +285,6 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             string[] session = read.Headers.Session.Split(new[] { ':' }, 2);
             Assert.AreEqual(expectedRange, session[0]);
             return new RangeClient(container, observer, itemId, session[0], session[1]) { WarmETag = warmETag };
-        }
-
-        private async Task<string> MergeAsync(string[] children)
-        {
-            JObject merge = await this.fixture.SendAsync(HttpMethod.Post,
-                "databases/complexdb/containers/items/partitions/merge",
-                new JObject { ["partitionIds"] = new JArray(children.Select(int.Parse)), ["progressionMode"] = "manual" },
-                HttpStatusCode.Accepted);
-            string mergeId = (string)merge["operationId"];
-            await this.fixture.AdvanceAsync(mergeId);
-            await this.fixture.AdvanceAsync(mergeId);
-            string mergedId = (await this.fixture.WaitForSuccessAsync(mergeId))["into"].ToString();
-            CollectionAssert.AreEquivalent(new[] { mergedId }, Ids(await this.fixture.ReadTopologyAsync()));
-            return mergedId;
         }
 
         private static string LastNotModifiedETag(IReadOnlyList<ObservedRequest> reads)
