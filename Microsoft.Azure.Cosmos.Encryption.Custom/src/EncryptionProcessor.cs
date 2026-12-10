@@ -45,22 +45,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 cancellationToken);
         }
 
-        public static Task<Stream> EncryptAsync(
-            Stream input,
-            Encryptor encryptor,
-            EncryptionTransactionalBatchItemRequestOptions requestOptions,
-            CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
-        {
-            return EncryptAsync(
-                input,
-                encryptor,
-                requestOptions.EncryptionOptions,
-                requestOptions.GetJsonProcessor(),
-                diagnosticsContext,
-                cancellationToken);
-        }
-
 #if NET8_0_OR_GREATER
         public static async Task EncryptAsync(
             Stream input,
@@ -257,7 +241,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// Else input stream will be disposed, and a new stream is returned.
         /// In case of an exception, input stream won't be disposed, but position will be end of stream.
         /// </remarks>
-        private static async Task<Stream> EncryptAsync(
+        internal static async Task<Stream> EncryptAsync(
             Stream input,
             Encryptor encryptor,
             EncryptionOptions encryptionOptions,

@@ -56,6 +56,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Mock<TransactionalBatch> inner = new Mock<TransactionalBatch>(MockBehavior.Strict);
             TransactionalBatch batch = this.CreateBatch(inner.Object);
             EncryptionTransactionalBatchItemRequestOptions options = CreateBatchEncryptionOptions();
+#if NET8_0_OR_GREATER
+            if (useStream)
+            {
+                options.Properties = new Dictionary<string, object>
+                {
+                    [JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey] = JsonProcessor.Stream,
+                };
+            }
+#endif
             using Stream input = CreateBatchPayload();
             object item = new object();
             this.serializerMock.Setup(s => s.ToStream(item)).Returns(input);
@@ -70,7 +79,21 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             inner.Setup(b => b.UpsertItemStream(It.IsAny<Stream>(), options))
                 .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => encrypted = stream)
                 .Returns(inner.Object);
-            SetupBatchExecution(inner);
+            inner.Setup(b => b.ExecuteAsync(CancellationToken.None)).Returns(() =>
+            {
+                Assert.IsNotNull(encrypted);
+#if NET8_0_OR_GREATER
+                if (useStream)
+                {
+                    Assert.IsInstanceOfType(encrypted, typeof(PooledMemoryStream));
+                }
+#endif
+                using StreamReader reader = new (encrypted, Encoding.UTF8, true, 1024, leaveOpen: true);
+                JObject document = JObject.Parse(reader.ReadToEnd());
+                Assert.AreNotEqual("value", document.Value<string>("secret"));
+                Assert.IsNotNull(document["_ei"]);
+                return Task.FromResult(CreateEmptyBatchResponse());
+            });
 
             TaskCompletionSource<bool> entered = new (TaskCreationOptions.RunContinuationsAsynchronously);
             TaskCompletionSource<byte[]> ciphertext = new (TaskCreationOptions.RunContinuationsAsynchronously);
@@ -106,16 +129,70 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 using TransactionalBatchResponse response = await execution.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.IsInstanceOfType(response, typeof(EncryptionTransactionalBatchResponse));
                 Assert.IsFalse(input.CanRead);
-                Assert.IsNotNull(encrypted);
-                JObject document = EncryptionProcessor.BaseSerializer.FromStream<JObject>(encrypted);
-                Assert.AreNotEqual("value", document.Value<string>("secret"));
-                Assert.IsNotNull(document["_ei"]);
+                Assert.IsFalse(encrypted.CanRead, "The encrypted payload must be released before disposing the batch response.");
             }
             finally
             {
                 ciphertext.TrySetResult(new byte[] { 42 });
                 encrypted?.Dispose();
             }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task TransactionalBatch_ReusingOptionsDoesNotChangeQueuedEncryption(bool useStream)
+        {
+            Mock<TransactionalBatch> inner = new Mock<TransactionalBatch>(MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(inner.Object);
+            using Stream firstInput = CreateBatchPayload();
+            using Stream plainInput = CreateBatchPayload();
+            object typedItem = new object();
+            this.serializerMock.Setup(s => s.ToStream(typedItem)).Returns(firstInput);
+            this.SetupBatchEncryptor().ReturnsAsync(new byte[] { 42 });
+            EncryptionTransactionalBatchItemRequestOptions options = CreateBatchEncryptionOptions();
+            EncryptionOptions settings = options.EncryptionOptions;
+            List<string> paths = new () { "/secret" };
+            settings.PathsToEncrypt = paths;
+#if NET8_0_OR_GREATER
+            options.Properties = new Dictionary<string, object>
+            {
+                [JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey] = JsonProcessor.Stream,
+            };
+#endif
+            inner.Setup(b => b.CreateItemStream(It.Is<Stream>(payload => payload != firstInput), options))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((payload, _) =>
+                {
+#if NET8_0_OR_GREATER
+                    Assert.IsInstanceOfType(payload, typeof(PooledMemoryStream));
+#endif
+                    using StreamReader reader = new (payload, Encoding.UTF8, true, 1024, leaveOpen: true);
+                    Assert.IsNotNull(JObject.Parse(reader.ReadToEnd())["_ei"]);
+                })
+                .Returns(inner.Object);
+            inner.Setup(b => b.UpsertItemStream(plainInput, options)).Returns(inner.Object);
+            SetupBatchExecution(inner);
+
+            if (useStream)
+            {
+                batch.CreateItemStream(firstInput, options);
+            }
+            else
+            {
+                batch.CreateItem(typedItem, options);
+            }
+
+            paths.Clear();
+            settings.DataEncryptionKeyId = "different-key";
+            options.EncryptionOptions = null;
+            options.Properties = null;
+            batch.UpsertItemStream(plainInput, options);
+
+            using TransactionalBatchResponse response = await batch.ExecuteAsync();
+            this.encryptorMock.Verify(e => e.EncryptAsync(
+                It.IsAny<byte[]>(), "dek", CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized, CancellationToken.None),
+                Times.Once);
+            inner.Verify(b => b.UpsertItemStream(plainInput, options), Times.Once);
         }
 
         [TestMethod]

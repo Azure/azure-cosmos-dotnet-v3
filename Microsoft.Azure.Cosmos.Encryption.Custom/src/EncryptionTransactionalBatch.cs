@@ -8,6 +8,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
     using System.Collections.Generic;
     using System.Diagnostics;
     using System.IO;
+    using System.Linq;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos;
@@ -138,22 +139,21 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 throw new ArgumentNullException(nameof(item));
             }
 
-            return this.AddOperation((batch, ownedPayloads, cancellationToken) =>
+            EncryptionOptions encryptionOptions = SnapshotEncryptionOptions(requestOptions);
+            if (encryptionOptions != null)
             {
-                if (requestOptions is EncryptionTransactionalBatchItemRequestOptions { EncryptionOptions: not null } encryptionOptions)
-                {
-                    return this.AddEncryptedStreamAsync(
-                        batch, operation, id, this.cosmosSerializer.ToStream(item), encryptionOptions, ownedPayloads, ownsInput: true, cancellationToken);
-                }
+                JsonProcessor jsonProcessor = requestOptions.GetJsonProcessor();
+                return this.AddOperation((batch, ownedPayloads, cancellationToken) => this.AddEncryptedStreamAsync(
+                    batch, operation, id, this.cosmosSerializer.ToStream(item), requestOptions, encryptionOptions, jsonProcessor, ownedPayloads, ownsInput: true, cancellationToken));
+            }
 
-                return new ValueTask<TransactionalBatch>(operation switch
-                {
-                    WriteOperation.Create => batch.CreateItem(item, requestOptions),
-                    WriteOperation.Replace => batch.ReplaceItem(id, item, requestOptions),
-                    WriteOperation.Upsert => batch.UpsertItem(item, requestOptions),
-                    _ => throw new ArgumentOutOfRangeException(nameof(operation)),
-                });
-            });
+            return this.AddOperation((batch, _, _) => new ValueTask<TransactionalBatch>(operation switch
+            {
+                WriteOperation.Create => batch.CreateItem(item, requestOptions),
+                WriteOperation.Replace => batch.ReplaceItem(id, item, requestOptions),
+                WriteOperation.Upsert => batch.UpsertItem(item, requestOptions),
+                _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+            }));
         }
 
         private TransactionalBatch AddItemStream(
@@ -163,10 +163,30 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             TransactionalBatchItemRequestOptions requestOptions)
         {
             ArgumentValidation.ThrowIfNull(streamPayload, nameof(streamPayload));
-            return this.AddOperation((batch, ownedPayloads, cancellationToken) =>
-                requestOptions is EncryptionTransactionalBatchItemRequestOptions { EncryptionOptions: not null } encryptionOptions
-                    ? this.AddEncryptedStreamAsync(batch, operation, id, streamPayload, encryptionOptions, ownedPayloads, ownsInput: false, cancellationToken)
-                    : new ValueTask<TransactionalBatch>(AddStream(batch, operation, id, streamPayload, requestOptions)));
+            EncryptionOptions encryptionOptions = SnapshotEncryptionOptions(requestOptions);
+            if (encryptionOptions != null)
+            {
+                JsonProcessor jsonProcessor = requestOptions.GetJsonProcessor();
+                return this.AddOperation((batch, ownedPayloads, cancellationToken) => this.AddEncryptedStreamAsync(
+                    batch, operation, id, streamPayload, requestOptions, encryptionOptions, jsonProcessor, ownedPayloads, ownsInput: false, cancellationToken));
+            }
+
+            return this.AddOperation((batch, _, _) => new ValueTask<TransactionalBatch>(AddStream(batch, operation, id, streamPayload, requestOptions)));
+        }
+
+        private static EncryptionOptions SnapshotEncryptionOptions(TransactionalBatchItemRequestOptions requestOptions)
+        {
+            if (requestOptions is not EncryptionTransactionalBatchItemRequestOptions { EncryptionOptions: { } options })
+            {
+                return null;
+            }
+
+            return new EncryptionOptions
+            {
+                DataEncryptionKeyId = options.DataEncryptionKeyId,
+                EncryptionAlgorithm = options.EncryptionAlgorithm,
+                PathsToEncrypt = options.PathsToEncrypt?.ToArray(),
+            };
         }
 
         private async ValueTask<TransactionalBatch> AddEncryptedStreamAsync(
@@ -174,7 +194,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             WriteOperation operation,
             string id,
             Stream streamPayload,
-            EncryptionTransactionalBatchItemRequestOptions requestOptions,
+            TransactionalBatchItemRequestOptions requestOptions,
+            EncryptionOptions encryptionOptions,
+            JsonProcessor jsonProcessor,
             List<Stream> ownedPayloads,
             bool ownsInput,
             CancellationToken cancellationToken)
@@ -186,13 +208,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 try
                 {
                     encrypted = await EncryptionProcessor.EncryptAsync(
-                        streamPayload, this.encryptor, requestOptions, diagnosticsContext, cancellationToken);
+                        streamPayload, this.encryptor, encryptionOptions, jsonProcessor, diagnosticsContext, cancellationToken);
                 }
                 catch
                 {
                     if (ownsInput && streamPayload != null)
                     {
-                        DisposePayloadAfterFailure(streamPayload);
+                        DisposePayload(streamPayload);
                     }
 
                     throw;
@@ -224,7 +246,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             };
         }
 
-        private static void DisposePayloadAfterFailure(Stream stream)
+        private static void DisposePayload(Stream stream)
         {
             try
             {
@@ -268,14 +290,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                         ? await batch.ExecuteAsync(requestOptions, cancellationToken)
                         : await batch.ExecuteAsync(cancellationToken);
                 }
-                catch
+                finally
                 {
+                    // The SDK has finished reading request payloads; do not retain pooled buffers in the response.
                     foreach (Stream payload in ownedPayloads)
                     {
-                        DisposePayloadAfterFailure(payload);
+                        DisposePayload(payload);
                     }
-
-                    throw;
                 }
 
                 return await this.DecryptTransactionalBatchResponseAsync(
