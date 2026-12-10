@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
+- [6233](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6233) Query: Updates Linux x64 and ARM64 native query planning to Microsoft.Azure.Cosmos.QueryPlanInterop 1.0.1 and adds opt-in Windows ARM64 support. Set `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=true` before process startup to enable native planning on Linux or Windows ARM64. The existing Linux-only `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX` flag remains supported when `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` is unset; `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` takes precedence if both are set. Windows x64 continues to use ServiceInterop, and unavailable native libraries fallback to gateway planning.
 #### Breaking Changes
 
 #### Bugs Fixed
@@ -46,10 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [6210](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6210) Partition routing: Resumes partition-key range cache initialization from the last successfully read change-feed page after throttling retries are exhausted, avoiding redundant rereads from the beginning.
 - [6147](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6147) Change Feed Processor: Fixes stale lease ETags after successful updates, avoiding unnecessary precondition failures and recovery reads during sequential checkpoints while preserving retries for concurrent updates.
 
-#### Other Changes
-
-- Direct: Builds and bundles the managed transport implementation from SDK source instead of the separate Direct package, and obtains Windows native query planning from Microsoft.Azure.Cosmos.ServiceInterop 1.0.6. Existing Linux query-planning support is unchanged.
-- Direct: Aligns the bundled transport library's file and informational versions with its existing assembly version, 3.44.4.0, independent of SDK release versions.
 
 ### <a name="3.65.0-preview.0"/> [3.65.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.65.0-preview.0) - 2026-11-06
 
