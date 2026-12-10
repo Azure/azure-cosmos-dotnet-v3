@@ -377,6 +377,125 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [TestMethod]
+        public async Task InvokeAsync_WithAsyncBodyStream_AwaitsPrepareRequestMessageAsyncWithoutBlocking()
+        {
+            HttpResponseMessage successResponse = new HttpResponseMessage(HttpStatusCode.Created)
+            {
+                Content = new ByteArrayContent(Convert.FromBase64String(base64MockResponse))
+            };
+
+            HttpRequestMessage capturedRequest = null;
+            Mock<CosmosHttpClient> mockCosmosHttpClient = new Mock<CosmosHttpClient>();
+            mockCosmosHttpClient.Setup(client => client.SendHttpAsync(
+                It.IsAny<Func<ValueTask<HttpRequestMessage>>>(),
+                It.IsAny<ResourceType>(),
+                It.IsAny<HttpTimeoutPolicy>(),
+                It.IsAny<IClientSideRequestStatistics>(),
+                It.IsAny<CancellationToken>(),
+                It.IsAny<DocumentServiceRequest>()))
+                .Returns<Func<ValueTask<HttpRequestMessage>>, ResourceType, HttpTimeoutPolicy, IClientSideRequestStatistics, CancellationToken, DocumentServiceRequest>(
+                    async (requestFactory, _, _, _, _, _) =>
+                    {
+                        capturedRequest = await requestFactory();
+                        return successResponse;
+                    });
+
+            Cosmos.UserAgentContainer userAgentContainer = new Microsoft.Azure.Cosmos.UserAgentContainer(0, "TestFeature", "TestRegion", "TestSuffix");
+
+            ThinClientStoreClient thinClientStoreClient = new ThinClientStoreClient(
+                httpClient: mockCosmosHttpClient.Object,
+                eventSource: null,
+                userAgentContainer: userAgentContainer,
+                serializerSettings: null,
+                globalPartitionEndpointManager: GlobalPartitionEndpointManagerNoOp.Instance);
+
+            byte[] expectedDocumentBytes = Encoding.UTF8.GetBytes("{\"id\":\"1\"}");
+            using PausedAsyncReadOnlyStream asyncBody = new PausedAsyncReadOnlyStream(expectedDocumentBytes);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                operationType: OperationType.Create,
+                resourceType: ResourceType.Document,
+                resourceId: "docId",
+                body: asyncBody,
+                authorizationTokenType: AuthorizationTokenType.PrimaryMasterKey);
+            request.Headers[HttpConstants.HttpHeaders.PartitionKey] = "[\"myPartitionKey\"]";
+
+            Mock<ISessionContainer> sessionContainerMock = new Mock<ISessionContainer>();
+            Mock<IStoreModel> storeModelMock = new Mock<IStoreModel>();
+            Mock<ICosmosAuthorizationTokenProvider> tokenProviderMock = new Mock<ICosmosAuthorizationTokenProvider>();
+            Mock<IRetryPolicyFactory> retryPolicyFactoryMock = new Mock<IRetryPolicyFactory>();
+            Mock<ClientCollectionCache> clientCollectionCacheMock = new Mock<ClientCollectionCache>(
+                sessionContainerMock.Object,
+                storeModelMock.Object,
+                tokenProviderMock.Object,
+                retryPolicyFactoryMock.Object,
+                null,
+                true,
+                null)
+            {
+                CallBase = true
+            };
+
+            clientCollectionCacheMock
+                .Setup(c => c.ResolveCollectionAsync(
+                    It.IsAny<DocumentServiceRequest>(),
+                    It.IsAny<CancellationToken>(),
+                    It.IsAny<ITrace>()))
+                .ReturnsAsync(this.GetMockContainerProperties());
+
+            try
+            {
+                Task<DocumentServiceResponse> invokeTask = thinClientStoreClient.InvokeAsync(
+                    request,
+                    ResourceType.Document,
+                    new Uri("https://mock.cosmos.com/dbs/mockdb/colls/mockcoll/docs"),
+                    this.thinClientEndpoint,
+                    "mockaccount",
+                    clientCollectionCacheMock.Object,
+                    default);
+
+                // Verify the async body read was reached and InvokeAsync returned before the read completed.
+                Assert.IsTrue(asyncBody.ReadStarted.IsCompleted, "Expected asynchronous body read to be reached.");
+                Assert.IsTrue(asyncBody.AsyncReadCount > 0, "Expected asynchronous body read to be invoked.");
+                Assert.IsFalse(invokeTask.IsCompleted, "InvokeAsync should return before the paused body read finishes.");
+
+                asyncBody.ResumeRead();
+                DocumentServiceResponse response = await invokeTask;
+
+                Assert.IsNotNull(response);
+                Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+                Assert.IsNotNull(capturedRequest);
+                Assert.AreEqual(new Version(2, 0), capturedRequest.Version);
+                Assert.IsNotNull(capturedRequest.Content);
+
+                byte[] capturedFrame = await capturedRequest.Content.ReadAsByteArrayAsync();
+                Assert.IsTrue(capturedFrame.Length >= (24 + sizeof(uint)), "Captured proxy frame is too short.");
+
+                int headerLength = BitConverter.ToInt32(capturedFrame, 0);
+                int payloadOffset = headerLength + sizeof(uint);
+                Assert.IsTrue(
+                    (headerLength > 24) && (capturedFrame.Length >= payloadOffset),
+                    "Captured proxy frame header length is invalid.");
+
+                ProxyRequestTokens tokens = new ProxyRequestTokens(capturedFrame, headerLength);
+                RntbdToken payloadPresent = tokens.Get(RntbdConstants.RequestIdentifiers.PayloadPresent);
+                Assert.IsTrue(payloadPresent.isPresent, "Expected PayloadPresent token in proxy request frame.");
+                Assert.AreEqual((byte)1, payloadPresent.value.valueByte, "Expected PayloadPresent token to indicate payload bytes.");
+
+                int payloadLength = BitConverter.ToInt32(capturedFrame, headerLength);
+                Assert.AreEqual(expectedDocumentBytes.Length, payloadLength, "Unexpected proxy frame payload length.");
+                Assert.AreEqual(payloadOffset + payloadLength, capturedFrame.Length, "Unexpected total proxy frame length.");
+
+                byte[] capturedPayload = capturedFrame.AsSpan(payloadOffset, payloadLength).ToArray();
+                CollectionAssert.AreEqual(expectedDocumentBytes, capturedPayload);
+            }
+            finally
+            {
+                asyncBody.ResumeRead();
+                capturedRequest?.Dispose();
+            }
+        }
+
+        [TestMethod]
         public void Constructor_ShouldThrowArgumentNullException_WhenUserAgentContainerIsNull()
         {
             // Arrange
@@ -412,6 +531,98 @@ namespace Microsoft.Azure.Cosmos.Tests
                 ?.SetValue(containerProperties, "-Jlvm9pqHGk=");
 
             return containerProperties;
+        }
+
+        private sealed class PausedAsyncReadOnlyStream : Stream
+        {
+            private readonly byte[] data;
+            private readonly TaskCompletionSource<bool> readStarted =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly TaskCompletionSource<bool> allowReadToComplete =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int position;
+
+            public PausedAsyncReadOnlyStream(byte[] data)
+            {
+                this.data = data;
+            }
+
+            public Task ReadStarted => this.readStarted.Task;
+
+            public int AsyncReadCount { get; private set; }
+
+            public void ResumeRead() => this.allowReadToComplete.TrySetResult(true);
+
+            public override bool CanRead => true;
+
+            public override bool CanSeek => false;
+
+            public override bool CanWrite => false;
+
+            public override long Length => this.data.Length;
+
+            public override long Position
+            {
+                get => this.position;
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush()
+            {
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                throw new NotSupportedException("Expected asynchronous body read.");
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                return this.ReadAsyncCore(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+            }
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                return this.ReadAsyncCore(buffer, cancellationToken);
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            private async ValueTask<int> ReadAsyncCore(Memory<byte> buffer, CancellationToken cancellationToken)
+            {
+                this.AsyncReadCount++;
+                this.readStarted.TrySetResult(true);
+                await this.allowReadToComplete.Task;
+
+                cancellationToken.ThrowIfCancellationRequested();
+                int toCopy = Math.Min(buffer.Length, this.data.Length - this.position);
+                this.data.AsMemory(this.position, toCopy).CopyTo(buffer);
+                this.position += toCopy;
+                return toCopy;
+            }
+        }
+
+        private sealed class ProxyRequestTokens : RntbdTokenStream<RntbdConstants.RequestIdentifiers>
+        {
+            public ProxyRequestTokens(byte[] serialized, int headerLength)
+            {
+                // Proxy requests omit the replica path and transport request ID required by direct requests.
+                this.tokens = new RntbdConstants.Request().tokens
+                    .Select(token => token == null ? null : new RntbdToken(false, token.GetTokenType(), token.GetTokenIdentifier()))
+                    .ToArray();
+
+                Rntbd.BytesDeserializer reader = new Rntbd.BytesDeserializer(serialized, headerLength);
+                reader.ReadBytes(24);
+                this.ParseFrom(ref reader);
+            }
+
+            public override int RequiredTokenCount => 0;
+
+            public RntbdToken Get(RntbdConstants.RequestIdentifiers identifier) => this.tokens[(int)identifier];
         }
     }
 }
