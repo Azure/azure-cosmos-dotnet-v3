@@ -293,13 +293,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
                 batch.ReadItem("next");
-                using TransactionalBatchResponse second = await batch.ExecuteAsync().WaitAsync(TimeSpan.FromSeconds(5));
-                secondInner.Verify(b => b.ReadItem("next", null), Times.Once);
                 Assert.IsFalse(first.IsCompleted);
 
                 ciphertext.SetResult(new byte[] { 42 });
-                using TransactionalBatchResponse response = await first.WaitAsync(TimeSpan.FromSeconds(5));
+                using TransactionalBatchResponse firstResponse = await first.WaitAsync(TimeSpan.FromSeconds(5));
+                firstInner.Verify(b => b.ReadItem("next", null), Times.Never);
                 firstInner.Verify(b => b.ExecuteAsync(CancellationToken.None), Times.Once);
+
+                using TransactionalBatchResponse secondResponse = await batch.ExecuteAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                secondInner.Verify(b => b.ReadItem("next", null), Times.Once);
             }
             finally
             {
