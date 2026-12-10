@@ -786,7 +786,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                             migratedDocuments[3].Id,
                             ToStream(migratedDocuments[3]),
                             CreateBatchEncryptionOptions(JsonProcessor.Stream));
-                    response = await batch.ExecuteAsync();
+                    response = await batch.ExecuteAsync(new TransactionalBatchRequestOptions
+                    {
+                        Properties = new Dictionary<string, object>
+                        {
+                            [JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey] = JsonProcessor.Stream,
+                        },
+                    });
                 });
 
                 using (response)
@@ -809,8 +815,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                     scopes,
                     expectedNewtonsoftEncrypt: 2,
                     expectedStreamEncrypt: 2,
-                    expectedNewtonsoftDecrypt: 2,
-                    expectedStreamDecrypt: 2);
+                    expectedNewtonsoftDecrypt: 0,
+                    expectedStreamDecrypt: migratedDocuments.Length);
                 await VerifyDocumentsWithBothProcessorsAsync(reader, migratedDocuments);
             }
             finally

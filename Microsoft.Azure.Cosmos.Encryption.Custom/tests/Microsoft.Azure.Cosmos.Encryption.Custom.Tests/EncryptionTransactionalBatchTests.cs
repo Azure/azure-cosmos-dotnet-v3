@@ -5,7 +5,6 @@
 namespace Microsoft.Azure.Cosmos.Encryption.Tests
 {
     using System;
-    using System.Collections;
     using System.Collections.Generic;
     using System.Diagnostics;
     using System.Diagnostics.Tracing;
@@ -26,98 +25,86 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
     public class EncryptionTransactionalBatchTests
     {
 #if NET8_0_OR_GREATER
-        [TestMethod]
-        public async Task ExecuteAsync_SnapshotsReusedOptionsForMixedOperationsByIndex()
+        [DataTestMethod]
+        [DataRow("Newtonsoft", false)]
+        [DataRow("Stream", false)]
+        [DataRow("Newtonsoft", true)]
+        [DataRow("Stream", true)]
+        public async Task ExecuteAsync_UsesOneProcessorForBothMixedEncryptedWrites(string processor, bool useExecutionOverride)
         {
-            const string selector = "Encryption-Json-Processor";
-            Dictionary<string, object> firstProperties = new (StringComparer.OrdinalIgnoreCase)
-            {
-                { selector, "Stream" },
-                { "custom-property", "first" },
-            };
-            TransactionalBatchItemRequestOptions itemOptions = new ()
-            {
-                Properties = firstProperties,
-            };
-            List<TransactionalBatchItemRequestOptions> forwardedOptions = new ();
+            JsonProcessor selected = Enum.Parse<JsonProcessor>(processor);
+            JsonProcessor other = selected == JsonProcessor.Stream ? JsonProcessor.Newtonsoft : JsonProcessor.Stream;
+            List<Stream> ciphertexts = new ();
+            List<TransactionalBatchItemRequestOptions> forwardedWrites = new ();
+            TransactionalBatchRequestOptions forwardedExecution = null;
             EncryptionTransactionalBatch batch = CreateBatch(
-                setupOperation: inner =>
-                {
-                    inner.Setup(b => b.CreateItemStream(
-                            It.IsAny<Stream>(),
-                            It.IsAny<TransactionalBatchItemRequestOptions>()))
-                        .Callback<Stream, TransactionalBatchItemRequestOptions>((_, options) => forwardedOptions.Add(options))
-                        .Returns(inner.Object);
-                    inner.Setup(b => b.ReadItem(
-                            It.IsAny<string>(),
-                            It.IsAny<TransactionalBatchItemRequestOptions>()))
-                        .Callback<string, TransactionalBatchItemRequestOptions>((_, options) => forwardedOptions.Add(options))
-                        .Returns(inner.Object);
-                },
-                resultCount: 2);
-            batch.CreateItemStream(
-                new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"stream\"}")),
-                itemOptions);
-            Dictionary<string, object> secondProperties = new ()
+                setupOperation: inner => inner.Setup(b => b.CreateItemStream(
+                        It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
+                    .Callback<Stream, TransactionalBatchItemRequestOptions>((payload, options) =>
+                    {
+                        ciphertexts.Add(payload);
+                        forwardedWrites.Add(options);
+                    })
+                    .Returns(inner.Object),
+                resultCount: 2,
+                encryptor: TestEncryptorFactory.CreateMde("dekId"),
+                defaultJsonProcessor: useExecutionOverride ? other : selected,
+                resultStreamFactory: index => ciphertexts[index],
+                onExecuteWithOptions: options => forwardedExecution = options);
+            const string selector = "Encryption-Json-Processor";
+            EncryptionTransactionalBatchItemRequestOptions streamOptions = CreateMdeStreamWriteOptions();
+            streamOptions.Properties = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
             {
-                { JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey, "Newtonsoft" },
-                { "custom-property", "second" },
+                [selector] = "Stream",
+                ["custom-write"] = "preserved",
             };
-            itemOptions.Properties = secondProperties;
-            batch.ReadItem("newtonsoft", itemOptions);
-
-            List<Activity> activities = await ExecuteAndCaptureActivitiesAsync(() => batch.ExecuteAsync());
+            EncryptionTransactionalBatchItemRequestOptions defaultWrite = new () { EncryptionOptions = streamOptions.EncryptionOptions };
+            TransactionalBatchRequestOptions executionOptions = new ()
+            {
+                Properties = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [selector] = processor,
+                    ["custom-execution"] = "preserved",
+                },
+            };
+            List<Activity> activities = new ();
+            using ActivityListener listener = CreateActivityListener(activities);
+            batch.CreateItemStream(new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"first\",\"Sensitive\":\"one\"}")), defaultWrite);
+            batch.CreateItemStream(new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"second\",\"Sensitive\":\"two\"}")), streamOptions);
+            using TransactionalBatchResponse response = useExecutionOverride
+                ? await batch.ExecuteAsync(executionOptions)
+                : await batch.ExecuteAsync();
+            Assert.AreEqual(2, response.Count);
+            Type resultType = selected == JsonProcessor.Stream ? typeof(ReadOnlyBufferWriterStream) : typeof(MemoryStream);
+            for (int index = 0; index < response.Count; index++)
+            {
+                Stream content = response[index].ResourceStream;
+                Assert.AreEqual(resultType, content.GetType());
+                using StreamReader reader = new (content, Encoding.UTF8, true, 1024, leaveOpen: true);
+                StringAssert.Contains(await reader.ReadToEndAsync(), index == 0 ? "\"Sensitive\":\"one\"" : "\"Sensitive\":\"two\"");
+            }
 
             CollectionAssert.AreEqual(
                 new[]
                 {
-                    CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream,
-                    CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft,
+                    CosmosDiagnosticsContext.ScopeEncryptModeSelectionPrefix + JsonProcessor.Newtonsoft,
+                    CosmosDiagnosticsContext.ScopeEncryptModeSelectionPrefix + JsonProcessor.Stream,
+                    CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + selected,
+                    CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + selected,
                 },
                 activities.Select(activity => activity.DisplayName)
-                    .Where(name => name.StartsWith(CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix, StringComparison.Ordinal))
+                    .Where(name => name.StartsWith(CosmosDiagnosticsContext.ScopeEncryptModeSelectionPrefix, StringComparison.Ordinal) ||
+                        name.StartsWith(CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix, StringComparison.Ordinal))
                     .ToArray());
-            Assert.AreEqual(2, forwardedOptions.Count);
-            Assert.IsTrue(forwardedOptions.All(options =>
-                !ReferenceEquals(options, itemOptions) &&
-                !options.Properties.Keys.Any(key => string.Equals(key, selector, StringComparison.OrdinalIgnoreCase))));
-            Assert.AreEqual("first", forwardedOptions[0].Properties["custom-property"]);
-            Assert.AreEqual("second", forwardedOptions[1].Properties["custom-property"]);
-            Assert.AreEqual("Stream", firstProperties[selector]);
-            Assert.AreSame(secondProperties, itemOptions.Properties);
-            Assert.AreEqual("Newtonsoft", itemOptions.Properties[JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey]);
-        }
-
-        [TestMethod]
-        public async Task ExecuteAsync_UsesBatchJsonProcessorOverrideAsFallback()
-        {
-            TransactionalBatchRequestOptions forwardedRequestOptions = null;
-            EncryptionTransactionalBatch batch = CreateBatch(
-                setupOperation: inner => inner
-                    .Setup(b => b.ReadItem("id", null))
-                    .Returns(inner.Object),
-                onExecuteWithOptions: options => forwardedRequestOptions = options);
-            batch.ReadItem("id");
-            TransactionalBatchRequestOptions requestOptions = new ()
+            Assert.AreEqual("preserved", forwardedWrites[1].Properties["custom-write"]);
+            Assert.IsFalse(forwardedWrites[1].Properties.Keys.Any(key => string.Equals(key, selector, StringComparison.OrdinalIgnoreCase)));
+            Assert.AreEqual("Stream", streamOptions.Properties[selector]);
+            if (useExecutionOverride)
             {
-                Properties = new Dictionary<string, object>
-                {
-                    { JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey, "Stream" },
-                    { "custom-property", "preserved" },
-                },
-            };
-
-            List<Activity> activities = await ExecuteAndCaptureActivitiesAsync(
-                () => batch.ExecuteAsync(requestOptions));
-
-            Assert.IsTrue(activities.Any(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream));
-            Assert.AreNotSame(requestOptions, forwardedRequestOptions);
-            Assert.AreEqual("preserved", forwardedRequestOptions.Properties["custom-property"]);
-            Assert.IsFalse(forwardedRequestOptions.Properties.ContainsKey(
-                JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey));
-            Assert.AreEqual("Stream", requestOptions.Properties[
-                JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey]);
+                Assert.AreEqual("preserved", forwardedExecution.Properties["custom-execution"]);
+                Assert.IsFalse(forwardedExecution.Properties.Keys.Any(key => string.Equals(key, selector, StringComparison.OrdinalIgnoreCase)));
+                Assert.AreEqual(processor, executionOptions.Properties[selector]);
+            }
         }
 
         [DataTestMethod]
@@ -185,206 +172,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.AreEqual(0L, callerStream.Position);
         }
 
-        [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task ExecuteAsync_ReusedBatchUsesOnlyCurrentExecutionMetadata(bool useRequestOptions)
-        {
-            Mock<TransactionalBatchResponse> firstResponse = CreateResponse();
-            Mock<TransactionalBatchResponse> secondResponse = CreateResponse();
-            Mock<TransactionalBatch> inner = new ();
-            inner.Setup(b => b.ReadItem(
-                    It.IsAny<string>(),
-                    It.IsAny<TransactionalBatchItemRequestOptions>()))
-                .Returns(inner.Object);
-            if (useRequestOptions)
-            {
-                inner.SetupSequence(b => b.ExecuteAsync(
-                        It.IsAny<TransactionalBatchRequestOptions>(),
-                        It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(firstResponse.Object)
-                    .ReturnsAsync(secondResponse.Object);
-            }
-            else
-            {
-                inner.SetupSequence(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(firstResponse.Object)
-                    .ReturnsAsync(secondResponse.Object);
-            }
-
-            EncryptionTransactionalBatch batch = CreateBatch(inner);
-            batch.ReadItem("stream", CreateItemOptions(JsonProcessor.Stream));
-            List<Activity> firstActivities = await ExecuteAndCaptureActivitiesAsync(
-                () => ExecuteAsync(batch, useRequestOptions));
-
-            batch.ReadItem("newtonsoft", CreateItemOptions(JsonProcessor.Newtonsoft));
-            List<Activity> secondActivities = await ExecuteAndCaptureActivitiesAsync(
-                () => ExecuteAsync(batch, useRequestOptions));
-
-            Assert.AreEqual(1, firstActivities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream));
-            Assert.AreEqual(1, secondActivities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft));
-        }
-
-        [TestMethod]
-        public async Task ExecuteAsync_FailureBeforeInnerDelegationRetainsMetadata()
-        {
-            Mock<TransactionalBatchResponse> response = CreateResponse();
-            Mock<TransactionalBatch> inner = new ();
-            inner.Setup(b => b.ReadItem(
-                    "stream",
-                    It.IsAny<TransactionalBatchItemRequestOptions>()))
-                .Returns(inner.Object);
-            inner.Setup(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
-                .ReturnsAsync(response.Object);
-            EncryptionTransactionalBatch batch = CreateBatch(inner);
-            batch.ReadItem("stream", CreateItemOptions(JsonProcessor.Stream));
-            TransactionalBatchRequestOptions requestOptions = new ()
-            {
-                Properties = new ThrowingReadOnlyDictionary(
-                    JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey,
-                    JsonProcessor.Newtonsoft),
-            };
-
-            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
-                () => batch.ExecuteAsync(requestOptions));
-
-            Assert.AreEqual("Enumeration failed.", exception.Message);
-            inner.Verify(
-                b => b.ExecuteAsync(
-                    It.IsAny<TransactionalBatchRequestOptions>(),
-                    It.IsAny<CancellationToken>()),
-                Times.Never());
-            List<Activity> activities = await ExecuteAndCaptureActivitiesAsync(() => batch.ExecuteAsync());
-            Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream));
-        }
-
-        [TestMethod]
-        public async Task ExecuteAsync_CancellationAfterDelegationConsumesMetadata()
-        {
-            Mock<TransactionalBatchResponse> response = CreateResponse();
-            Mock<TransactionalBatch> inner = new ();
-            inner.Setup(b => b.ReadItem(
-                    It.IsAny<string>(),
-                    It.IsAny<TransactionalBatchItemRequestOptions>()))
-                .Returns(inner.Object);
-            inner.SetupSequence(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
-                .Returns(Task.FromCanceled<TransactionalBatchResponse>(new CancellationToken(canceled: true)))
-                .ReturnsAsync(response.Object);
-            EncryptionTransactionalBatch batch = CreateBatch(inner);
-            batch.ReadItem("cancelled", CreateItemOptions(JsonProcessor.Stream));
-
-            await Assert.ThrowsExceptionAsync<TaskCanceledException>(() => batch.ExecuteAsync());
-
-            batch.ReadItem("next", CreateItemOptions(JsonProcessor.Newtonsoft));
-            List<Activity> activities = await ExecuteAndCaptureActivitiesAsync(() => batch.ExecuteAsync());
-            Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft));
-        }
-
-        [TestMethod]
-        public async Task ExecuteAsync_ThrownExceptionAfterDelegationConsumesMetadata()
-        {
-            Mock<TransactionalBatchResponse> response = CreateResponse();
-            Mock<TransactionalBatch> inner = new ();
-            inner.Setup(b => b.ReadItem(
-                    It.IsAny<string>(),
-                    It.IsAny<TransactionalBatchItemRequestOptions>()))
-                .Returns(inner.Object);
-            inner.SetupSequence(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
-                .Throws(new InvalidOperationException("Inner execution failed."))
-                .ReturnsAsync(response.Object);
-            EncryptionTransactionalBatch batch = CreateBatch(inner);
-            batch.ReadItem("failed", CreateItemOptions(JsonProcessor.Stream));
-
-            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
-                () => batch.ExecuteAsync());
-
-            Assert.AreEqual("Inner execution failed.", exception.Message);
-            batch.ReadItem("next", CreateItemOptions(JsonProcessor.Newtonsoft));
-            List<Activity> activities = await ExecuteAndCaptureActivitiesAsync(() => batch.ExecuteAsync());
-            Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft));
-        }
-
-        [TestMethod]
-        public async Task ExecuteAsync_FailedServiceResponseConsumesMetadata()
-        {
-            Mock<TransactionalBatchResponse> failedResponse = CreateResponse(isSuccessStatusCode: false);
-            Mock<TransactionalBatchResponse> successfulResponse = CreateResponse();
-            Mock<TransactionalBatch> inner = new ();
-            inner.Setup(b => b.ReadItem(
-                    It.IsAny<string>(),
-                    It.IsAny<TransactionalBatchItemRequestOptions>()))
-                .Returns(inner.Object);
-            inner.SetupSequence(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
-                .ReturnsAsync(failedResponse.Object)
-                .ReturnsAsync(successfulResponse.Object);
-            EncryptionTransactionalBatch batch = CreateBatch(inner);
-            batch.ReadItem("failed", CreateItemOptions(JsonProcessor.Stream));
-
-            using (TransactionalBatchResponse response = await batch.ExecuteAsync())
-            {
-                Assert.IsFalse(response.IsSuccessStatusCode);
-            }
-
-            batch.ReadItem("next", CreateItemOptions(JsonProcessor.Newtonsoft));
-            List<Activity> activities = await ExecuteAndCaptureActivitiesAsync(() => batch.ExecuteAsync());
-            Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft));
-        }
-
-        [TestMethod]
-        public async Task ExecuteAsync_OverlappingAdditionBelongsToNextExecution()
-        {
-            Mock<TransactionalBatchResponse> firstResponse = CreateResponse();
-            Mock<TransactionalBatchResponse> secondResponse = CreateResponse();
-            TaskCompletionSource<TransactionalBatchResponse> firstExecution = new (
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            TaskCompletionSource<bool> delegated = new (
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            int executionCount = 0;
-            Mock<TransactionalBatch> inner = new ();
-            inner.Setup(b => b.ReadItem(
-                    It.IsAny<string>(),
-                    It.IsAny<TransactionalBatchItemRequestOptions>()))
-                .Returns(inner.Object);
-            inner.Setup(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
-                .Returns(() =>
-                {
-                    if (Interlocked.Increment(ref executionCount) == 1)
-                    {
-                        delegated.SetResult(true);
-                        return firstExecution.Task;
-                    }
-
-                    return Task.FromResult(secondResponse.Object);
-                });
-            EncryptionTransactionalBatch batch = CreateBatch(inner);
-            List<Activity> activities = new ();
-            using ActivityListener listener = CreateActivityListener(activities);
-
-            batch.ReadItem("first", CreateItemOptions(JsonProcessor.Stream));
-            Task<TransactionalBatchResponse> firstTask = batch.ExecuteAsync();
-            await delegated.Task;
-            batch.ReadItem("second", CreateItemOptions(JsonProcessor.Newtonsoft));
-            firstExecution.SetResult(firstResponse.Object);
-            using (await firstTask)
-            {
-            }
-
-            using (await batch.ExecuteAsync())
-            {
-            }
-
-            Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream));
-            Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft));
-        }
-
         [TestMethod]
         public void CreateItemStream_Unencrypted_PreservesCallerStreamAndSanitizesCopiedOptions()
         {
@@ -427,7 +214,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         [DataRow("Create")]
         [DataRow("Replace")]
         [DataRow("Upsert")]
-        public async Task EncryptedWrite_ContainerStreamDefault_UsesNewtonsoftForWriteAndResponse(string operation)
+        public async Task EncryptedWrite_ContainerStreamDefault_UsesNewtonsoftForWriteAndStreamForResponse(string operation)
         {
             Encryptor encryptor = TestEncryptorFactory.CreateMde("dekId");
             Stream encryptedPayload = null;
@@ -490,11 +277,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.AreEqual(1, activities.Count(activity =>
                 activity.DisplayName == CosmosDiagnosticsContext.ScopeEncryptModeSelectionPrefix + JsonProcessor.Newtonsoft));
             Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft));
+                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream));
         }
 
         [TestMethod]
-        public async Task EncryptedWrite_ExplicitStream_UsesStreamForWriteAndResponse()
+        public async Task EncryptedWrite_ExplicitStream_UsesStreamOnlyForWrite()
         {
             Encryptor encryptor = TestEncryptorFactory.CreateMde("dekId");
             Stream encryptedPayload = null;
@@ -537,7 +324,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.AreEqual(1, activities.Count(activity =>
                 activity.DisplayName == CosmosDiagnosticsContext.ScopeEncryptModeSelectionPrefix + JsonProcessor.Stream));
             Assert.AreEqual(1, activities.Count(activity =>
-                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream));
+                activity.DisplayName == CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft));
             Assert.AreEqual("preserved", forwardedRequestOptions.Properties["custom-property"]);
             Assert.IsFalse(forwardedRequestOptions.Properties.ContainsKey(
                 JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey));
@@ -591,7 +378,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
 #if NET8_0_OR_GREATER
         [TestMethod]
-        public async Task ReadItem_StreamSelection_DecryptsLegacyCiphertext()
+        public async Task ExecuteAsync_StreamSelection_DecryptsLegacyCiphertext()
         {
             const string dekId = "dekId";
             Mock<Encryptor> legacyEncryptor = TestEncryptorFactory.CreateLegacy(dekId);
@@ -608,17 +395,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                     .Returns(inner.Object),
                 encryptor: legacyEncryptor.Object,
                 resultStreamFactory: _ => encryptedContent);
-            batch.ReadItem(
-                expected.Id,
-                new TransactionalBatchItemRequestOptions
-                {
-                    Properties = new Dictionary<string, object>
-                    {
-                        { JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey, "Stream" },
-                    },
-                });
+            batch.ReadItem(expected.Id);
 
-            using TransactionalBatchResponse response = await batch.ExecuteAsync();
+            using TransactionalBatchResponse response = await batch.ExecuteAsync(
+                new TransactionalBatchRequestOptions { Properties = CreateItemOptions(JsonProcessor.Stream).Properties });
 
             TestCommon.TestDoc actual = TestCommon.FromStream<TestCommon.TestDoc>(
                 response[0].ResourceStream);
@@ -866,48 +646,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [DataTestMethod]
-        [DataRow(0, 0)]
-        [DataRow(2, 2)]
-        [DataRow(0, 1)]
-        [DataRow(2, 1)]
-        public async Task ExecuteAsync_WhenResultCountDoesNotMatchOperations_DisposesInnerResponse(
-            int resultCount,
-            int declaredCount)
-        {
-            int innerDisposeCount = 0;
-            Mock<TransactionalBatchResponse> mismatchedResponse = CreateResponse(
-                resultCount: resultCount,
-                setupResponse: response =>
-                {
-                    response.SetupGet(r => r.Count).Returns(declaredCount);
-                    response.Protected()
-                        .Setup("Dispose", ItExpr.IsAny<bool>())
-                        .Callback(() => innerDisposeCount++);
-                });
-            Mock<TransactionalBatchResponse> successfulResponse = CreateResponse();
-            Mock<TransactionalBatch> inner = new ();
-            inner.Setup(b => b.ReadItem(
-                    It.IsAny<string>(),
-                    It.IsAny<TransactionalBatchItemRequestOptions>()))
-                .Returns(inner.Object);
-            inner.SetupSequence(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
-                .ReturnsAsync(mismatchedResponse.Object)
-                .ReturnsAsync(successfulResponse.Object);
-            EncryptionTransactionalBatch batch = CreateBatch(inner);
-            batch.ReadItem("id");
-
-            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
-                () => batch.ExecuteAsync());
-
-            StringAssert.Contains(exception.Message, $"{resultCount} operation results for 1 operations");
-            Assert.AreEqual(1, innerDisposeCount);
-
-            batch.ReadItem("next");
-            using TransactionalBatchResponse response = await batch.ExecuteAsync();
-            Assert.AreEqual(1, response.Count);
-        }
-
-        [DataTestMethod]
         [DataRow("Newtonsoft")]
 #if NET8_0_OR_GREATER
         [DataRow("Stream")]
@@ -955,7 +693,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             }
 
             IOException failure = await Assert.ThrowsExceptionAsync<IOException>(() => batch.DecryptTransactionalBatchResponseAsync(
-                innerResponse.Object, selected, new JsonProcessor?[2], new CosmosDiagnosticsContext(), CancellationToken.None, DecryptResult));
+                innerResponse.Object, selected, new CosmosDiagnosticsContext(), CancellationToken.None, DecryptResult));
 
             Assert.AreSame(originalFailure, failure);
             Assert.AreEqual(1, disposeCount);
@@ -1155,15 +893,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 #endif
 
-        private static Task<TransactionalBatchResponse> ExecuteAsync(
-            EncryptionTransactionalBatch batch,
-            bool useRequestOptions)
-        {
-            return useRequestOptions
-                ? batch.ExecuteAsync(new TransactionalBatchRequestOptions())
-                : batch.ExecuteAsync();
-        }
-
         private static EncryptionOptions CreateLegacyEncryptionOptions(string dekId)
         {
 #pragma warning disable CS0618
@@ -1254,43 +983,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             };
             ActivitySource.AddActivityListener(listener);
             return listener;
-        }
-
-        private sealed class ThrowingReadOnlyDictionary : IReadOnlyDictionary<string, object>
-        {
-            private readonly string key;
-            private readonly object value;
-
-            public ThrowingReadOnlyDictionary(string key, object value)
-            {
-                this.key = key;
-                this.value = value;
-            }
-
-            public object this[string key] => key == this.key
-                ? this.value
-                : throw new KeyNotFoundException();
-
-            public IEnumerable<string> Keys => new[] { this.key };
-
-            public IEnumerable<object> Values => new[] { this.value };
-
-            public int Count => 1;
-
-            public bool ContainsKey(string key) => key == this.key;
-
-            public IEnumerator<KeyValuePair<string, object>> GetEnumerator()
-            {
-                throw new InvalidOperationException("Enumeration failed.");
-            }
-
-            public bool TryGetValue(string key, out object value)
-            {
-                value = key == this.key ? this.value : null;
-                return key == this.key;
-            }
-
-            IEnumerator IEnumerable.GetEnumerator() => this.GetEnumerator();
         }
 
         private sealed class NonSeekableInputStream : MemoryStream

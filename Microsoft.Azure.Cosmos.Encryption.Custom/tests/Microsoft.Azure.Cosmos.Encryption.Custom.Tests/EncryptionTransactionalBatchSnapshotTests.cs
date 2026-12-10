@@ -6,7 +6,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 {
     using System;
     using System.Collections.Generic;
-    using System.Diagnostics;
     using System.IO;
     using System.Linq;
     using System.Net;
@@ -30,22 +29,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         public async Task ExecuteAsync_DeferredSdkCaptureKeepsAdditionInNextExecution(bool useRequestOptions)
         {
             DeferredBatchFactory factory = new ();
-            List<string> processors = new ();
-            using ActivityListener listener = new ()
-            {
-                ShouldListenTo = source => source.Name == "Microsoft.Azure.Cosmos.Encryption.Custom",
-                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-                ActivityStarted = activity =>
-                {
-                    if (activity.DisplayName.StartsWith(CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix, StringComparison.Ordinal))
-                    {
-                        processors.Add(activity.DisplayName);
-                    }
-                },
-            };
-            ActivitySource.AddActivityListener(listener);
             TransactionalBatch batch = CreateBatch(factory.Create);
-            batch.ReadItem("A", CreateFirstItemOptions());
+            batch.ReadItem("A");
             SynchronizationContext originalContext = SynchronizationContext.Current;
             Task<TransactionalBatchResponse> firstTask;
             try
@@ -75,7 +60,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 firstFailure = exception;
             }
 
-            // Exercise reuse even if the first response failed validation: B must not have been consumed.
+            // Exercise reuse even if the first execution failed: B must not have been consumed.
             try
             {
                 secondIds = await ReadIdsAsync(ExecuteAsync(batch, useRequestOptions));
@@ -95,17 +80,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.AreEqual(2, factory.Captures.Count);
             CollectionAssert.AreEqual(firstIds, factory.Captures[0]);
             CollectionAssert.AreEqual(secondIds, factory.Captures[1]);
-            CollectionAssert.AreEqual(
-                new[]
-                {
-#if NET8_0_OR_GREATER
-                    CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream,
-#else
-                    CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft,
-#endif
-                    CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Newtonsoft,
-                },
-                processors);
         }
 
         [DataTestMethod]
@@ -129,7 +103,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
                 return factory.Create();
             });
-            batch.ReadItem("A", CreateFirstItemOptions());
+            batch.ReadItem("A");
 
             InvalidOperationException failure = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
                 () => ExecuteAsync(batch, useRequestOptions));
@@ -166,7 +140,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             DeferredBatchFactory factory = new ();
             factory.AllowCapture.SetResult(true);
             TransactionalBatch batch = CreateBatch(factory.Create);
-            batch.ReadItem("A", CreateFirstItemOptions());
+            batch.ReadItem("A");
             switch (failureMode)
             {
                 case "Cancel":
@@ -219,24 +193,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             container.Setup(c => c.CreateTransactionalBatch(partitionKey)).Returns(createBatch);
             EncryptionContainer encryptionContainer = new (container.Object, Mock.Of<Encryptor>());
             return encryptionContainer.CreateTransactionalBatch(partitionKey);
-        }
-
-        private static TransactionalBatchItemRequestOptions CreateFirstItemOptions()
-        {
-            return new TransactionalBatchItemRequestOptions
-            {
-                Properties = new Dictionary<string, object>
-                {
-                    {
-                        JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey,
-#if NET8_0_OR_GREATER
-                        JsonProcessor.Stream
-#else
-                        JsonProcessor.Newtonsoft
-#endif
-                    },
-                },
-            };
         }
 
         private static Task<TransactionalBatchResponse> ExecuteAsync(

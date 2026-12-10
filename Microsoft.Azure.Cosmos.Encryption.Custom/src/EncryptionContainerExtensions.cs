@@ -44,7 +44,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// </para>
         /// <para>
         /// <strong>Per-call opt-in.</strong> This method sets the streaming processor as the default for reads,
-        /// feeds, and batch results whose processor was not selected by the operation or batch options.
+        /// feeds, and batch results whose processor was not selected by the batch execution options.
         /// To opt in (or out) on an individual feed call instead, set the encryption JSON-processor override on that
         /// call's <see cref="RequestOptions.Properties"/> bag using the key <c>"encryption-json-processor"</c> with the
         /// string value <c>"Stream"</c> (to use streaming) or <c>"Newtonsoft"</c> (to force the default Newtonsoft path):
@@ -63,10 +63,12 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// </para>
         /// <para>
         /// Encrypted batch writes still use Newtonsoft by default, even when streaming is enabled on the
-        /// container. To use streaming for an encrypted batch write and its result, set the
+        /// container. To use streaming for an encrypted batch write, set the
         /// <see cref="RequestOptions.Properties"/> bag on that operation's
         /// <see cref="EncryptionTransactionalBatchItemRequestOptions"/> to include
-        /// <c>["encryption-json-processor"] = "Stream"</c>.
+        /// <c>["encryption-json-processor"] = "Stream"</c>. That setting only affects the write.
+        /// To select a processor for all results from one execution, set the same key on the
+        /// <see cref="TransactionalBatchRequestOptions"/> passed to <c>ExecuteAsync</c>.
         /// </para>
         /// <para>
         /// <strong>Disposal contract for <c>FeedResponse&lt;DecryptableItem&gt;</c>.</strong> The <c>FeedResponse&lt;T&gt;</c>
