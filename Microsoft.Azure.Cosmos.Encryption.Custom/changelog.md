@@ -48,9 +48,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [#5428](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/5428) `RemoveAsync` now forwards the caller's `CancellationToken` to `IDistributedCache.RemoveAsync`.
 - [#5428](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/5428) Adds `ConfigureAwait(false)` on all asynchronous awaits inside `DekCache` to reduce sync-context-capture deadlock risk for callers that bridge sync-over-async.
 
-#### Breaking changes
-- [#4740](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/4740) Custom `DataEncryptionKey` subclasses must implement the new abstract buffer/offset-based `EncryptData` and `DecryptData`, `GetEncryptByteCount`, and `GetDecryptByteCount`. The built-in key provider is unaffected.
-
 #### Updates
 - [#4753](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/4753), [#5418](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/5418) Updates `Microsoft.Data.Encryption.Cryptography` to `2.0.0-pre015` — a major bump from the `0.2.0-pre` referenced by `1.0.0-preview07` — and moves the internal MDE crypto calls to their async equivalents; `System.Threading.Tasks.Extensions` moves to `4.6.3`. Consumers that reference MDE directly should align to the 2.0 line to avoid a version conflict.
 - [#4819](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/4819) Removes the direct `Azure.Core` package reference; it is still supplied transitively via `Azure.Identity`.
