@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- [6275](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6275) Change feed: Sets `HasMoreResults` to false when iterator initialization returns a malformed-continuation-token error, preventing repeated reads of the same terminal failure.
+
 #### Other Changes
 
 ### <a name="3.66.0-preview.0"/> [3.66.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.0) - 2026-12-07
@@ -38,7 +40,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
-- [6275](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6275) Change feed: Sets `HasMoreResults` to false when iterator initialization returns a malformed-continuation-token error, preventing repeated reads of the same terminal failure.
 - [6239](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6239) Query: Gateway query planning no longer makes redundant requests for partition key ranges or container metadata when per-partition automatic failover or the partition-level circuit breaker is enabled. This applies to queries with or without a partition key.
 - [6230](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6230) Direct mode: When refreshing replica addresses still finds no primary for a write, the SDK stops retrying in that region. It can then retry in another eligible write region or return HTTP 503 with substatus 21015 (primary not found).
 - [6271](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6271) Query: Reduces unnecessary request charges for hierarchical partition-key queries and Gateway V2 queries by avoiding redundant effective partition-key filtering. Partial-key queries retain a full-prefix range fallback for compatibility with backends that do not yet honor partial-key headers, while preserving physical routing, explicit feed ranges, and continuation boundaries.
