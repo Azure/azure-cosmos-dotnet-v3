@@ -390,35 +390,10 @@ namespace CompatMatrix
                 throw new CompatibilityOracleException("Decrypted JSON identity fields did not match the expected document.");
             }
 
-            string expectedLong = EncryptedLongValue.ToString(CultureInfo.InvariantCulture);
-            if (!document.TryGetProperty("EncLong", out JsonElement longValue) ||
-                longValue.ValueKind != JsonValueKind.Number ||
-                !string.Equals(longValue.GetRawText(), expectedLong, StringComparison.Ordinal))
-            {
-                throw new CompatibilityOracleException(
-                    $"Decrypted EncLong did not preserve its exact JSON integer representation: {GetRawTextOrMissing(longValue)}");
-            }
-
-            if (!document.TryGetProperty("EncIntegralDouble", out JsonElement integralDouble) ||
-                integralDouble.ValueKind != JsonValueKind.Number ||
-                !string.Equals(integralDouble.GetRawText(), "5.0", StringComparison.Ordinal))
-            {
-                throw new CompatibilityOracleException(
-                    $"Decrypted EncIntegralDouble did not preserve its exact JSON double representation: {GetRawTextOrMissing(integralDouble)}");
-            }
-
-            if (!document.TryGetProperty("EncNormalDouble", out JsonElement normalDouble) ||
-                normalDouble.ValueKind != JsonValueKind.Number ||
-                !string.Equals(normalDouble.GetRawText(), "1234.5", StringComparison.Ordinal))
-            {
-                throw new CompatibilityOracleException(
-                    $"Decrypted EncNormalDouble did not preserve its exact JSON double representation: {GetRawTextOrMissing(normalDouble)}");
-            }
-        }
-
-        private static string GetRawTextOrMissing(JsonElement value)
-        {
-            return value.ValueKind == JsonValueKind.Undefined ? "<missing>" : value.GetRawText();
+            Doc expected = BuildDocument(documentId);
+            expected.PK = partitionKey.GetString();
+            using JsonDocument expectedPayload = JsonDocument.Parse(JsonConvert.SerializeObject(expected));
+            CompatibilityMatrixStreamReadOracle.Validate(document, expectedPayload.RootElement);
         }
 
         private static async Task<JObject> ReadRawAsync(Container plain, string documentId)
