@@ -726,11 +726,20 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                     double adjustedScore = component.SortOrder == SortOrder.Ascending ? -componentScore : componentScore;
                     score += component.Weight * adjustedScore;
 
-                    // Reject non-finite products or partial sums
-                    if (double.IsNaN(score) || double.IsInfinity(score))
+                    // Disallow NaN, but saturate infinities so overflow does not fail valid queries.
+                    if (double.IsNaN(score))
                     {
                         return TryCatch.FromException(
-                            new InternalServerErrorException("CombinedScore weighted products and partial sums must be representable as finite doubles."));
+                            new InternalServerErrorException("CombinedScore does not allow NaN values."));
+                    }
+
+                    if (double.IsPositiveInfinity(score))
+                    {
+                        score = double.MaxValue;
+                    }
+                    else if (double.IsNegativeInfinity(score))
+                    {
+                        score = double.MinValue;
                     }
                 }
 
