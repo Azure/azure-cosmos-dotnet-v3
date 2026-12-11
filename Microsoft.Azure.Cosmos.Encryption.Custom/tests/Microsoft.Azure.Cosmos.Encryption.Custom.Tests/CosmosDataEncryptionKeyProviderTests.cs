@@ -148,7 +148,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         {
             TestEncryptionKeyStoreProvider keyStoreProvider = new();
 
-            CosmosDataEncryptionKeyProvider provider = new(keyStoreProvider);
+            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(keyStoreProvider);
 
             Assert.AreSame(keyStoreProvider, provider.EncryptionKeyStoreProvider);
             Assert.IsNotNull(provider.DekCache);
@@ -166,7 +166,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 DataEncryptionKeyCacheTimeToLive = ttl
             };
 
-            CosmosDataEncryptionKeyProvider provider = new(keyStoreProvider);
+            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(keyStoreProvider);
 
             Assert.AreSame(keyStoreProvider, provider.EncryptionKeyStoreProvider);
             Assert.AreEqual(ttl, provider.PdekCacheTimeToLive);
@@ -182,7 +182,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 DataEncryptionKeyCacheTimeToLive = TimeSpan.Zero
             };
 
-            CosmosDataEncryptionKeyProvider provider = new(keyStoreProvider);
+            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(keyStoreProvider);
 
             Assert.AreEqual(TimeSpan.Zero, provider.PdekCacheTimeToLive);
         }
@@ -197,14 +197,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 DataEncryptionKeyCacheTimeToLive = null
             };
 
-            CosmosDataEncryptionKeyProvider provider = new(keyStoreProvider);
+            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(keyStoreProvider);
 
             Assert.IsFalse(provider.PdekCacheTimeToLive.HasValue);
         }
 
         private static CosmosDataEncryptionKeyProvider CreateProvider()
         {
-            return new CosmosDataEncryptionKeyProvider(new TestEncryptionKeyStoreProvider());
+            return CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
         }
     }
 }

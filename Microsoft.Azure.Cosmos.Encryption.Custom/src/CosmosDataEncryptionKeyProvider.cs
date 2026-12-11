@@ -15,7 +15,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
     ///  - Partition key path must be <c>/id</c> (DEK <c>id</c> used as partition key).
     ///  - Use a dedicated container to isolate access control and throughput.
     ///  - Disable TTL to avoid accidental key deletion.
-    /// Usage pattern: construct <see cref="CosmosDataEncryptionKeyProvider"/>, call <see cref="InitializeAsync(Database,string,CancellationToken)"/> or <see cref="Initialize(Container)"/> once at startup, then use <see cref="DataEncryptionKeyContainer"/> for DEK operations.
+    /// Usage pattern: use <see cref="Create(EncryptionKeyStoreProvider, DekCacheOptions)"/> or, during legacy migration,
+    /// <see cref="Create(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider, DekCacheOptions)"/> to configure the provider.
+    /// Call <see cref="InitializeAsync(Database,string,CancellationToken)"/> or <see cref="Initialize(Container)"/> once at startup,
+    /// then use <see cref="DataEncryptionKeyContainer"/> for DEK operations.
     /// Concurrency: initialization is single-assignment (uses <see cref="System.Threading.Interlocked"/>) so concurrent calls after success throw <see cref="InvalidOperationException"/>. Fetch/create operations are safe concurrently.
     /// Resilience: if the container is deleted or unavailable after initialization, operations surface the underlying exception (for example NotFound). Automatic re-creation is not attempted.
     /// See https://aka.ms/CosmosClientEncryption for more information on client-side encryption support in Azure Cosmos DB.
@@ -69,7 +72,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// </summary>
         /// <param name="encryptionKeyWrapProvider">A provider that will be used to wrap (encrypt) and unwrap (decrypt) data encryption keys for envelope based encryption</param>
         /// <param name="dekPropertiesTimeToLive">Time to live for DEK properties before having to refresh.</param>
-        [Obsolete("EncryptionKeyWrapProvider is obsolete; migrate to CosmosDataEncryptionKeyProvider(EncryptionKeyStoreProvider, DekCacheOptions). To keep both providers during migration, use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider, DekCacheOptions).")]
+        [Obsolete("EncryptionKeyWrapProvider is obsolete. Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider), or the overload that takes both providers during migration. To preserve a custom TTL, use an overload that accepts DekCacheOptions and set DekPropertiesTimeToLive.")]
         public CosmosDataEncryptionKeyProvider(
             EncryptionKeyWrapProvider encryptionKeyWrapProvider,
             TimeSpan? dekPropertiesTimeToLive = null)
@@ -84,6 +87,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// </summary>
         /// <param name="encryptionKeyStoreProvider"> MDE EncryptionKeyStoreProvider for Wrapping/UnWrapping services. </param>
         /// <param name="dekPropertiesTimeToLive">Time to live for DEK properties before having to refresh.</param>
+        [Obsolete("Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider). To preserve a custom TTL, use the overload that accepts DekCacheOptions and set DekPropertiesTimeToLive.")]
         public CosmosDataEncryptionKeyProvider(
             EncryptionKeyStoreProvider encryptionKeyStoreProvider,
             TimeSpan? dekPropertiesTimeToLive = null)
@@ -92,25 +96,36 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         }
 
         /// <summary>
-        /// Initializes a new instance of the <see cref="CosmosDataEncryptionKeyProvider"/> class with optional distributed cache support via a <see cref="DekCacheOptions"/> bag.
+        /// Creates a new <see cref="CosmosDataEncryptionKeyProvider"/> with the SDK's default cache settings.
         /// </summary>
-        /// <param name="encryptionKeyStoreProvider">MDE <see cref="EncryptionKeyStoreProvider"/> for wrapping / unwrapping services.</param>
-        /// <param name="dekCacheOptions">Optional cache configuration; pass <see langword="null"/> to use defaults equivalent to the no-distributed-cache constructor.</param>
+        /// <param name="encryptionKeyStoreProvider">The <see cref="EncryptionKeyStoreProvider"/> used to wrap and unwrap data encryption keys.</param>
+        /// <returns>A provider that must still be initialized with a data encryption key container before use.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="encryptionKeyStoreProvider"/> is <see langword="null"/>.</exception>
+        public static CosmosDataEncryptionKeyProvider Create(EncryptionKeyStoreProvider encryptionKeyStoreProvider)
+        {
+            return Create(encryptionKeyStoreProvider, new DekCacheOptions());
+        }
+
+        /// <summary>
+        /// Creates a new <see cref="CosmosDataEncryptionKeyProvider"/> with explicit cache settings.
+        /// </summary>
+        /// <param name="encryptionKeyStoreProvider">The <see cref="EncryptionKeyStoreProvider"/> used to wrap and unwrap data encryption keys.</param>
+        /// <param name="dekCacheOptions">Data encryption key properties lifetime, refresh, and distributed cache settings. Pass <c>new DekCacheOptions()</c> for SDK defaults.</param>
+        /// <returns>A provider that must still be initialized with a data encryption key container before use.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="encryptionKeyStoreProvider"/> or <paramref name="dekCacheOptions"/> is <see langword="null"/>.</exception>
         /// <remarks>
         /// When supplying <see cref="DekCacheOptions.DistributedCache"/>, ensure the cache infrastructure
         /// is configured with encryption in transit (TLS) and encryption at rest. The cache stores
         /// wrapped (encrypted) DEK properties including key metadata. Raw DEK material is never written
         /// to the distributed cache.
         /// </remarks>
-        public CosmosDataEncryptionKeyProvider(
+        public static CosmosDataEncryptionKeyProvider Create(
             EncryptionKeyStoreProvider encryptionKeyStoreProvider,
             DekCacheOptions dekCacheOptions)
         {
-            this.EncryptionKeyStoreProvider = encryptionKeyStoreProvider ?? throw new ArgumentNullException(nameof(encryptionKeyStoreProvider));
-            this.MdeKeyWrapProvider = new MdeKeyWrapProvider(encryptionKeyStoreProvider);
-            this.dataEncryptionKeyContainerCore = new DataEncryptionKeyContainerCore(this);
-            this.DekCache = NewDekCache(dekCacheOptions);
-            this.InitializeProtectedDataEncryptionKeyTimeToLive();
+            return new CosmosDataEncryptionKeyProvider(
+                encryptionKeyStoreProvider,
+                dekCacheOptions ?? throw new ArgumentNullException(nameof(dekCacheOptions)));
         }
 
         /// <summary>
@@ -119,7 +134,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// <param name="encryptionKeyWrapProvider">A provider that will be used to wrap (encrypt) and unwrap (decrypt) data encryption keys for envelope based encryption</param>
         /// <param name="encryptionKeyStoreProvider"> MDE EncryptionKeyStoreProvider for Wrapping/UnWrapping services. </param>
         /// <param name="dekPropertiesTimeToLive">Time to live for DEK properties before having to refresh.</param>
-        [Obsolete("Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider, DekCacheOptions) - pass null for DekCacheOptions to preserve current behavior, or supply DekCacheOptions to enable distributed-cache support.")]
+        [Obsolete("Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider). To preserve a custom TTL, use the overload that accepts DekCacheOptions and set DekPropertiesTimeToLive.")]
         public CosmosDataEncryptionKeyProvider(
             EncryptionKeyWrapProvider encryptionKeyWrapProvider,
             EncryptionKeyStoreProvider encryptionKeyStoreProvider,
@@ -133,19 +148,35 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         }
 
         /// <summary>
+        /// Creates a new <see cref="CosmosDataEncryptionKeyProvider"/> with the SDK's default cache settings
+        /// and support for both the legacy and MDE algorithms during migration.
+        /// </summary>
+        /// <param name="encryptionKeyWrapProvider">Legacy wrap provider; only used for documents written with the legacy algorithm.</param>
+        /// <param name="encryptionKeyStoreProvider">MDE <see cref="EncryptionKeyStoreProvider"/> for wrapping and unwrapping.</param>
+        /// <returns>A provider that must still be initialized with a data encryption key container before use.</returns>
+        /// <exception cref="ArgumentNullException">Either provider is <see langword="null"/>.</exception>
+#pragma warning disable CS0618 // EncryptionKeyWrapProvider is obsolete; surfaced here for legacy migration.
+        public static CosmosDataEncryptionKeyProvider Create(
+            EncryptionKeyWrapProvider encryptionKeyWrapProvider,
+            EncryptionKeyStoreProvider encryptionKeyStoreProvider)
+#pragma warning restore CS0618
+        {
+            return Create(encryptionKeyWrapProvider, encryptionKeyStoreProvider, new DekCacheOptions());
+        }
+
+        /// <summary>
         /// Creates a new <see cref="CosmosDataEncryptionKeyProvider"/> that supports both an
         /// <see cref="EncryptionKeyWrapProvider"/> (legacy algorithm path) and an
         /// <see cref="EncryptionKeyStoreProvider"/> (MDE path), with optional distributed-cache
-        /// support via <see cref="DekCacheOptions"/>. Use this factory for hybrid callers
-        /// (e.g. consumers that still need the legacy algorithm during migration) that want
-        /// the distributed-cache feature; constructor overloading with the obsolete dual-provider
-        /// ctor is intentionally avoided to prevent <c>null</c>-literal overload ambiguity.
+        /// support via <see cref="DekCacheOptions"/>. Use this overload when you still need
+        /// the legacy algorithm during migration.
         /// </summary>
         /// <param name="encryptionKeyWrapProvider">Legacy wrap provider; only used for documents written with the legacy algorithm.</param>
         /// <param name="encryptionKeyStoreProvider">MDE <see cref="EncryptionKeyStoreProvider"/> for wrapping / unwrapping.</param>
-        /// <param name="dekCacheOptions">Optional cache configuration; pass <see langword="null"/> to use defaults.</param>
-        /// <returns>A fully-initialized <see cref="CosmosDataEncryptionKeyProvider"/>.</returns>
-#pragma warning disable CS0618 // EncryptionKeyWrapProvider is obsolete; surfaced here only for hybrid back-compat callers (e.g. ALE).
+        /// <param name="dekCacheOptions">Data encryption key properties lifetime, refresh, and distributed cache settings. Pass <c>new DekCacheOptions()</c> for SDK defaults.</param>
+        /// <returns>A provider that must still be initialized with a data encryption key container before use.</returns>
+        /// <exception cref="ArgumentNullException">Either provider or <paramref name="dekCacheOptions"/> is <see langword="null"/>.</exception>
+#pragma warning disable CS0618 // EncryptionKeyWrapProvider is obsolete; surfaced here for legacy migration.
         public static CosmosDataEncryptionKeyProvider Create(
             EncryptionKeyWrapProvider encryptionKeyWrapProvider,
             EncryptionKeyStoreProvider encryptionKeyStoreProvider,
@@ -162,7 +193,22 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 throw new ArgumentNullException(nameof(encryptionKeyStoreProvider));
             }
 
-            return new CosmosDataEncryptionKeyProvider(encryptionKeyWrapProvider, encryptionKeyStoreProvider, dekCacheOptions, useFactoryGuard: true);
+            return new CosmosDataEncryptionKeyProvider(
+                encryptionKeyWrapProvider,
+                encryptionKeyStoreProvider,
+                dekCacheOptions ?? throw new ArgumentNullException(nameof(dekCacheOptions)),
+                useFactoryGuard: true);
+        }
+
+        private CosmosDataEncryptionKeyProvider(
+            EncryptionKeyStoreProvider encryptionKeyStoreProvider,
+            DekCacheOptions dekCacheOptions)
+        {
+            this.EncryptionKeyStoreProvider = encryptionKeyStoreProvider ?? throw new ArgumentNullException(nameof(encryptionKeyStoreProvider));
+            this.MdeKeyWrapProvider = new MdeKeyWrapProvider(encryptionKeyStoreProvider);
+            this.dataEncryptionKeyContainerCore = new DataEncryptionKeyContainerCore(this);
+            this.DekCache = NewDekCache(dekCacheOptions);
+            this.InitializeProtectedDataEncryptionKeyTimeToLive();
         }
 
         /// <summary>
@@ -170,7 +216,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// <see cref="EncryptionKeyWrapProvider"/> (legacy algorithm path) and an
         /// <see cref="EncryptionKeyStoreProvider"/> (MDE path), plus optional distributed-cache support via
         /// <see cref="DekCacheOptions"/>. Private to avoid overload ambiguity with the public
-        /// <c>(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider, TimeSpan?)</c> obsolete ctor; reachable via <see cref="Create"/>.
+        /// <c>(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider, TimeSpan?)</c> obsolete ctor; reachable via
+        /// <see cref="Create(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider, DekCacheOptions)"/>.
         /// </summary>
 #pragma warning disable CS0618
         private CosmosDataEncryptionKeyProvider(

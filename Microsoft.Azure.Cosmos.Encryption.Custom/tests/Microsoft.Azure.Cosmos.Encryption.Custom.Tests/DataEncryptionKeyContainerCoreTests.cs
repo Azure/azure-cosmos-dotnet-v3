@@ -22,7 +22,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         public void TestInit()
         {
             this.keyStore = new TestEncryptionKeyStoreProvider();
-            this.provider = new CosmosDataEncryptionKeyProvider(this.keyStore);
+            this.provider = CosmosDataEncryptionKeyProvider.Create(this.keyStore);
             this.sut = new DataEncryptionKeyContainerCore(this.provider);
         }
 
