@@ -16,6 +16,8 @@
 
   <ItemGroup>
     <Compile Remove="GlobalDatabaseAccountTests.cs" />
+    <Compile Include="..\Microsoft.Azure.Cosmos.InMemoryEmulatorTests\InMemoryEmulator.cs" Link="Utils\InMemoryEmulator.cs" />
+    <None Include="..\Microsoft.Azure.Cosmos.InMemoryEmulatorTests\emulator-config.json" Link="inmemory-emulator-config.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <PropertyGroup Condition="'$(ProjectRef)' != 'True'">
@@ -27,7 +29,7 @@
 
   <ItemGroup Condition=" '$(ProjectRef)' != 'True' ">
     <PackageReference Include="Microsoft.HybridRow" Version="[$(HybridRowVersion)]" PrivateAssets="All" />
-    <PackageReference Include="Microsoft.Azure.Cosmos.QueryPlanInterop.Linux" Version="[$(QueryPlanInteropLinuxVersion)]" PrivateAssets="All" />
+    <PackageReference Include="Microsoft.Azure.Cosmos.QueryPlanInterop" Version="[$(QueryPlanInteropVersion)]" PrivateAssets="All" />
   </ItemGroup>
 
   <ItemGroup>
