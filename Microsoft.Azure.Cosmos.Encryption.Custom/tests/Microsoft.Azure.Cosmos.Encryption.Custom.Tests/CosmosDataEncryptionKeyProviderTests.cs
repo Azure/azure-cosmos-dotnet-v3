@@ -148,7 +148,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         {
             TestEncryptionKeyStoreProvider keyStoreProvider = new();
 
-            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(keyStoreProvider);
+            CosmosDataEncryptionKeyProvider provider = new(keyStoreProvider);
 
             Assert.AreSame(keyStoreProvider, provider.EncryptionKeyStoreProvider);
             Assert.IsNotNull(provider.DekCache);
@@ -166,7 +166,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 DataEncryptionKeyCacheTimeToLive = ttl
             };
 
-            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(keyStoreProvider);
+            CosmosDataEncryptionKeyProvider provider = new(keyStoreProvider);
 
             Assert.AreSame(keyStoreProvider, provider.EncryptionKeyStoreProvider);
             Assert.AreEqual(ttl, provider.PdekCacheTimeToLive);
@@ -182,7 +182,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 DataEncryptionKeyCacheTimeToLive = TimeSpan.Zero
             };
 
-            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(keyStoreProvider);
+            CosmosDataEncryptionKeyProvider provider = new(keyStoreProvider);
 
             Assert.AreEqual(TimeSpan.Zero, provider.PdekCacheTimeToLive);
         }
@@ -197,14 +197,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 DataEncryptionKeyCacheTimeToLive = null
             };
 
-            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(keyStoreProvider);
+            CosmosDataEncryptionKeyProvider provider = new(keyStoreProvider);
 
             Assert.IsFalse(provider.PdekCacheTimeToLive.HasValue);
         }
 
         private static CosmosDataEncryptionKeyProvider CreateProvider()
         {
-            return CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
+            return new CosmosDataEncryptionKeyProvider(new TestEncryptionKeyStoreProvider());
         }
     }
 }

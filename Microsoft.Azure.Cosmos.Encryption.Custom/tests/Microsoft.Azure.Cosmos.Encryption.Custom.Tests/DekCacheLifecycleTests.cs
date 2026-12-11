@@ -253,7 +253,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
         {
             // Smoke: provider.Dispose() must not throw and must dispose the underlying DekCache
             // (subsequent operations should throw ObjectDisposedException through the DekCache).
-            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(
+            CosmosDataEncryptionKeyProvider provider = new (
                 Mock.Of<Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider>());
 
             provider.Dispose();
