@@ -108,6 +108,54 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [DataTestMethod]
+        [DataRow(null, false)]
+        [DataRow("not-a-processor", false)]
+        [DataRow("Stream", true)]
+        public async Task ExecuteAsync_StripsInvalidOrDuplicateSelectorsAndUsesExpectedProcessor(
+            string alternateValue,
+            bool includeCanonical)
+        {
+            const string alternateKey = "Encryption-Json-Processor";
+            Dictionary<string, object> properties = new (StringComparer.Ordinal)
+            {
+                [alternateKey] = alternateValue,
+                ["custom-property"] = "preserved",
+            };
+            if (includeCanonical)
+            {
+                properties.Add(JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey, "Newtonsoft");
+            }
+
+            TransactionalBatchRequestOptions requestOptions = new () { Properties = properties };
+            TransactionalBatchRequestOptions forwarded = null;
+            using MemoryStream payload = new (Encoding.UTF8.GetBytes("{\"id\":\"doc1\"}"));
+            EncryptionTransactionalBatch batch = CreateBatch(
+                setupOperation: inner => inner.Setup(b => b.ReadItem("doc1", null)).Returns(inner.Object),
+                defaultJsonProcessor: JsonProcessor.Stream,
+                resultStreamFactory: _ => payload,
+                onExecuteWithOptions: options => forwarded = options);
+            batch.ReadItem("doc1");
+
+            List<Activity> activities = await ExecuteAndCaptureActivitiesAsync(() => batch.ExecuteAsync(requestOptions));
+
+            JsonProcessor expected = includeCanonical ? JsonProcessor.Newtonsoft : JsonProcessor.Stream;
+            CollectionAssert.AreEqual(
+                new[] { CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + expected },
+                activities.Select(activity => activity.DisplayName)
+                    .Where(name => name.StartsWith(CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix, StringComparison.Ordinal))
+                    .ToArray());
+            Assert.AreNotSame(requestOptions, forwarded);
+            CollectionAssert.AreEqual(new[] { "custom-property" }, forwarded.Properties.Keys.ToArray());
+            Assert.AreEqual("preserved", forwarded.Properties["custom-property"]);
+            Assert.AreSame(properties, requestOptions.Properties);
+            Assert.AreEqual(alternateValue, properties[alternateKey]);
+            if (includeCanonical)
+            {
+                Assert.AreEqual("Newtonsoft", properties[JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey]);
+            }
+        }
+
+        [DataTestMethod]
         [DataRow("Create")]
         [DataRow("Replace")]
         [DataRow("Upsert")]
@@ -321,6 +369,49 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
 #endif
+        [TestMethod]
+        public async Task ReadAndDeleteItem_StripSelectorsWithoutChangingCallerOptions()
+        {
+            const string selector = "Encryption-Json-Processor";
+            TransactionalBatchItemRequestOptions readOptions = new ()
+            {
+                Properties = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [selector] = "Stream",
+                    ["custom-property"] = "preserved",
+                },
+            };
+            TransactionalBatchItemRequestOptions deleteOptions = CreateItemOptions(JsonProcessor.Newtonsoft);
+            TransactionalBatchItemRequestOptions forwardedRead = null;
+            TransactionalBatchItemRequestOptions forwardedDelete = null;
+            using MemoryStream readPayload = new (Encoding.UTF8.GetBytes("{\"id\":\"read\"}"));
+            using MemoryStream deletePayload = new (Encoding.UTF8.GetBytes("{\"id\":\"delete\"}"));
+            EncryptionTransactionalBatch batch = CreateBatch(
+                setupOperation: inner =>
+                {
+                    inner.Setup(b => b.ReadItem("read", It.IsAny<TransactionalBatchItemRequestOptions>()))
+                        .Callback<string, TransactionalBatchItemRequestOptions>((_, options) => forwardedRead = options)
+                        .Returns(inner.Object);
+                    inner.Setup(b => b.DeleteItem("delete", It.IsAny<TransactionalBatchItemRequestOptions>()))
+                        .Callback<string, TransactionalBatchItemRequestOptions>((_, options) => forwardedDelete = options)
+                        .Returns(inner.Object);
+                },
+                resultCount: 2,
+                resultStreamFactory: index => index == 0 ? readPayload : deletePayload);
+            batch.ReadItem("read", readOptions);
+            batch.DeleteItem("delete", deleteOptions);
+
+            using TransactionalBatchResponse response = await batch.ExecuteAsync();
+
+            Assert.AreNotSame(readOptions, forwardedRead);
+            CollectionAssert.AreEqual(new[] { "custom-property" }, forwardedRead.Properties.Keys.ToArray());
+            Assert.AreEqual("preserved", forwardedRead.Properties["custom-property"]);
+            Assert.AreEqual("Stream", readOptions.Properties[selector]);
+            Assert.AreNotSame(deleteOptions, forwardedDelete);
+            Assert.IsNull(forwardedDelete.Properties);
+            Assert.AreEqual(JsonProcessor.Newtonsoft, deleteOptions.Properties[JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey]);
+        }
+
         [DataTestMethod]
         [DataRow("Newtonsoft")]
 #if NET8_0_OR_GREATER
