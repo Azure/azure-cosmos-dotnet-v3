@@ -8,10 +8,20 @@
           "Attributes": [],
           "MethodInfo": "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, Microsoft.Azure.Cosmos.Encryption.Custom.DekCacheOptions);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
         },
+        "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider)": {
+          "Type": "Method",
+          "Attributes": [],
+          "MethodInfo": "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
         "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, Microsoft.Azure.Cosmos.Encryption.Custom.DekCacheOptions)": {
           "Type": "Method",
           "Attributes": [],
           "MethodInfo": "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, Microsoft.Azure.Cosmos.Encryption.Custom.DekCacheOptions);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider)": {
+          "Type": "Method",
+          "Attributes": [],
+          "MethodInfo": "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
         },
         "Microsoft.Azure.Cosmos.Encryption.Custom.DataEncryptionKeyContainer DataEncryptionKeyContainer": {
           "Type": "Property",
@@ -73,21 +83,21 @@
           "Attributes": [],
           "MethodInfo": "System.Threading.Tasks.ValueTask DisposeAsync();IsAbstract:False;IsStatic:False;IsVirtual:True;IsGenericMethod:False;IsConstructor:False;IsFinal:True;"
         },
-        "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider, DekCacheOptions) and set DekCacheOptions.DekPropertiesTimeToLive to preserve a custom TTL.\")]": {
+        "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider). To preserve a custom TTL, use the overload that accepts DekCacheOptions and set DekPropertiesTimeToLive.\")]": {
           "Type": "Constructor",
           "Attributes": [
             "ObsoleteAttribute"
           ],
           "MethodInfo": "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])"
         },
-        "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"EncryptionKeyWrapProvider is obsolete. Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider, DekCacheOptions), or the overload that takes both providers during migration. Set DekCacheOptions.DekPropertiesTimeToLive to preserve a custom TTL.\")]": {
+        "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"EncryptionKeyWrapProvider is obsolete. Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider), or the overload that takes both providers during migration. To preserve a custom TTL, use an overload that accepts DekCacheOptions and set DekPropertiesTimeToLive.\")]": {
           "Type": "Constructor",
           "Attributes": [
             "ObsoleteAttribute"
           ],
           "MethodInfo": "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, System.Nullable`1[System.TimeSpan])"
         },
-        "Void .ctor(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider, DekCacheOptions) and set DekCacheOptions.DekPropertiesTimeToLive to preserve a custom TTL.\")]": {
+        "Void .ctor(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider). To preserve a custom TTL, use the overload that accepts DekCacheOptions and set DekPropertiesTimeToLive.\")]": {
           "Type": "Constructor",
           "Attributes": [
             "ObsoleteAttribute"
@@ -389,10 +399,20 @@
               "Attributes": [],
               "MethodInfo": "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, Microsoft.Azure.Cosmos.Encryption.Custom.DekCacheOptions);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
             },
+            "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider)": {
+              "Type": "Method",
+              "Attributes": [],
+              "MethodInfo": "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+            },
             "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, Microsoft.Azure.Cosmos.Encryption.Custom.DekCacheOptions)": {
               "Type": "Method",
               "Attributes": [],
               "MethodInfo": "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, Microsoft.Azure.Cosmos.Encryption.Custom.DekCacheOptions);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+            },
+            "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider)": {
+              "Type": "Method",
+              "Attributes": [],
+              "MethodInfo": "Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider Microsoft.Azure.Cosmos.Encryption.Custom.CosmosDataEncryptionKeyProvider.Create(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
             },
             "Microsoft.Azure.Cosmos.Encryption.Custom.DataEncryptionKeyContainer DataEncryptionKeyContainer": {
               "Type": "Property",
@@ -454,21 +474,21 @@
               "Attributes": [],
               "MethodInfo": "System.Threading.Tasks.ValueTask DisposeAsync();IsAbstract:False;IsStatic:False;IsVirtual:True;IsGenericMethod:False;IsConstructor:False;IsFinal:True;"
             },
-            "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider, DekCacheOptions) and set DekCacheOptions.DekPropertiesTimeToLive to preserve a custom TTL.\")]": {
+            "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyWrapProvider, EncryptionKeyStoreProvider). To preserve a custom TTL, use the overload that accepts DekCacheOptions and set DekPropertiesTimeToLive.\")]": {
               "Type": "Constructor",
               "Attributes": [
                 "ObsoleteAttribute"
               ],
               "MethodInfo": "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])"
             },
-            "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"EncryptionKeyWrapProvider is obsolete. Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider, DekCacheOptions), or the overload that takes both providers during migration. Set DekCacheOptions.DekPropertiesTimeToLive to preserve a custom TTL.\")]": {
+            "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"EncryptionKeyWrapProvider is obsolete. Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider), or the overload that takes both providers during migration. To preserve a custom TTL, use an overload that accepts DekCacheOptions and set DekPropertiesTimeToLive.\")]": {
               "Type": "Constructor",
               "Attributes": [
                 "ObsoleteAttribute"
               ],
               "MethodInfo": "Void .ctor(Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapProvider, System.Nullable`1[System.TimeSpan])"
             },
-            "Void .ctor(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider, DekCacheOptions) and set DekCacheOptions.DekPropertiesTimeToLive to preserve a custom TTL.\")]": {
+            "Void .ctor(Microsoft.Data.Encryption.Cryptography.EncryptionKeyStoreProvider, System.Nullable`1[System.TimeSpan])[System.ObsoleteAttribute(\"Use CosmosDataEncryptionKeyProvider.Create(EncryptionKeyStoreProvider). To preserve a custom TTL, use the overload that accepts DekCacheOptions and set DekPropertiesTimeToLive.\")]": {
               "Type": "Constructor",
               "Attributes": [
                 "ObsoleteAttribute"

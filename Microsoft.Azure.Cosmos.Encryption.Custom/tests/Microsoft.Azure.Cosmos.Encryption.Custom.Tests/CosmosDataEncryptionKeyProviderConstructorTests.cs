@@ -175,7 +175,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]
-        public async Task Create_OmittedAndNullOptions_MatchConstructorDefaults(bool useLegacyWrapProvider)
+        public async Task Create_DefaultsAndEmptyOptions_MatchConstructorDefaults(bool useLegacyWrapProvider)
         {
             TestEncryptionKeyStoreProvider storeProvider = new TestEncryptionKeyStoreProvider();
             TestKeyWrapProvider wrapProvider = useLegacyWrapProvider ? new TestKeyWrapProvider() : null;
@@ -186,22 +186,58 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
                 : new CosmosDataEncryptionKeyProvider(storeProvider);
 #pragma warning restore CS0618
 
-            using CosmosDataEncryptionKeyProvider omitted = useLegacyWrapProvider
+            using CosmosDataEncryptionKeyProvider defaults = useLegacyWrapProvider
                 ? CosmosDataEncryptionKeyProvider.Create(wrapProvider, storeProvider)
                 : CosmosDataEncryptionKeyProvider.Create(storeProvider);
-            using CosmosDataEncryptionKeyProvider nullOptions = useLegacyWrapProvider
-                ? CosmosDataEncryptionKeyProvider.Create(wrapProvider, storeProvider, null)
-                : CosmosDataEncryptionKeyProvider.Create(storeProvider, null);
+            using CosmosDataEncryptionKeyProvider emptyOptions = useLegacyWrapProvider
+                ? CosmosDataEncryptionKeyProvider.Create(wrapProvider, storeProvider, new DekCacheOptions())
+                : CosmosDataEncryptionKeyProvider.Create(storeProvider, new DekCacheOptions());
 
             TimeSpan defaultLifetime = TimeSpan.FromMinutes(Constants.DekPropertiesDefaultTTLInMinutes);
             await AssertCacheLifetimeAsync(constructor.DekCache, defaultLifetime);
-            foreach (CosmosDataEncryptionKeyProvider factory in new[] { omitted, nullOptions })
+            foreach (CosmosDataEncryptionKeyProvider factory in new[] { defaults, emptyOptions })
             {
                 Assert.AreSame(constructor.EncryptionKeyStoreProvider, factory.EncryptionKeyStoreProvider);
                 Assert.AreSame(constructor.EncryptionKeyWrapProvider, factory.EncryptionKeyWrapProvider);
                 Assert.AreEqual(constructor.PdekCacheTimeToLive, factory.PdekCacheTimeToLive);
                 await AssertCacheLifetimeAsync(factory.DekCache, defaultLifetime);
             }
+        }
+
+        [TestMethod]
+        public void Create_NullOptions_ThrowsArgumentNullException()
+        {
+            TestEncryptionKeyStoreProvider storeProvider = new TestEncryptionKeyStoreProvider();
+
+            Assert.AreEqual("dekCacheOptions", Assert.ThrowsException<ArgumentNullException>(() =>
+                CosmosDataEncryptionKeyProvider.Create(storeProvider, null)).ParamName);
+            Assert.AreEqual("dekCacheOptions", Assert.ThrowsException<ArgumentNullException>(() =>
+                CosmosDataEncryptionKeyProvider.Create(storeProvider, default)).ParamName);
+            Assert.AreEqual("dekCacheOptions", Assert.ThrowsException<ArgumentNullException>(() =>
+                CosmosDataEncryptionKeyProvider.Create(new TestKeyWrapProvider(), storeProvider, null)).ParamName);
+        }
+
+        [TestMethod]
+        public void Create_DefaultOptionsWithNullProviders_ThrowsArgumentNullException()
+        {
+            Assert.AreEqual("encryptionKeyStoreProvider", Assert.ThrowsException<ArgumentNullException>(() =>
+                CosmosDataEncryptionKeyProvider.Create(null)).ParamName);
+            Assert.AreEqual("encryptionKeyWrapProvider", Assert.ThrowsException<ArgumentNullException>(() =>
+                CosmosDataEncryptionKeyProvider.Create(null, new TestEncryptionKeyStoreProvider())).ParamName);
+            Assert.AreEqual("encryptionKeyStoreProvider", Assert.ThrowsException<ArgumentNullException>(() =>
+                CosmosDataEncryptionKeyProvider.Create(new TestKeyWrapProvider(), null)).ParamName);
+        }
+
+        [TestMethod]
+        public void Create_OptionsOverloads_RequireOptionsArgument()
+        {
+            Func<TestEncryptionKeyStoreProvider, DekCacheOptions, CosmosDataEncryptionKeyProvider> store =
+                CosmosDataEncryptionKeyProvider.Create;
+            Func<TestKeyWrapProvider, TestEncryptionKeyStoreProvider, DekCacheOptions, CosmosDataEncryptionKeyProvider> hybrid =
+                CosmosDataEncryptionKeyProvider.Create;
+
+            Assert.IsFalse(store.Method.GetParameters()[^1].IsOptional);
+            Assert.IsFalse(hybrid.Method.GetParameters()[^1].IsOptional);
         }
 
         [TestMethod]
@@ -243,9 +279,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
         public void DualProviderWithOptions_NullProviders_ThrowArgumentNullException()
         {
             ArgumentNullException nullWrapProvider = Assert.ThrowsException<ArgumentNullException>(() =>
-                CosmosDataEncryptionKeyProvider.Create(null, new TestEncryptionKeyStoreProvider(), null));
+                CosmosDataEncryptionKeyProvider.Create(null, new TestEncryptionKeyStoreProvider(), new DekCacheOptions()));
             ArgumentNullException nullStoreProvider = Assert.ThrowsException<ArgumentNullException>(() =>
-                CosmosDataEncryptionKeyProvider.Create(new TestKeyWrapProvider(), null, null));
+                CosmosDataEncryptionKeyProvider.Create(new TestKeyWrapProvider(), null, new DekCacheOptions()));
 
             Assert.AreEqual("encryptionKeyWrapProvider", nullWrapProvider.ParamName);
             Assert.AreEqual("encryptionKeyStoreProvider", nullStoreProvider.ParamName);
