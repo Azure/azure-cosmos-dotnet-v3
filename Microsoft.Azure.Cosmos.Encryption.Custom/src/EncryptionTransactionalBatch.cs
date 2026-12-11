@@ -283,6 +283,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 {
                     foreach (PendingOperation operation in operations)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         batch = await operation(batch, ownedPayloads, cancellationToken);
                     }
 

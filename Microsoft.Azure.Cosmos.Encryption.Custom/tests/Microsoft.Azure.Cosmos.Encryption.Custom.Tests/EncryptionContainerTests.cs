@@ -341,6 +341,80 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [TestMethod]
+        public async Task TransactionalBatch_PreCanceledExecutionDoesNotSerialize()
+        {
+            Mock<TransactionalBatch> inner = new Mock<TransactionalBatch>(MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(inner.Object);
+            object item = new object();
+            this.serializerMock.Setup(s => s.ToStream(item)).Throws(new InvalidOperationException("Serializer must not run."));
+            batch.CreateItem(item, CreateBatchEncryptionOptions());
+
+            CancellationToken token = new (canceled: true);
+            Task<TransactionalBatchResponse> execution = batch.ExecuteAsync(token);
+            OperationCanceledException actual = await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => execution);
+
+            Assert.AreEqual(token, actual.CancellationToken);
+            Assert.IsTrue(execution.IsCanceled);
+            this.serializerMock.Verify(s => s.ToStream(item), Times.Never);
+            inner.Verify(b => b.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        [TestMethod]
+        public async Task TransactionalBatch_CosmosEncryptorCancellationDuringKeyUnwrapCancelsExecution()
+        {
+            using CancellationTokenSource cancellation = new ();
+            TaskCompletionSource<CancellationToken> unwrapStarted = new (TaskCreationOptions.RunContinuationsAsynchronously);
+            Mock<Data.Encryption.Cryptography.EncryptionKeyStoreProvider> keyStore = new ();
+            keyStore.SetupGet(k => k.ProviderName).Returns("test-store");
+            keyStore.Setup(k => k.UnwrapKeyAsync(
+                    It.IsAny<string>(),
+                    It.IsAny<Data.Encryption.Cryptography.KeyEncryptionKeyAlgorithm>(),
+                    It.IsAny<byte[]>(),
+                    It.IsAny<CancellationToken>()))
+                .Returns((string _, Data.Encryption.Cryptography.KeyEncryptionKeyAlgorithm _, byte[] _, CancellationToken token) =>
+                    new ValueTask<byte[]>(WaitForCancellationAsync(token)));
+            using CosmosDataEncryptionKeyProvider provider = new (keyStore.Object);
+            provider.DekCache.SetDekProperties("dek", new Custom.DataEncryptionKeyProperties(
+                "dek", CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized,
+                new byte[32], new Custom.EncryptionKeyWrapMetadata("test-key", "test-key"), DateTime.UtcNow));
+            Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
+            TransactionalBatch batch = new EncryptionTransactionalBatch(
+                () => inner.Object, new CosmosEncryptor(provider), this.serializerMock.Object);
+            using Stream input = CreateBatchPayload();
+            batch.CreateItemStream(input, CreateBatchEncryptionOptions());
+            Task<TransactionalBatchResponse> execution = batch.ExecuteAsync(cancellation.Token);
+
+            try
+            {
+                Assert.AreEqual(cancellation.Token, await unwrapStarted.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                cancellation.Cancel();
+            }
+
+            try
+            {
+                using TransactionalBatchResponse response = await execution.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Fail("Unwrap cancellation must cancel the batch.");
+            }
+            catch (OperationCanceledException actual)
+            {
+                Assert.AreEqual(cancellation.Token, actual.CancellationToken);
+            }
+
+            Assert.IsTrue(execution.IsCanceled);
+            inner.Verify(b => b.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Never);
+
+            async Task<byte[]> WaitForCancellationAsync(CancellationToken token)
+            {
+                unwrapStarted.SetResult(token);
+                await Task.Delay(TimeSpan.FromSeconds(10), token);
+                throw new TimeoutException("Test did not cancel the unwrap.");
+            }
+        }
+
+        [TestMethod]
         public async Task TransactionalBatch_AdditionsDuringEncryptionGoToNextBatch()
         {
             Mock<TransactionalBatch> firstInner = new Mock<TransactionalBatch>(MockBehavior.Strict);
