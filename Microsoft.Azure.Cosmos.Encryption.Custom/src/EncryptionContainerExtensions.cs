@@ -59,10 +59,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// override is planned; until then the string form above is the supported per-call mechanism. Note that the
         /// LINQ entry points (<see cref="ToEncryptionFeedIterator{T}"/> and <see cref="ToEncryptionStreamIterator{T}"/>)
         /// honor only the container default and do not currently accept per-call options.
-        /// Encrypted writes and their returned items use Newtonsoft unless the write explicitly selects Stream.
-        /// For lazy write responses in Stream mode, use an SDK-provided <see cref="EncryptableItem{T}"/> or
-        /// <see cref="EncryptableItemStream"/> and dispose its <see cref="DecryptableItem"/> with
-        /// <see cref="IAsyncDisposable.DisposeAsync"/> after use. This also applies to lazy point reads in Stream mode.
         /// </para>
         /// <para>
         /// <strong>Disposal contract for <c>FeedResponse&lt;DecryptableItem&gt;</c>.</strong> The <c>FeedResponse&lt;T&gt;</c>

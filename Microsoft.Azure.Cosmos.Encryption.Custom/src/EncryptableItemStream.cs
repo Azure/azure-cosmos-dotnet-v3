@@ -31,13 +31,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
     /// ]]>
     /// </code>
     /// </example>
-#if NET8_0_OR_GREATER
-    public sealed class EncryptableItemStream : EncryptableItem, IDisposable, IStreamEncryptableItem
-#else
     public sealed class EncryptableItemStream : EncryptableItem, IDisposable
-#endif
     {
-        private DecryptableItem decryptableItem = null;
+        private DecryptableItemCore decryptableItem = null;
 
         /// <summary>
         /// Gets input stream payload.
@@ -62,16 +58,16 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Encryptor encryptor,
             CosmosSerializer cosmosSerializer)
         {
-            this.SetDecryptableItem(new DecryptableItemCore(
+            if (this.decryptableItem != null)
+            {
+                throw new InvalidOperationException();
+            }
+
+            this.decryptableItem = new DecryptableItemCore(
                 decryptableContent,
                 encryptor,
-                cosmosSerializer));
+                cosmosSerializer);
         }
-
-#if NET8_0_OR_GREATER
-        /// <inheritdoc/>
-        void IStreamEncryptableItem.SetDecryptableItem(StreamDecryptableItem item) => this.SetDecryptableItem(item);
-#endif
 
         /// <inheritdoc/>
         public void Dispose()
@@ -83,16 +79,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         protected internal override Stream ToStream(CosmosSerializer serializer)
         {
             return this.StreamPayload;
-        }
-
-        private void SetDecryptableItem(DecryptableItem item)
-        {
-            if (this.decryptableItem != null)
-            {
-                throw new InvalidOperationException();
-            }
-
-            this.decryptableItem = item;
         }
     }
 }

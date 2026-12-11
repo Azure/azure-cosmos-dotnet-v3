@@ -35,14 +35,4 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Encryptor encryptor,
             CosmosSerializer cosmosSerializer);
     }
-
-#if NET8_0_OR_GREATER
-    internal interface IStreamEncryptableItem
-    {
-        /// <summary>
-        /// Takes ownership of the lazy write response.
-        /// </summary>
-        void SetDecryptableItem(StreamDecryptableItem item);
-    }
-#endif
 }

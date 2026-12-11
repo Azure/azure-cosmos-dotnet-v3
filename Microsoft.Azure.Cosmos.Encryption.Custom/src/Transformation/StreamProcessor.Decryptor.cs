@@ -243,12 +243,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             if (EncryptionProcessor.IsLegacyAeadAlgorithm(encryptionProperties.EncryptionAlgorithm))
             {
                 using MemoryStream input = new (objectBytes, 0, length, writable: false);
-                StreamDecryptionResult legacy = await EncryptionProcessor.DecryptLegacyAeadAsync(
+                using Stream legacy = await EncryptionProcessor.DecryptLegacyAeadAsync(
                     input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
-                using (legacy.Content)
-                {
-                    await legacy.Content.CopyToAsync(outputStream, cancellationToken).ConfigureAwait(false);
-                }
+                await legacy.CopyToAsync(outputStream, cancellationToken).ConfigureAwait(false);
 
                 objectBuffer.Clear();
                 return;
@@ -377,33 +374,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             catch (JsonException)
             {
                 return null;
-            }
-        }
-
-        internal async Task<StreamDecryptionResult> DecryptStreamAsync(
-            Stream input,
-            Encryptor encryptor,
-            EncryptionProperties properties,
-            CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
-        {
-            if (properties == null)
-            {
-                return new StreamDecryptionResult(input, null);
-            }
-
-            RentArrayBufferWriter writer = new (PooledStreamConfiguration.Current.StreamInitialCapacity);
-            try
-            {
-                DecryptionContext context = await this.DecryptStreamAsync(
-                    input, writer, encryptor, properties, diagnosticsContext, cancellationToken).ConfigureAwait(false);
-                await input.DisposeAsync().ConfigureAwait(false);
-                return new StreamDecryptionResult(new ReadOnlyBufferWriterStream(writer), context);
-            }
-            catch
-            {
-                writer.Dispose();
-                throw;
             }
         }
 
