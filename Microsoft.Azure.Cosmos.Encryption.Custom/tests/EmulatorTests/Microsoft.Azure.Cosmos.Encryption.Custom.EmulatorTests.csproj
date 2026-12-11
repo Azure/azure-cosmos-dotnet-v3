@@ -58,6 +58,7 @@
     <ProjectReference Include="@(_CompatMatrixWorkerProject)"
                       ReferenceOutputAssembly="false"
                       Private="false" />
+    <ProjectReference Include="..\CompatMatrix\RunnerTestChild\CompatMatrix.RunnerTestChild.csproj" />
   </ItemGroup>
 	
   <PropertyGroup>
