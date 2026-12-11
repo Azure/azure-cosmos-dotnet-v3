@@ -196,6 +196,117 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [TestMethod]
+        public async Task TransactionalBatch_EmptyEncryptionPathsPassThroughCallerStream()
+        {
+            Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(inner.Object);
+            using Stream input = CreateBatchPayload();
+            EncryptionTransactionalBatchItemRequestOptions options = CreateBatchEncryptionOptions();
+            options.EncryptionOptions.PathsToEncrypt = Array.Empty<string>();
+            inner.Setup(b => b.CreateItemStream(input, options)).Returns(inner.Object);
+            SetupBatchExecution(inner);
+
+            batch.CreateItemStream(input, options);
+            using TransactionalBatchResponse response = await batch.ExecuteAsync();
+
+            inner.Verify(b => b.CreateItemStream(input, options), Times.Once);
+            this.encryptorMock.Verify(e => e.EncryptAsync(
+                It.IsAny<byte[]>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+            Assert.IsTrue(input.CanRead, "The wrapper must not dispose a caller stream it passes through to the SDK.");
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task TransactionalBatch_TypedFailureDisposesSerializerStreamWithoutMaskingError(bool disposeThrows)
+        {
+            Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(inner.Object);
+            using Stream input = disposeThrows ? new ThrowingDisposeMemoryStream() : new MemoryStream();
+            object item = new ();
+            this.serializerMock.Setup(s => s.ToStream(item)).Returns(input);
+            EncryptionTransactionalBatchItemRequestOptions options = CreateBatchEncryptionOptions();
+            options.EncryptionOptions.PathsToEncrypt = new[] { "/id" };
+
+            batch.CreateItem(item, options);
+            InvalidOperationException error = await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => batch.ExecuteAsync());
+
+            StringAssert.Contains(error.Message, "/id");
+            Assert.IsFalse(input.CanRead, "Invalid paths fail before the encryptor can consume the serializer's stream.");
+            inner.Verify(b => b.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task TransactionalBatch_SdkFailureDisposesEncryptedPayload(bool failEnqueue)
+        {
+            Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(inner.Object);
+            using Stream input = CreateBatchPayload();
+            Stream encrypted = null;
+            InvalidOperationException expected = new ("The inner batch failed.");
+            this.SetupBatchEncryptor().ReturnsAsync(new byte[] { 42 });
+            inner.Setup(b => b.CreateItemStream(It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
+                .Returns((Stream payload, TransactionalBatchItemRequestOptions _) =>
+                {
+                    encrypted = payload;
+                    return failEnqueue ? throw expected : inner.Object;
+                });
+            if (!failEnqueue)
+            {
+                inner.Setup(b => b.ExecuteAsync(CancellationToken.None)).Returns(Task.FromException<TransactionalBatchResponse>(expected));
+            }
+
+            batch.CreateItemStream(input, CreateBatchEncryptionOptions());
+            InvalidOperationException actual = await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => batch.ExecuteAsync());
+
+            Assert.AreSame(expected, actual);
+            Assert.IsNotNull(encrypted);
+            Assert.IsFalse(encrypted.CanRead);
+            inner.Verify(b => b.ExecuteAsync(CancellationToken.None), failEnqueue ? Times.Never() : Times.Once());
+        }
+
+        [TestMethod]
+        public async Task TransactionalBatch_ReturnsDecryptedResponseAfterSdkConsumesPayload()
+        {
+            Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
+            TransactionalBatch batch = new EncryptionTransactionalBatch(
+                () => inner.Object, TestEncryptorFactory.CreateMde("dek").Object, this.serializerMock.Object);
+            using Stream input = CreateBatchPayload();
+            using MemoryStream responseBody = new ();
+            Mock<TransactionalBatchOperationResult> result = new ();
+            result.SetupGet(r => r.ResourceStream).Returns(responseBody);
+            result.SetupGet(r => r.StatusCode).Returns(HttpStatusCode.Created);
+            Mock<TransactionalBatchResponse> sdkResponse = new ();
+            sdkResponse.SetupGet(r => r.IsSuccessStatusCode).Returns(true);
+            sdkResponse.Setup(r => r.GetEnumerator()).Returns(() =>
+                Enumerable.Repeat(result.Object, 1).GetEnumerator());
+            Stream encrypted = null;
+            inner.Setup(b => b.CreateItemStream(It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((payload, _) => encrypted = payload)
+                .Returns(inner.Object);
+            inner.Setup(b => b.ExecuteAsync(CancellationToken.None)).Returns(async () =>
+            {
+                await encrypted.CopyToAsync(responseBody);
+                responseBody.Position = 0;
+                using StreamReader reader = new (responseBody, Encoding.UTF8, true, 1024, leaveOpen: true);
+                Assert.IsNotNull(JObject.Parse(reader.ReadToEnd())["_ei"]);
+                responseBody.Position = 0;
+                return sdkResponse.Object;
+            });
+
+            batch.CreateItemStream(input, CreateBatchEncryptionOptions());
+            using TransactionalBatchResponse response = await batch.ExecuteAsync();
+
+            Assert.AreEqual(1, response.Count);
+            Assert.AreEqual(HttpStatusCode.Created, response[0].StatusCode);
+            JObject document = EncryptionProcessor.BaseSerializer.FromStream<JObject>(response[0].ResourceStream);
+            Assert.AreEqual("value", document.Value<string>("secret"));
+            Assert.IsNull(document["_ei"]);
+        }
+
+        [TestMethod]
         public async Task TransactionalBatch_EncryptionFailureIsUnwrappedAndDisposesEarlierEncryptedPayload()
         {
             Mock<TransactionalBatch> failedInner = new Mock<TransactionalBatch>(MockBehavior.Strict);
@@ -359,8 +470,12 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             inner.Verify(b => b.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Never);
         }
 
-        [TestMethod]
-        public async Task TransactionalBatch_CosmosEncryptorCancellationDuringKeyUnwrapCancelsExecution()
+#pragma warning disable CS0618 // Exercise the legacy/MDE compatibility routes.
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(false, true)]
+        public async Task TransactionalBatch_CosmosEncryptorCancellationDuringKeyUnwrapCancelsExecution(bool legacyDek, bool legacyWrite)
         {
             using CancellationTokenSource cancellation = new ();
             TaskCompletionSource<CancellationToken> unwrapStarted = new (TaskCreationOptions.RunContinuationsAsynchronously);
@@ -372,16 +487,24 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                     It.IsAny<byte[]>(),
                     It.IsAny<CancellationToken>()))
                 .Returns((string _, Data.Encryption.Cryptography.KeyEncryptionKeyAlgorithm _, byte[] _, CancellationToken token) =>
-                    new ValueTask<byte[]>(WaitForCancellationAsync(token)));
-            using CosmosDataEncryptionKeyProvider provider = new (keyStore.Object);
+                    new ValueTask<byte[]>(WaitForCancellationAsync<byte[]>(token)));
+            Mock<Custom.EncryptionKeyWrapProvider> legacyKeyStore = new ();
+            legacyKeyStore.Setup(k => k.UnwrapKeyAsync(It.IsAny<byte[]>(), It.IsAny<Custom.EncryptionKeyWrapMetadata>(), It.IsAny<CancellationToken>()))
+                .Returns((byte[] _, Custom.EncryptionKeyWrapMetadata _, CancellationToken token) =>
+                    WaitForCancellationAsync<Custom.EncryptionKeyUnwrapResult>(token));
+            using CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(legacyKeyStore.Object, keyStore.Object, dekCacheOptions: null);
+            const string mdeAlgorithm = CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized;
+            const string legacyAlgorithm = CosmosEncryptionAlgorithm.AEAes256CbcHmacSha256Randomized;
             provider.DekCache.SetDekProperties("dek", new Custom.DataEncryptionKeyProperties(
-                "dek", CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized,
+                "dek", legacyDek ? legacyAlgorithm : mdeAlgorithm,
                 new byte[32], new Custom.EncryptionKeyWrapMetadata("test-key", "test-key"), DateTime.UtcNow));
             Mock<TransactionalBatch> inner = new (MockBehavior.Strict);
             TransactionalBatch batch = new EncryptionTransactionalBatch(
                 () => inner.Object, new CosmosEncryptor(provider), this.serializerMock.Object);
             using Stream input = CreateBatchPayload();
-            batch.CreateItemStream(input, CreateBatchEncryptionOptions());
+            EncryptionTransactionalBatchItemRequestOptions options = CreateBatchEncryptionOptions();
+            options.EncryptionOptions.EncryptionAlgorithm = legacyWrite ? legacyAlgorithm : mdeAlgorithm;
+            batch.CreateItemStream(input, options);
             Task<TransactionalBatchResponse> execution = batch.ExecuteAsync(cancellation.Token);
 
             try
@@ -406,13 +529,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.IsTrue(execution.IsCanceled);
             inner.Verify(b => b.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Never);
 
-            async Task<byte[]> WaitForCancellationAsync(CancellationToken token)
+            async Task<TResult> WaitForCancellationAsync<TResult>(CancellationToken token)
             {
                 unwrapStarted.SetResult(token);
                 await Task.Delay(TimeSpan.FromSeconds(10), token);
                 throw new TimeoutException("Test did not cancel the unwrap.");
             }
         }
+#pragma warning restore CS0618
 
         [TestMethod]
         public async Task TransactionalBatch_AdditionsDuringEncryptionGoToNextBatch()
@@ -1024,6 +1148,19 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         private static Stream CreateBatchPayload()
         {
             return new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"id\",\"secret\":\"value\"}"));
+        }
+
+        private sealed class ThrowingDisposeMemoryStream : MemoryStream
+        {
+            protected override void Dispose(bool disposing)
+            {
+                bool wasOpen = this.CanRead;
+                base.Dispose(disposing);
+                if (disposing && wasOpen)
+                {
+                    throw new IOException("Synthetic cleanup failure.");
+                }
+            }
         }
 
         private static EncryptionContainer CreateEncryptionContainer(
