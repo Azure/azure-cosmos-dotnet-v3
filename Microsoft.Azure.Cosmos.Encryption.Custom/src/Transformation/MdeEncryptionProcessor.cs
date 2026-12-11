@@ -20,14 +20,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 
         private readonly Lazy<IMdeJsonProcessorAdapter> newtonsoftAdapter;
 #if NET8_0_OR_GREATER
-        private readonly Lazy<SystemTextJsonStreamAdapter> streamAdapter;
+        private readonly Lazy<IMdeJsonProcessorAdapter> streamAdapter;
 #endif
 
         public MdeEncryptionProcessor()
         {
             this.newtonsoftAdapter = new Lazy<IMdeJsonProcessorAdapter>(() => new NewtonsoftAdapter(this.JObjectEncryptionProcessor));
 #if NET8_0_OR_GREATER
-            this.streamAdapter = new Lazy<SystemTextJsonStreamAdapter>(() => new SystemTextJsonStreamAdapter(this.StreamProcessor));
+            this.streamAdapter = new Lazy<IMdeJsonProcessorAdapter>(() => new SystemTextJsonStreamAdapter(this.StreamProcessor));
 #endif
         }
 
@@ -143,16 +143,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
         }
 
 #if NET8_0_OR_GREATER
-        internal async Task<(Stream, DecryptionContext)> DecryptStreamItemAsync(
+        internal async Task<StreamDecryptionResult> DecryptStreamItemAsync(
             Stream input,
             Encryptor encryptor,
-            bool legacyFallback,
             CosmosDiagnosticsContext diagnosticsContext,
             CancellationToken cancellationToken)
         {
             EncryptionProperties properties = await EncryptionPropertiesStreamReader.ReadAsync(
                 input, PooledJsonSerializer.SerializerOptions, cancellationToken).ConfigureAwait(false);
-            if (legacyFallback && EncryptionProcessor.IsLegacyAeadAlgorithm(properties?.EncryptionAlgorithm))
+            if (EncryptionProcessor.IsLegacyAeadAlgorithm(properties?.EncryptionAlgorithm))
             {
                 return await EncryptionProcessor.DecryptLegacyAeadAsync(
                     input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
@@ -160,7 +159,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 
             using IDisposable selectionScope = diagnosticsContext.CreateScope(
                 CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + nameof(JsonProcessor.Stream));
-            return await this.streamAdapter.Value.DecryptWithMetadataAsync(
+            return await this.StreamProcessor.DecryptStreamAsync(
                 input, encryptor, properties, diagnosticsContext, cancellationToken).ConfigureAwait(false);
         }
 

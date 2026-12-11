@@ -244,6 +244,25 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             CollectionAssert.AreEqual(new[] { CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream }, attempts);
         }
 
+        [TestMethod]
+        public async Task DeserializeAndDecryptResponse_DrainsBufferedItemsBeforeReadingAgain()
+        {
+            TestDoc expected = TestDoc.Create();
+            byte[] encrypted = await EncryptTestDocAsync(expected, CreateMdeOptions(), JsonProcessor.Stream);
+            string itemJson = System.Text.Encoding.UTF8.GetString(encrypted);
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes($"{{\"Documents\":[{itemJson},{itemJson},{itemJson}]}}");
+            using ReadCountingStream input = new (bytes);
+
+            using Stream output = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
+                input, mockEncryptor.Object, JsonProcessor.Stream, CancellationToken.None);
+
+            JObject page = EncryptionProcessor.BaseSerializer.FromStream<JObject>(output);
+            CollectionAssert.AreEqual(
+                new[] { expected.SensitiveStr, expected.SensitiveStr, expected.SensitiveStr },
+                page["Documents"].Select(doc => (string)doc[nameof(TestDoc.SensitiveStr)]).ToArray());
+            Assert.AreEqual(2, input.ReadCount, "The page fits in a single read; the second read detects EOF.");
+        }
+
         [DataTestMethod]
         [DataRow(null, true, false, "Stream")]
         [DataRow("Newtonsoft", false, false, "Newtonsoft")]
@@ -430,6 +449,22 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
             public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
                 => base.ReadAsync(buffer.Slice(0, Math.Min(7, buffer.Length)), cancellationToken);
+        }
+
+        private sealed class ReadCountingStream : MemoryStream
+        {
+            public ReadCountingStream(byte[] content)
+                : base(content, writable: false)
+            {
+            }
+
+            public int ReadCount { get; private set; }
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                this.ReadCount++;
+                return base.ReadAsync(buffer, cancellationToken);
+            }
         }
 #endif
 

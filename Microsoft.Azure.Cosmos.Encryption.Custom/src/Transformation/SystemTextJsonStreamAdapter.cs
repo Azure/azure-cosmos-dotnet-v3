@@ -49,35 +49,9 @@ internal sealed class SystemTextJsonStreamAdapter : IMdeJsonProcessorAdapter
     public async Task<(Stream, DecryptionContext)> DecryptAsync(Stream input, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken)
     {
         EncryptionProperties properties = await ReadMdeEncryptionPropertiesStreamingAsync(input, cancellationToken);
-        return await this.DecryptWithMetadataAsync(input, encryptor, properties, diagnosticsContext, cancellationToken);
-    }
-
-    internal async Task<(Stream, DecryptionContext)> DecryptWithMetadataAsync(
-        Stream input,
-        Encryptor encryptor,
-        EncryptionProperties properties,
-        CosmosDiagnosticsContext diagnosticsContext,
-        CancellationToken cancellationToken)
-    {
-        if (properties == null)
-        {
-            return (input, null);
-        }
-
-        RentArrayBufferWriter bufferWriter = new (PooledStreamConfiguration.Current.StreamInitialCapacity);
-        try
-        {
-            DecryptionContext context = await this.streamProcessor.DecryptStreamAsync(input, bufferWriter, encryptor, properties, diagnosticsContext, cancellationToken);
-
-            // The adapter owns input disposal when it returns a replacement.
-            await input.DisposeAsync();
-            return (new ReadOnlyBufferWriterStream(bufferWriter), context);
-        }
-        catch
-        {
-            bufferWriter.Dispose();
-            throw;
-        }
+        StreamDecryptionResult result = await this.streamProcessor.DecryptStreamAsync(
+            input, encryptor, properties, diagnosticsContext, cancellationToken);
+        return (result.Content, result.Context);
     }
 
     public async Task<DecryptionContext> DecryptAsync(Stream input, Stream output, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken)

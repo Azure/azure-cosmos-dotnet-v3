@@ -139,17 +139,16 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 ? new NonDisposingStream(this.contentStream)
                 : this.contentStream;
 
-            (Stream decryptedStream, DecryptionContext decryptionContext) = await EncryptionProcessor.DecryptAsync(
+            StreamDecryptionResult result = await EncryptionProcessor.DecryptItemAsync(
                 decryptionInput,
                 this.encryptor,
-                JsonProcessor.Stream,
-                legacyFallback: true,
                 diagnosticsContext,
+                JsonProcessor.Stream,
                 cancellationToken: default).ConfigureAwait(false);
 
             return (
-                ReferenceEquals(decryptedStream, decryptionInput) ? this.contentStream : decryptedStream,
-                decryptionContext);
+                ReferenceEquals(result.Content, decryptionInput) ? this.contentStream : result.Content,
+                result.Context);
         }
 
         private async Task<EncryptionProperties> TryReadEncryptionPropertiesAsync()

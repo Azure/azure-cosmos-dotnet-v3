@@ -70,7 +70,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
 #if NET8_0_OR_GREATER
         /// <inheritdoc/>
-        void IStreamEncryptableItem.SetStreamDecryptableItem(StreamDecryptableItem item) => this.SetDecryptableItem(item);
+        void IStreamEncryptableItem.SetDecryptableItem(StreamDecryptableItem item) => this.SetDecryptableItem(item);
 #endif
 
         /// <inheritdoc/>

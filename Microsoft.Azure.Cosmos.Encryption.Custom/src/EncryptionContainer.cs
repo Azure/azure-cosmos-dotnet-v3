@@ -1114,8 +1114,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 #endif
             try
             {
-                (response.Content, _) = await EncryptionProcessor.DecryptItemAsync(
+                StreamDecryptionResult result = await EncryptionProcessor.DecryptItemAsync(
                     response.Content, this.Encryptor, diagnosticsContext, processor, cancellationToken);
+                response.Content = result.Content;
             }
             catch
             {
@@ -1176,7 +1177,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             try
             {
                 decryptable = await this.TakeStreamDecryptableItemAsync(response, cancellationToken);
-                item.SetStreamDecryptableItem(decryptable);
+                item.SetDecryptableItem(decryptable);
             }
             catch
             {

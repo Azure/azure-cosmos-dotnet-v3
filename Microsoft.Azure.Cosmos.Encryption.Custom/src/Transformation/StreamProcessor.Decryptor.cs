@@ -48,6 +48,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                 return input;
             }
 
+            return await this.DecryptJsonArrayToNewStreamAsync(input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task<Stream> DecryptJsonArrayToNewStreamAsync(
+            Stream input,
+            Encryptor encryptor,
+            CosmosDiagnosticsContext diagnosticsContext,
+            CancellationToken cancellationToken)
+        {
             long? originalPosition = input.CanSeek ? input.Position : null;
             PooledMemoryStream output = new (InitialBufferSize);
             try
@@ -120,7 +129,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             JsonReaderState readerState = new (JsonReaderOptions);
             JsonArrayTraversalState traversalState = JsonArrayTraversalState.CreateInitial();
 
-            bool isFinalBlock = false;
             int leftOver = 0;
 
             byte[] buffer = ArrayPool<byte>.Shared.Rent(InitialBufferSize);
@@ -130,42 +138,48 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 
             try
             {
-                while (!isFinalBlock)
+                while (true)
                 {
                     int bytesRead = await stream.ReadAsync(buffer.AsMemory(leftOver, buffer.Length - leftOver), cancellationToken).ConfigureAwait(false);
                     int dataLength = leftOver + bytesRead;
-                    isFinalBlock = bytesRead == 0;
+                    bool isFinalBlock = bytesRead == 0;
+                    int consumed = 0;
+                    ProcessResult result;
+                    do
+                    {
+                        result = JsonFeedStreamHelper.ProcessChunk(
+                            buffer.AsSpan(consumed, dataLength - consumed),
+                            isFinalBlock,
+                            ref readerState,
+                            ref traversalState,
+                            writeSegment);
+                        consumed += result.BytesConsumed;
 
-                    ProcessResult result = JsonFeedStreamHelper.ProcessChunk(
-                        buffer.AsSpan(0, dataLength),
-                        isFinalBlock,
-                        ref readerState,
-                        ref traversalState,
-                        writeSegment);
+                        if (result.ObjectCompleted)
+                        {
+                            await this.ProcessCapturedObjectAsync(
+                                objectBuffer,
+                                decryptedObjectBuffer,
+                                outputStream,
+                                encryptor,
+                                diagnosticsContext,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                    while (result.ObjectCompleted);
 
-                    leftOver = dataLength - result.BytesConsumed;
+                    if (isFinalBlock)
+                    {
+                        break;
+                    }
+
+                    leftOver = dataLength - consumed;
                     buffer = JsonFeedStreamHelper.HandleLeftOver(
                         buffer,
                         dataLength,
                         leftOver,
-                        result.BytesConsumed,
+                        consumed,
                         JsonFeedStreamHelper.MaximumBufferSize);
-
-                    if (isFinalBlock && leftOver > 0)
-                    {
-                        isFinalBlock = false;
-                    }
-
-                    if (result.ObjectCompleted)
-                    {
-                        await this.ProcessCapturedObjectAsync(
-                            objectBuffer,
-                            decryptedObjectBuffer,
-                            outputStream,
-                            encryptor,
-                            diagnosticsContext,
-                            cancellationToken).ConfigureAwait(false);
-                    }
                 }
             }
             finally
@@ -229,11 +243,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             if (EncryptionProcessor.IsLegacyAeadAlgorithm(encryptionProperties.EncryptionAlgorithm))
             {
                 using MemoryStream input = new (objectBytes, 0, length, writable: false);
-                (Stream decrypted, _) = await EncryptionProcessor.DecryptLegacyAeadAsync(
+                StreamDecryptionResult legacy = await EncryptionProcessor.DecryptLegacyAeadAsync(
                     input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
-                using (decrypted)
+                using (legacy.Content)
                 {
-                    await decrypted.CopyToAsync(outputStream, cancellationToken).ConfigureAwait(false);
+                    await legacy.Content.CopyToAsync(outputStream, cancellationToken).ConfigureAwait(false);
                 }
 
                 objectBuffer.Clear();
@@ -363,6 +377,33 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             catch (JsonException)
             {
                 return null;
+            }
+        }
+
+        internal async Task<StreamDecryptionResult> DecryptStreamAsync(
+            Stream input,
+            Encryptor encryptor,
+            EncryptionProperties properties,
+            CosmosDiagnosticsContext diagnosticsContext,
+            CancellationToken cancellationToken)
+        {
+            if (properties == null)
+            {
+                return new StreamDecryptionResult(input, null);
+            }
+
+            RentArrayBufferWriter writer = new (PooledStreamConfiguration.Current.StreamInitialCapacity);
+            try
+            {
+                DecryptionContext context = await this.DecryptStreamAsync(
+                    input, writer, encryptor, properties, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+                await input.DisposeAsync().ConfigureAwait(false);
+                return new StreamDecryptionResult(new ReadOnlyBufferWriterStream(writer), context);
+            }
+            catch
+            {
+                writer.Dispose();
+                throw;
             }
         }
 

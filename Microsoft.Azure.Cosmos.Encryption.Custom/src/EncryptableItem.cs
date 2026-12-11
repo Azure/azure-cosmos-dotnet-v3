@@ -42,7 +42,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// <summary>
         /// Takes ownership of the lazy write response.
         /// </summary>
-        void SetStreamDecryptableItem(StreamDecryptableItem item);
+        void SetDecryptableItem(StreamDecryptableItem item);
     }
 #endif
 }
