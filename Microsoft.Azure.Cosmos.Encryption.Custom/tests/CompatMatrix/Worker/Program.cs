@@ -14,6 +14,7 @@ namespace CompatMatrix
     using System.Reflection;
     using System.Security.Cryptography;
     using System.Text.Json;
+    using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos;
     using Microsoft.Azure.Cosmos.Encryption.Custom;
@@ -23,7 +24,7 @@ namespace CompatMatrix
     using Newtonsoft.Json.Linq;
     using CustomEncryptionKeyWrapMetadata = Microsoft.Azure.Cosmos.Encryption.Custom.EncryptionKeyWrapMetadata;
 
-    public static class Program
+    public static partial class Program
     {
 #if COMPAT_CURRENT
         private const string WorkerRole = "current";
@@ -96,6 +97,7 @@ namespace CompatMatrix
                     "identity" => EmitIdentity(),
                     "write" => await WriteAsync(arguments),
                     "read" => await ReadAsync(arguments),
+                    "change-feed" => await RunChangeFeedAsync(arguments),
                     _ => throw new InvalidOperationException($"Unknown worker action: {action}"),
                 };
 
@@ -401,14 +403,16 @@ namespace CompatMatrix
             Container encrypted,
             string documentId,
             string path,
-            string processor)
+            string processor,
+            CancellationToken cancellationToken = default)
         {
             if (path == "point")
             {
                 return (await encrypted.ReadItemAsync<Doc>(
                     documentId,
                     new PartitionKey(PartitionKeyValue),
-                    WithProcessor(new ItemRequestOptions(), processor))).Resource;
+                    WithProcessor(new ItemRequestOptions(), processor),
+                    cancellationToken)).Resource;
             }
 
             QueryDefinition query = path == "query"
@@ -427,7 +431,7 @@ namespace CompatMatrix
                 requestOptions: requestOptions);
             while (iterator.HasMoreResults)
             {
-                foreach (Doc document in await iterator.ReadNextAsync())
+                foreach (Doc document in await iterator.ReadNextAsync(cancellationToken))
                 {
                     if (document.id == documentId)
                     {
@@ -443,16 +447,18 @@ namespace CompatMatrix
             Container encrypted,
             string documentId,
             string path,
-            string processor)
+            string processor,
+            CancellationToken cancellationToken = default)
         {
             if (path == "point")
             {
                 using ResponseMessage response = await encrypted.ReadItemStreamAsync(
                     documentId,
                     new PartitionKey(PartitionKeyValue),
-                    WithProcessor(new ItemRequestOptions(), processor));
+                    WithProcessor(new ItemRequestOptions(), processor),
+                    cancellationToken);
                 response.EnsureSuccessStatusCode();
-                using JsonDocument payload = await JsonDocument.ParseAsync(response.Content);
+                using JsonDocument payload = await JsonDocument.ParseAsync(response.Content, cancellationToken: cancellationToken);
                 EnsureDecryptedJsonFidelity(payload.RootElement, documentId);
                 return;
             }
@@ -473,16 +479,11 @@ namespace CompatMatrix
                 requestOptions: requestOptions);
             while (iterator.HasMoreResults)
             {
-                using ResponseMessage response = await iterator.ReadNextAsync();
+                using ResponseMessage response = await iterator.ReadNextAsync(cancellationToken);
                 response.EnsureSuccessStatusCode();
-                using JsonDocument payload = await JsonDocument.ParseAsync(response.Content);
-                if (!payload.RootElement.TryGetProperty("Documents", out JsonElement documents) ||
-                    documents.ValueKind != JsonValueKind.Array)
-                {
-                    throw new CompatibilityOracleException("Decrypted feed response did not contain a Documents array.");
-                }
+                using JsonDocument payload = await JsonDocument.ParseAsync(response.Content, cancellationToken: cancellationToken);
 
-                foreach (JsonElement document in documents.EnumerateArray())
+                foreach (JsonElement document in GetFeedDocuments(payload))
                 {
                     if (document.TryGetProperty("id", out JsonElement id) &&
                         string.Equals(id.GetString(), documentId, StringComparison.Ordinal))
@@ -496,12 +497,15 @@ namespace CompatMatrix
             throw new CompatibilityOracleException($"Decrypted stream response did not contain document {documentId}.");
         }
 
-        private static void EnsureDecryptedJsonFidelity(JsonElement document, string documentId)
+        private static void EnsureDecryptedJsonFidelity(
+            JsonElement document,
+            string documentId,
+            string partitionKeyValue = PartitionKeyValue)
         {
             if (!document.TryGetProperty("id", out JsonElement id) ||
                 !string.Equals(id.GetString(), documentId, StringComparison.Ordinal) ||
                 !document.TryGetProperty("PK", out JsonElement partitionKey) ||
-                !string.Equals(partitionKey.GetString(), PartitionKeyValue, StringComparison.Ordinal))
+                !string.Equals(partitionKey.GetString(), partitionKeyValue, StringComparison.Ordinal))
             {
                 throw new CompatibilityOracleException("Decrypted JSON identity fields did not match the expected document.");
             }
@@ -537,13 +541,18 @@ namespace CompatMatrix
             return value.ValueKind == JsonValueKind.Undefined ? "<missing>" : value.GetRawText();
         }
 
-        private static async Task<JObject> ReadRawAsync(Container plain, string documentId)
+        private static async Task<JObject> ReadRawAsync(
+            Container plain,
+            string documentId,
+            string partitionKeyValue = PartitionKeyValue,
+            CancellationToken cancellationToken = default)
         {
             try
             {
                 return (await plain.ReadItemAsync<JObject>(
                     documentId,
-                    new PartitionKey(PartitionKeyValue))).Resource;
+                    new PartitionKey(partitionKeyValue),
+                    cancellationToken: cancellationToken)).Resource;
             }
             catch (CosmosException exception) when (exception.StatusCode == HttpStatusCode.NotFound)
             {
@@ -615,7 +624,10 @@ namespace CompatMatrix
             }
         }
 
-        private static void EnsureDocumentMatches(Doc actual, string documentId)
+        private static void EnsureDocumentMatches(
+            Doc actual,
+            string documentId,
+            string partitionKeyValue = PartitionKeyValue)
         {
             if (actual == null)
             {
@@ -623,7 +635,7 @@ namespace CompatMatrix
             }
 
             string actualSignature = GetSignature(actual);
-            string expectedSignature = GetSignature(BuildDocument(documentId));
+            string expectedSignature = GetSignature(BuildDocument(documentId, partitionKeyValue));
             if (!string.Equals(actualSignature, expectedSignature, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(
@@ -739,12 +751,12 @@ namespace CompatMatrix
 #endif
         }
 
-        private static Doc BuildDocument(string documentId)
+        private static Doc BuildDocument(string documentId, string partitionKeyValue = PartitionKeyValue)
         {
             return new Doc
             {
                 id = documentId,
-                PK = PartitionKeyValue,
+                PK = partitionKeyValue,
                 NonSensitive = "plain",
                 Sensitive = $"secret::{documentId}",
                 PlainEscaped = PlainEscapedValue,

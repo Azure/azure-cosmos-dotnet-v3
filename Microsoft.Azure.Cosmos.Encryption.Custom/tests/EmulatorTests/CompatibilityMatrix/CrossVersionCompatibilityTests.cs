@@ -21,6 +21,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
     public class CrossVersionCompatibilityTests
     {
         private const string RunMatrixEnvironmentVariable = "COSMOS_RUN_COMPAT_MATRIX";
+        private const string RunBatchEnvironmentVariable = "COSMOS_RUN_COMPAT_BATCH";
         private static readonly TimeSpan MatrixTimeout = TimeSpan.FromMinutes(12);
         private static readonly TimeSpan CleanupTimeout = TimeSpan.FromMinutes(2);
 
@@ -68,6 +69,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 "--database=" + databaseId,
             };
 
+            DirectoryInfo tokenDirectory = null;
             Exception primaryFailure = null;
             try
             {
@@ -101,6 +103,29 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                             .Prepend("--action=read")
                             .ToArray()),
                     GetReadScenarios("current", "released"));
+
+                tokenDirectory = Directory.CreateTempSubdirectory("cosmos-compat-change-feed-");
+                bool runBatch = string.Equals(Environment.GetEnvironmentVariable(RunBatchEnvironmentVariable), "1", StringComparison.Ordinal);
+                if (!runBatch)
+                {
+                    this.TestContext.WriteLine($"Batch rollback not run. Set {RunBatchEnvironmentVariable}=1 on source with the batch routing change.");
+                }
+
+                string[] changeFeedArguments = commonArguments.Concat(new[]
+                {
+                    "--action=change-feed",
+                    "--token-directory=" + tokenDirectory.FullName,
+                    "--batch-rollback=" + (runBatch ? "true" : "false"),
+                }).ToArray();
+                foreach (string stage in new[] { "checkpoint", "resume" })
+                {
+                    foreach (string role in new[] { "released", "current" })
+                    {
+                        ValidateObservations(
+                            await RunAsync(role, key, changeFeedArguments.Append("--stage=" + stage).ToArray()),
+                            GetChangeFeedScenarios(stage, role, runBatch));
+                    }
+                }
             }
             catch (Exception exception)
             {
@@ -111,7 +136,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             {
                 try
                 {
-                    await DeleteDatabaseAsync(databaseId, endpoint, key);
+                    try
+                    {
+                        tokenDirectory?.Delete(recursive: true);
+                    }
+                    finally
+                    {
+                        await DeleteDatabaseAsync(databaseId, endpoint, key);
+                    }
                 }
                 catch (Exception cleanupException) when (primaryFailure != null)
                 {
@@ -121,6 +153,42 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
         }
 
         public TestContext TestContext { get; set; }
+
+        private static IReadOnlyCollection<string> GetChangeFeedScenarios(string stage, string role, bool runBatch)
+        {
+            string writer = stage == "checkpoint" ? role : role == "released" ? "current" : "released";
+            List<string> scenarios = new()
+            {
+                $"change-feed:{stage}:{writer}-Newtonsoft",
+                $"change-feed:{stage}:{writer}-Stream",
+            };
+            if (stage == "resume")
+            {
+                scenarios.Add($"change-feed:push:{writer}->{role}:Newtonsoft");
+                if (role == "current")
+                {
+                    scenarios.Add($"change-feed:push:{writer}->{role}:Stream");
+                }
+            }
+
+            if (runBatch)
+            {
+                if (stage == "checkpoint" && role == "current")
+                {
+                    scenarios.Add("batch-rollback:write:Newtonsoft");
+                    scenarios.Add("batch-rollback:write:Stream");
+                }
+                else if (stage == "resume" && role == "released")
+                {
+                    scenarios.Add("batch-rollback:read:Newtonsoft:point");
+                    scenarios.Add("batch-rollback:read:Newtonsoft:feed");
+                    scenarios.Add("batch-rollback:read:Stream:point");
+                    scenarios.Add("batch-rollback:read:Stream:feed");
+                }
+            }
+
+            return scenarios;
+        }
 
         private static void ValidateObservations(
             IReadOnlyList<CompatibilityMatrixRecord> records,
