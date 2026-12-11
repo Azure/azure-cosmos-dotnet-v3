@@ -891,9 +891,10 @@ namespace Microsoft.Azure.Cosmos.Encryption
                     throw new ArgumentException($"Invalid path '{patchOperation.Path}'.");
                 }
 
-                // get the top level path's encryption setting.
+                // Split before decoding, and decode ~1 before ~0 so literal escape sequences are not decoded twice.
+                string propertyName = patchOperation.Path.Split('/')[1].Replace("~1", "/").Replace("~0", "~");
                 EncryptionSettingForProperty encryptionSettingForProperty = encryptionSettings.GetEncryptionSettingForProperty(
-                    patchOperation.Path.Split('/')[1]);
+                    propertyName);
 
                 // non-encrypted path
                 if (encryptionSettingForProperty == null)
@@ -914,7 +915,7 @@ namespace Microsoft.Azure.Cosmos.Encryption
                 Stream encryptedPropertyValue = await EncryptionProcessor.EncryptValueStreamAsync(
                     valueStreamToEncrypt: valueParam,
                     encryptionSettingForProperty: encryptionSettingForProperty,
-                    shouldEscape: patchOperation.Path.Split('/')[1] == "id",
+                    shouldEscape: propertyName == "id",
                     cancellationToken: cancellationToken);
 
                 propertiesEncryptedCount++;

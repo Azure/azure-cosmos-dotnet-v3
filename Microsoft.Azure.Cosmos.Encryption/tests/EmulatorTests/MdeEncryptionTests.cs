@@ -3035,6 +3035,141 @@ namespace Microsoft.Azure.Cosmos.Encryption.EmulatorTests
                 "A fresh service read must observe the exact patch effect without changing other properties.");
         }
 
+        [DataTestMethod]
+        [DataRow("Item", true)]
+        [DataRow("Stream", false)]
+        [DataRow("Batch", true)]
+        [DataRow("Bulk", false)]
+        [TestCategory("Windows")]
+        public async Task EncryptionPatchEscapedPropertyNames(string operationMode, bool useGateway)
+        {
+            using CosmosClient patchClient = TestCommon.CreateCosmosClient(builder =>
+            {
+                if (useGateway)
+                {
+                    builder.WithConnectionModeGateway();
+                }
+                else
+                {
+                    builder.WithConnectionModeDirect();
+                }
+
+                builder.WithBulkExecution(operationMode == "Bulk");
+            }).WithEncryption(new TestKeyEncryptionKeyResolver(), TestKeyEncryptionKeyResolver.Id);
+
+            Database patchDatabase = patchClient.GetDatabase(MdeEncryptionTests.database.Id);
+            string[] protectedPaths = { "/Sensitive~Field", "/Sensitive~1Field", "/Sensitive~Object", "/Sensitive" };
+            Container patchContainer = await patchDatabase.CreateContainerAsync(
+                new ContainerProperties(Guid.NewGuid().ToString(), "/PK")
+                {
+                    ClientEncryptionPolicy = new ClientEncryptionPolicy(
+                        protectedPaths.Select(path => new ClientEncryptionIncludedPath
+                        {
+                            Path = path,
+                            ClientEncryptionKeyId = "key1",
+                            EncryptionType = "Randomized",
+                            EncryptionAlgorithm = DataEncryptionAlgorithm.AeadAes256CbcHmacSha256,
+                        }).ToList(),
+                        2),
+                },
+                400);
+
+            JObject document = new JObject
+            {
+                ["id"] = Guid.NewGuid().ToString(),
+                ["PK"] = "pk",
+                ["Sensitive~Field"] = "initial protected value",
+                ["Sensitive~1Field"] = "initial literal escape",
+                ["Sensitive~Object"] = new JObject { ["child/name"] = "initial nested value" },
+                ["Sensitive"] = "initial control value",
+                ["Plain~Field"] = "initial public value",
+                ["Untouched"] = "unchanged",
+            };
+            string id = document.Value<string>("id");
+            PartitionKey partitionKey = new PartitionKey("pk");
+            ItemResponse<JObject> createResponse = await patchContainer.CreateItemAsync(document, partitionKey);
+
+            User readOnlyUser = (await patchDatabase.CreateUserAsync(Guid.NewGuid().ToString())).User;
+            PermissionProperties permission = await readOnlyUser.CreatePermissionAsync(
+                new PermissionProperties("read", PermissionMode.Read, patchContainer));
+            using CosmosClient readOnlyClient = TestCommon.CreateCosmosClient(permission.Token);
+            Container readOnlyContainer = readOnlyClient.GetContainer(patchDatabase.Id, patchContainer.Id);
+
+            List<PatchOperation> operations = new List<PatchOperation>
+            {
+                PatchOperation.Replace("/Sensitive~0Field", "updated protected value"),
+                PatchOperation.Set("/Sensitive~01Field", "updated literal escape"),
+                PatchOperation.Replace("/Sensitive~0Object/child~1name", "updated nested value"),
+                PatchOperation.Add("/Sensitive", "updated control value"),
+                PatchOperation.Set("/Plain~0Field", "updated public value"),
+            };
+
+            switch (operationMode)
+            {
+                case "Item":
+                case "Bulk":
+                    ItemResponse<JObject> itemPatchResponse = await patchContainer.PatchItemAsync<JObject>(
+                        id, partitionKey, operations);
+                    Assert.AreEqual(HttpStatusCode.OK, itemPatchResponse.StatusCode);
+                    break;
+
+                case "Stream":
+                    using (ResponseMessage streamPatchResponse = await patchContainer.PatchItemStreamAsync(
+                        id, partitionKey, operations))
+                    {
+                        Assert.AreEqual(HttpStatusCode.OK, streamPatchResponse.StatusCode);
+                    }
+
+                    break;
+
+                case "Batch":
+                    using (TransactionalBatchResponse batchPatchResponse = await patchContainer.CreateTransactionalBatch(partitionKey)
+                        .PatchItem(id, operations)
+                        .ExecuteAsync())
+                    {
+                        Assert.IsTrue(batchPatchResponse.IsSuccessStatusCode);
+                    }
+
+                    break;
+
+                default:
+                    throw new ArgumentException($"Unknown operation mode '{operationMode}'.", nameof(operationMode));
+            }
+
+            JObject expectedDocument = (JObject)document.DeepClone();
+            expectedDocument["Sensitive~Field"] = "updated protected value";
+            expectedDocument["Sensitive~1Field"] = "updated literal escape";
+            expectedDocument["Sensitive~Object"]["child/name"] = "updated nested value";
+            expectedDocument["Sensitive"] = "updated control value";
+            expectedDocument["Plain~Field"] = "updated public value";
+
+            ItemResponse<JObject> decryptedResponse = await patchContainer.ReadItemAsync<JObject>(id, partitionKey);
+            foreach (JProperty property in expectedDocument.Properties())
+            {
+                Assert.IsTrue(JToken.DeepEquals(property.Value, decryptedResponse.Resource[property.Name]),
+                    $"Unexpected value for property '{property.Name}'.");
+            }
+
+            Assert.AreNotEqual(createResponse.ETag, decryptedResponse.ETag);
+            Assert.IsFalse(string.IsNullOrEmpty(decryptedResponse.Headers.Session));
+            ItemResponse<JObject> rawResponse = await readOnlyContainer.ReadItemAsync<JObject>(
+                id,
+                partitionKey,
+                new ItemRequestOptions { SessionToken = decryptedResponse.Headers.Session });
+            Assert.AreEqual(decryptedResponse.ETag, rawResponse.ETag);
+            foreach (string propertyName in new[] { "Sensitive~Field", "Sensitive~1Field", "Sensitive" })
+            {
+                Assert.AreEqual(JTokenType.String, rawResponse.Resource[propertyName].Type);
+                Assert.AreNotEqual(expectedDocument.Value<string>(propertyName), rawResponse.Resource.Value<string>(propertyName),
+                    "A reader without encryption keys must not receive the protected PATCH value in plaintext.");
+            }
+
+            Assert.AreEqual(JTokenType.String, rawResponse.Resource["Sensitive~Object"]["child/name"].Type);
+            Assert.AreNotEqual("updated nested value", rawResponse.Resource["Sensitive~Object"]["child/name"].Value<string>());
+            Assert.AreEqual("updated public value", rawResponse.Resource.Value<string>("Plain~Field"));
+            Assert.AreEqual("unchanged", rawResponse.Resource.Value<string>("Untouched"));
+        }
+
         private sealed class PatchRequestHandler : RequestHandler
         {
             private int patchCount;
