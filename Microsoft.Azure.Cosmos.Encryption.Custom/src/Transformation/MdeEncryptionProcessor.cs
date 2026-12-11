@@ -143,6 +143,26 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
         }
 
 #if NET8_0_OR_GREATER
+        internal async Task<StreamDecryptionResult> DecryptStreamItemAsync(
+            Stream input,
+            Encryptor encryptor,
+            CosmosDiagnosticsContext diagnosticsContext,
+            CancellationToken cancellationToken)
+        {
+            EncryptionProperties properties = await EncryptionPropertiesStreamReader.ReadAsync(
+                input, PooledJsonSerializer.SerializerOptions, cancellationToken).ConfigureAwait(false);
+            if (EncryptionProcessor.IsLegacyAeadAlgorithm(properties?.EncryptionAlgorithm))
+            {
+                return await EncryptionProcessor.DecryptLegacyAeadAsync(
+                    input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+            }
+
+            using IDisposable selectionScope = diagnosticsContext.CreateScope(
+                CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + nameof(JsonProcessor.Stream));
+            return await this.StreamProcessor.DecryptStreamAsync(
+                input, encryptor, properties, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+        }
+
         public async Task<Stream> DecryptJsonArrayStreamAsync(
             Stream input,
             Encryptor encryptor,
