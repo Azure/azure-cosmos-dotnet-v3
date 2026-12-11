@@ -17,6 +17,7 @@
     <Compile Include="..\Worker\Program.cs" Link="Program.cs" />
     <Compile Include="..\Worker\KeyProviders.cs" Link="KeyProviders.cs" />
     <Compile Include="..\..\EmulatorTests\CompatibilityMatrix\CompatibilityMatrixEndpoint.cs" Link="CompatibilityMatrixEndpoint.cs" />
+    <Compile Include="..\..\EmulatorTests\CompatibilityMatrix\CompatibilityMatrixReadOracle.cs" Link="CompatibilityMatrixReadOracle.cs" />
     <Compile Include="..\..\EmulatorTests\CompatibilityMatrix\CompatibilityMatrixStreamReadOracle.cs" Link="CompatibilityMatrixStreamReadOracle.cs" />
   </ItemGroup>
 

@@ -78,6 +78,102 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             CompatibilityMatrixWorkerRunner.ValidateDependencyClosure(workers["current"], "project", expectedVersion: null);
         }
 
+        [TestMethod]
+        public async Task ValidateReadPages_ResumesFromReturnedTokensIncludingAnEmptyPage()
+        {
+            List<string> requests = new();
+            await CompatibilityMatrixReadOracle.ValidatePagesAsync(
+                continuation =>
+                {
+                    requests.Add(continuation);
+                    return Task.FromResult<(IReadOnlyList<string>, string)>(continuation switch
+                    {
+                        null => (Array.Empty<string>(), "empty"),
+                        "empty" => (new[] { "mde", "aead" }, "mixed"),
+                        "mixed" => (new[] { "other" }, null),
+                        _ => throw new AssertFailedException("A continuation not returned by a page was used."),
+                    });
+                },
+                new[] { "mde", "aead", "other" },
+                requiredOnOnePage: new[] { "mde", "aead" },
+                requireContinuation: true);
+
+            CollectionAssert.AreEqual(new[] { null, "empty", "mixed" }, requests);
+        }
+
+        [DataTestMethod]
+        [DataRow("mde", "Unexpected or duplicate")]
+        [DataRow("unrelated", "Unexpected or duplicate")]
+        [DataRow("", "omitted")]
+        [DataRow("aead", "No decrypted page contained")]
+        public async Task ValidateReadPages_RejectsIncompleteRepeatedOrSplitResults(string secondPageId, string message)
+        {
+            InvalidOperationException error = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => CompatibilityMatrixReadOracle.ValidatePagesAsync(
+                    continuation => Task.FromResult<(IReadOnlyList<string>, string)>(
+                        continuation == null
+                            ? (new[] { "mde" }, "next")
+                            : (secondPageId == "" ? Array.Empty<string>() : new[] { secondPageId }, null)),
+                    new[] { "mde", "aead" },
+                    requiredOnOnePage: new[] { "mde", "aead" }));
+            StringAssert.Contains(error.Message, message);
+        }
+
+        [DataTestMethod]
+        [DataRow(null, "did not exercise continuation")]
+        [DataRow("repeated", "token repeated")]
+        public async Task ValidateReadPages_RejectsMissingOrRepeatedContinuation(string token, string message)
+        {
+            InvalidOperationException error = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => CompatibilityMatrixReadOracle.ValidatePagesAsync(
+                    continuation => Task.FromResult<(IReadOnlyList<string>, string)>(
+                        (continuation == null ? new[] { "mde" } : Array.Empty<string>(), token)),
+                    new[] { "mde" },
+                    requireContinuation: true));
+            StringAssert.Contains(error.Message, message);
+        }
+
+        [DataTestMethod]
+        [DataRow("Stream", true, false, "feed", "Stream")]
+        [DataRow("Stream", false, true, "query", "Newtonsoft")]
+        [DataRow("Stream", true, true, "query", "Newtonsoft")]
+        [DataRow("Stream", false, false, "query", null)]
+        [DataRow("Stream", false, true, "point", null)]
+        [DataRow("Stream", false, true, "feed", null)]
+        [DataRow("Stream", true, true, "feed", null)]
+        [DataRow("Newtonsoft", false, true, "feed", "Newtonsoft")]
+        [DataRow("Newtonsoft", true, true, "query", null)]
+        public void ValidateReadProcessor_FallbackRequiresFilteredQueryAndNewtonsoftEvidence(
+            string requestedProcessor,
+            bool observedStream,
+            bool observedNewtonsoft,
+            string readPath,
+            string expectedProcessor)
+        {
+            List<string> scopes = new() { "EncryptionProcessor.Encrypt.Mde.Newtonsoft" };
+            if (observedStream)
+            {
+                scopes.Add("EncryptionProcessor.Decrypt.Mde.Stream");
+            }
+
+            if (observedNewtonsoft)
+            {
+                scopes.Add("EncryptionProcessor.Decrypt.Mde.Newtonsoft");
+            }
+
+            if (expectedProcessor == null)
+            {
+                Assert.ThrowsException<InvalidOperationException>(
+                    () => CompatibilityMatrixReadOracle.ValidateMdeDecryptProcessor(scopes, requestedProcessor, readPath));
+            }
+            else
+            {
+                Assert.AreEqual(
+                    expectedProcessor,
+                    CompatibilityMatrixReadOracle.ValidateMdeDecryptProcessor(scopes, requestedProcessor, readPath));
+            }
+        }
+
         [DataTestMethod]
         [DataRow("https://127.0.0.1:8081", "127.0.0.1")]
         [DataRow("https://localhost:8081", "127.0.0.1")]
