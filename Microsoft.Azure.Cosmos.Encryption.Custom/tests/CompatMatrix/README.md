@@ -13,6 +13,8 @@ On source that includes the [batch routing change](https://github.com/Azure/azur
 
 The Current worker checks the actual MDE processor separately for writes, typed reads, and stream reads. An explicit Newtonsoft request must use Newtonsoft. A Stream request must use Stream for point reads and unfiltered feeds; filtered queries may fall back to Newtonsoft.
 
+Typed and stream queries check complete, duplicate-free results. For unfiltered item feeds, both APIs also require a page containing both peer encryption families and a separate one-item-page pass that resumes from returned continuation tokens until the full fixture is read. Stream checks cover escaped names and values, nested JSON, and exact numeric representations.
+
 Before running this layer, build the Current worker from a checkout that includes both [feed processor scopes](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6262) and the [focused item/feed change](https://github.com/adamnova/azure-cosmos-dotnet-v3/commit/ab86f492ec7d8facd1ac7dd31a566db8e1eef3d8) with its migration and Preview 07 prerequisites. The scopes report which processor ran. Item/feed keeps Stream selected for read-only or nonseekable pages and handles legacy AEAD documents within mixed pages. Record the exact integrated production revision with the test results.
 
 The workers are built automatically by `Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests.csproj` and are registered in `Microsoft.Azure.Cosmos.sln` under `Encryption.Custom`. Their solution configuration mappings match the emulator tests so that Release solution builds produce the Release worker paths recorded in `CompatMatrix.Workers.txt`. No local package feed, custom NuGet configuration, or standalone launcher is required. The emulator account key is supplied to child processes through the `COSMOS_COMPAT_MATRIX_KEY` environment variable rather than command-line arguments.
@@ -32,7 +34,7 @@ try {
 }
 ```
 
-Building or running the offline infrastructure tests verifies the harness, not emulator compatibility.
+Building or running the offline infrastructure tests verifies the harness, including the JSON, page and processor checks against synthetic inputs. It does not verify emulator compatibility.
 
 ## Worker transport design
 

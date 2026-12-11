@@ -36,6 +36,8 @@ namespace CompatMatrix
         private const string AccountKeyEnvironmentVariable = "COSMOS_COMPAT_MATRIX_KEY";
         private const string StreamPropertyName = "encryption-json-processor";
         private const string PartitionKeyValue = "compat-matrix";
+        private const string MatrixCurrentRole = "current";
+        private const string MatrixReleasedRole = "released";
         private const string KeyContainerId = "keys";
         private const string ItemContainerId = "items";
         private const string MdeFamily = "MDE";
@@ -232,7 +234,7 @@ namespace CompatMatrix
         {
             WorkerSettings settings = WorkerSettings.Create(arguments);
             string writer = GetRequired(arguments, "writer");
-            if (writer != "released" && writer != "current")
+            if (writer != MatrixReleasedRole && writer != MatrixCurrentRole)
             {
                 throw new InvalidOperationException($"Unknown writer role: {writer}");
             }
@@ -256,19 +258,17 @@ namespace CompatMatrix
                         string documentId = GetDocumentId(writer, scenario.Family, scenario.WriteProcessor);
                         EnsureRawEncrypted(await ReadRawAsync(plain, documentId), scenario.Family);
 
-                        Doc document = null;
                         List<string> typedReadScopes = await CaptureScopesAsync(async () =>
                         {
-                            document = await ReadDocumentAsync(encrypted, documentId, path, scenario.ReadProcessor);
+                            Doc document = await ReadDocumentAsync(
+                                encrypted, documentId, path, scenario.ReadProcessor, writer: writer);
+                            EnsureDocumentMatches(document, documentId);
                         });
-                        EnsureDocumentMatches(document, documentId);
                         string typedActualProcessor = EnsureDecryptProcessorScopes(
                             typedReadScopes,
                             scenario.Family,
                             scenario.ReadProcessor,
-                            allowNewtonsoftFallback:
-                                scenario.ReadProcessor == StreamProcessor &&
-                                path == "query");
+                            readPath: path);
 
                         List<string> streamReadScopes = await CaptureScopesAsync(async () =>
                         {
@@ -276,15 +276,14 @@ namespace CompatMatrix
                                 encrypted,
                                 documentId,
                                 path,
-                                scenario.ReadProcessor);
+                                scenario.ReadProcessor,
+                                writer: writer);
                         });
                         string streamActualProcessor = EnsureDecryptProcessorScopes(
                             streamReadScopes,
                             scenario.Family,
                             scenario.ReadProcessor,
-                            allowNewtonsoftFallback:
-                                scenario.ReadProcessor == StreamProcessor &&
-                                path == "query");
+                            readPath: path);
                         string actualProcessors =
                             $"typed={typedActualProcessor},stream={streamActualProcessor}";
 
@@ -316,10 +315,17 @@ namespace CompatMatrix
 
         private static IEnumerable<WriteScenario> GetWriteScenarios()
         {
+            return GetWriteScenarios(WorkerRole);
+        }
+
+        private static IEnumerable<WriteScenario> GetWriteScenarios(string writer)
+        {
             yield return new WriteScenario(MdeFamily, NewtonsoftProcessor);
-#if COMPAT_CURRENT
-            yield return new WriteScenario(MdeFamily, StreamProcessor);
-#endif
+            if (writer == MatrixCurrentRole)
+            {
+                yield return new WriteScenario(MdeFamily, StreamProcessor);
+            }
+
             yield return new WriteScenario(AeadFamily, NewtonsoftProcessor);
         }
 
@@ -404,7 +410,8 @@ namespace CompatMatrix
             string documentId,
             string path,
             string processor,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string writer = null)
         {
             if (path == "point")
             {
@@ -418,29 +425,33 @@ namespace CompatMatrix
             QueryDefinition query = path == "query"
                 ? new QueryDefinition("SELECT * FROM c WHERE c.id = @id").WithParameter("@id", documentId)
                 : null;
-            QueryRequestOptions requestOptions = WithProcessor(
-                new QueryRequestOptions
-                {
-                    PartitionKey = new PartitionKey(PartitionKeyValue),
-                    MaxItemCount = 1,
-                },
-                processor);
-            using FeedIterator<Doc> iterator = encrypted.GetItemQueryIterator<Doc>(
-                queryDefinition: query,
-                continuationToken: null,
-                requestOptions: requestOptions);
-            while (iterator.HasMoreResults)
+            Doc result = null;
+            await VerifyReadPagesAsync(documentId, path, writer, async (pageSize, continuation) =>
             {
-                foreach (Doc document in await iterator.ReadNextAsync(cancellationToken))
+                using FeedIterator<Doc> iterator = encrypted.GetItemQueryIterator<Doc>(
+                    queryDefinition: query,
+                    continuationToken: continuation,
+                    requestOptions: CreateReadPageOptions(pageSize, processor));
+                FeedResponse<Doc> page = await iterator.ReadNextAsync(cancellationToken);
+                List<string> ids = new();
+                foreach (Doc document in page)
                 {
+                    if (!ShouldVerifyPageItem(path, writer, documentId, document.id))
+                    {
+                        continue;
+                    }
+
+                    EnsureDocumentMatches(document, document.id);
+                    ids.Add(document.id);
                     if (document.id == documentId)
                     {
-                        return document;
+                        result = document;
                     }
                 }
-            }
 
-            return null;
+                return (ids, page.ContinuationToken);
+            });
+            return result;
         }
 
         private static async Task EnsureDecryptedJsonFidelityAsync(
@@ -448,7 +459,8 @@ namespace CompatMatrix
             string documentId,
             string path,
             string processor,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string writer = null)
         {
             if (path == "point")
             {
@@ -466,35 +478,76 @@ namespace CompatMatrix
             QueryDefinition query = path == "query"
                 ? new QueryDefinition("SELECT * FROM c WHERE c.id = @id").WithParameter("@id", documentId)
                 : null;
-            QueryRequestOptions requestOptions = WithProcessor(
-                new QueryRequestOptions
-                {
-                    PartitionKey = new PartitionKey(PartitionKeyValue),
-                    MaxItemCount = 1,
-                },
-                processor);
-            using FeedIterator iterator = encrypted.GetItemQueryStreamIterator(
-                queryDefinition: query,
-                continuationToken: null,
-                requestOptions: requestOptions);
-            while (iterator.HasMoreResults)
+            await VerifyReadPagesAsync(documentId, path, writer, async (pageSize, continuation) =>
             {
+                using FeedIterator iterator = encrypted.GetItemQueryStreamIterator(
+                    queryDefinition: query,
+                    continuationToken: continuation,
+                    requestOptions: CreateReadPageOptions(pageSize, processor));
                 using ResponseMessage response = await iterator.ReadNextAsync(cancellationToken);
                 response.EnsureSuccessStatusCode();
                 using JsonDocument payload = await JsonDocument.ParseAsync(response.Content, cancellationToken: cancellationToken);
-
+                List<string> ids = new();
                 foreach (JsonElement document in GetFeedDocuments(payload))
                 {
-                    if (document.TryGetProperty("id", out JsonElement id) &&
-                        string.Equals(id.GetString(), documentId, StringComparison.Ordinal))
+                    string id = document.GetProperty("id").GetString();
+                    if (ShouldVerifyPageItem(path, writer, documentId, id))
                     {
-                        EnsureDecryptedJsonFidelity(document, documentId);
-                        return;
+                        EnsureDecryptedJsonFidelity(document, id);
+                        ids.Add(id);
                     }
                 }
+
+                return (ids, response.Headers.ContinuationToken);
+            });
+        }
+
+        private static QueryRequestOptions CreateReadPageOptions(int pageSize, string processor)
+        {
+            return WithProcessor(
+                new QueryRequestOptions
+                {
+                    PartitionKey = new PartitionKey(PartitionKeyValue),
+                    MaxItemCount = pageSize,
+                },
+                processor);
+        }
+
+        private static bool ShouldVerifyPageItem(string path, string writer, string targetId, string actualId)
+        {
+            return path != "feed" || writer != null || actualId == targetId;
+        }
+
+        private static async Task VerifyReadPagesAsync(
+            string documentId,
+            string path,
+            string writer,
+            Func<int, string, Task<(IReadOnlyList<string> Ids, string Continuation)>> readPageAsync)
+        {
+            if (path != "feed" || writer == null)
+            {
+                await CompatibilityMatrixReadOracle.ValidatePagesAsync(
+                    continuation => readPageAsync(1, continuation),
+                    new[] { documentId });
+                return;
             }
 
-            throw new CompatibilityOracleException($"Decrypted stream response did not contain document {documentId}.");
+            string[] expectedIds = new[] { MatrixReleasedRole, MatrixCurrentRole }
+                .SelectMany(role => GetWriteScenarios(role).Select(scenario => GetDocumentId(role, scenario.Family, scenario.Processor)))
+                .ToArray();
+            string[] mixedPageIds =
+            {
+                GetDocumentId(writer, MdeFamily, NewtonsoftProcessor),
+                GetDocumentId(writer, AeadFamily, NewtonsoftProcessor),
+            };
+            await CompatibilityMatrixReadOracle.ValidatePagesAsync(
+                continuation => readPageAsync(expectedIds.Length, continuation),
+                expectedIds,
+                requiredOnOnePage: mixedPageIds);
+            await CompatibilityMatrixReadOracle.ValidatePagesAsync(
+                continuation => readPageAsync(1, continuation),
+                expectedIds,
+                requireContinuation: true);
         }
 
         private static void EnsureDecryptedJsonFidelity(
@@ -502,43 +555,9 @@ namespace CompatMatrix
             string documentId,
             string partitionKeyValue = PartitionKeyValue)
         {
-            if (!document.TryGetProperty("id", out JsonElement id) ||
-                !string.Equals(id.GetString(), documentId, StringComparison.Ordinal) ||
-                !document.TryGetProperty("PK", out JsonElement partitionKey) ||
-                !string.Equals(partitionKey.GetString(), partitionKeyValue, StringComparison.Ordinal))
-            {
-                throw new CompatibilityOracleException("Decrypted JSON identity fields did not match the expected document.");
-            }
-
-            string expectedLong = EncryptedLongValue.ToString(CultureInfo.InvariantCulture);
-            if (!document.TryGetProperty("EncLong", out JsonElement longValue) ||
-                longValue.ValueKind != JsonValueKind.Number ||
-                !string.Equals(longValue.GetRawText(), expectedLong, StringComparison.Ordinal))
-            {
-                throw new CompatibilityOracleException(
-                    $"Decrypted EncLong did not preserve its exact JSON integer representation: {GetRawTextOrMissing(longValue)}");
-            }
-
-            if (!document.TryGetProperty("EncIntegralDouble", out JsonElement integralDouble) ||
-                integralDouble.ValueKind != JsonValueKind.Number ||
-                !string.Equals(integralDouble.GetRawText(), "5.0", StringComparison.Ordinal))
-            {
-                throw new CompatibilityOracleException(
-                    $"Decrypted EncIntegralDouble did not preserve its exact JSON double representation: {GetRawTextOrMissing(integralDouble)}");
-            }
-
-            if (!document.TryGetProperty("EncNormalDouble", out JsonElement normalDouble) ||
-                normalDouble.ValueKind != JsonValueKind.Number ||
-                !string.Equals(normalDouble.GetRawText(), "1234.5", StringComparison.Ordinal))
-            {
-                throw new CompatibilityOracleException(
-                    $"Decrypted EncNormalDouble did not preserve its exact JSON double representation: {GetRawTextOrMissing(normalDouble)}");
-            }
-        }
-
-        private static string GetRawTextOrMissing(JsonElement value)
-        {
-            return value.ValueKind == JsonValueKind.Undefined ? "<missing>" : value.GetRawText();
+            Doc expected = BuildDocument(documentId, partitionKeyValue);
+            using JsonDocument expectedPayload = JsonDocument.Parse(JsonConvert.SerializeObject(expected));
+            CompatibilityMatrixStreamReadOracle.Validate(document, expectedPayload.RootElement);
         }
 
         private static async Task<JObject> ReadRawAsync(
@@ -715,38 +734,26 @@ namespace CompatMatrix
             string requestedProcessor,
             bool allowNewtonsoftFallback)
         {
+            return EnsureDecryptProcessorScopes(scopes, family, requestedProcessor, allowNewtonsoftFallback ? "query" : null);
+        }
+
+        private static string EnsureDecryptProcessorScopes(
+            IReadOnlyCollection<string> scopes,
+            string family,
+            string requestedProcessor,
+            string readPath)
+        {
 #if COMPAT_CURRENT
             if (family != MdeFamily)
             {
                 return requestedProcessor;
             }
 
-            string streamScope = "EncryptionProcessor.Decrypt.Mde." + StreamProcessor;
-            string newtonsoftScope = "EncryptionProcessor.Decrypt.Mde." + NewtonsoftProcessor;
-            bool streamObserved = scopes.Contains(streamScope, StringComparer.Ordinal);
-            bool newtonsoftObserved = scopes.Contains(newtonsoftScope, StringComparer.Ordinal);
-            if (requestedProcessor == NewtonsoftProcessor)
-            {
-                EnsureProcessorScopes(scopes, family, DecryptOperation, NewtonsoftProcessor);
-                return NewtonsoftProcessor;
-            }
-
-            if (streamObserved && !newtonsoftObserved)
-            {
-                return StreamProcessor;
-            }
-
-            if (allowNewtonsoftFallback && newtonsoftObserved)
-            {
-                return NewtonsoftProcessor;
-            }
-
-            throw new InvalidOperationException(
-                $"Requested {requestedProcessor} decrypt processor was not observed without an unexpected fallback. Scopes=[{string.Join(", ", scopes)}]");
+            return CompatibilityMatrixReadOracle.ValidateMdeDecryptProcessor(scopes, requestedProcessor, readPath);
 #else
             _ = scopes;
             _ = family;
-            _ = allowNewtonsoftFallback;
+            _ = readPath;
             return requestedProcessor;
 #endif
         }
