@@ -143,7 +143,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
         }
 
 #if NET8_0_OR_GREATER
-        public async Task<Stream> DecryptJsonArrayStreamInPlaceAsync(
+        public async Task<Stream> DecryptJsonArrayStreamAsync(
             Stream input,
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
@@ -151,9 +151,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
         {
             using IDisposable selectionScope = diagnosticsContext.CreateScope(
                 CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + nameof(JsonProcessor.Stream));
-            await this.StreamProcessor.DecryptJsonArrayStreamInPlaceAsync(input, encryptor, diagnosticsContext, cancellationToken);
-
-            return input;
+            return await this.StreamProcessor.DecryptJsonArrayStreamAsync(input, encryptor, diagnosticsContext, cancellationToken);
         }
 #endif
 
