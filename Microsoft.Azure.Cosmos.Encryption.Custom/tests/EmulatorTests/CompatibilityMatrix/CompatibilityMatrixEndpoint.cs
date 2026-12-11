@@ -39,17 +39,19 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             return uri;
         }
 
-        internal static HttpClient CreateClient(Uri endpoint)
+        internal static HttpClient CreateClient(Uri endpoint) => new(CreateHandler(endpoint));
+
+        internal static LoopbackHandler CreateHandler(Uri endpoint)
         {
             Uri origin = Validate(endpoint?.AbsoluteUri);
-            return new HttpClient(new LoopbackHandler(
+            return new LoopbackHandler(
                 origin,
                 new HttpClientHandler
                 {
                     AllowAutoRedirect = false,
                     UseProxy = false,
                     ServerCertificateCustomValidationCallback = (request, _, _, _) => MatchesOrigin(origin, request.RequestUri),
-                }));
+                });
         }
 
         private static bool MatchesOrigin(Uri origin, Uri destination)

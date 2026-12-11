@@ -11,6 +11,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
     using System.Linq;
     using System.Net;
     using System.Net.Http;
+    using System.Net.Security;
     using System.Text.Json;
     using System.Threading;
     using System.Threading.Tasks;
@@ -136,19 +137,88 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         }
 
-        private sealed class OfflineHttpHandler : HttpMessageHandler
+        [DataTestMethod]
+        [DataRow("https://127.0.0.1:8081/dbs", true)]
+        [DataRow("https://127.0.0.1:8082/dbs", false)]
+        public void EndpointClient_SynchronousSendEnforcesConfiguredOrigin(string destination, bool allowed)
         {
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            using HttpClient client = new(new CompatibilityMatrixEndpoint.LoopbackHandler(
+                new Uri("https://127.0.0.1:8081/"),
+                new OfflineHttpHandler()));
+            using HttpRequestMessage request = new(HttpMethod.Get, destination);
+
+            if (allowed)
             {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+                using HttpResponseMessage response = client.Send(request);
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            }
+            else
+            {
+                Assert.ThrowsException<InvalidOperationException>(() => client.Send(request));
             }
         }
 
         [TestMethod]
-        public void ParseRecord_RejectsMalformedJson()
+        public void EndpointClient_TransportKeepsRequestsAndCertificateExceptionOnConfiguredOrigin()
+        {
+            using CompatibilityMatrixEndpoint.LoopbackHandler guard =
+                CompatibilityMatrixEndpoint.CreateHandler(new Uri("https://localhost:8081/"));
+            Assert.IsInstanceOfType(guard.InnerHandler, typeof(HttpClientHandler));
+            HttpClientHandler transport = (HttpClientHandler)guard.InnerHandler;
+            using HttpRequestMessage allowed = new(HttpMethod.Get, "https://127.0.0.1:8081/dbs");
+            using HttpRequestMessage otherOrigin = new(HttpMethod.Get, "https://127.0.0.1:8082/dbs");
+
+            Assert.IsFalse(transport.UseProxy);
+            Assert.IsFalse(transport.AllowAutoRedirect);
+            Assert.IsNotNull(transport.ServerCertificateCustomValidationCallback);
+            Assert.IsTrue(transport.ServerCertificateCustomValidationCallback(
+                allowed, null, null, SslPolicyErrors.RemoteCertificateChainErrors));
+            Assert.IsFalse(transport.ServerCertificateCustomValidationCallback(
+                otherOrigin, null, null, SslPolicyErrors.RemoteCertificateChainErrors));
+        }
+
+        private sealed class OfflineHttpHandler : HttpMessageHandler
+        {
+            protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                return Task.FromResult(this.Send(request, cancellationToken));
+            }
+        }
+
+        [TestMethod]
+        public void ParseRecord_AcceptsObservation()
+        {
+            CompatibilityMatrixRecord record = CompatibilityMatrixProtocol.ParseRecord(
+                "{\"kind\":\"observation\",\"scenarioId\":\"released-write-mde-newtonsoft\",\"status\":\"pass\"}");
+
+            Assert.AreEqual("observation", record.Kind);
+            Assert.AreEqual("released-write-mde-newtonsoft", record.ScenarioId);
+            Assert.AreEqual("pass", record.Status);
+        }
+
+        [DataTestMethod]
+        [DataRow("not-json")]
+        [DataRow("")]
+        [DataRow("null")]
+        [DataRow("{\"role\":\"current\"}")]
+        public void ParseRecord_RejectsInvalidInput(string line)
         {
             Assert.ThrowsException<InvalidOperationException>(
-                () => CompatibilityMatrixProtocol.ParseRecord("not-json"));
+                () => CompatibilityMatrixProtocol.ParseRecord(line));
+        }
+
+        [TestMethod]
+        public void ValidateResults_AcceptsCompletePassingScenarioSet()
+        {
+            const string mde = "released-write-mde-newtonsoft";
+            const string aead = "released-write-aead-newtonsoft";
+
+            CompatibilityMatrixResultOracle.Validate(new[] { mde, aead }, new[] { Pass(aead), Pass(mde) });
         }
 
         [TestMethod]
@@ -216,7 +286,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
         }
 
         [TestMethod]
-        public void ValidateIdentity_RequiresExactReleasedVersionAndDistinctBinaries()
+        public void ValidateIdentity_RequiresExactReleasedVersionAndCurrentHash()
         {
             CompatibilityMatrixRecord released = Identity("released", "1.0.0-preview07", "released-hash");
             CompatibilityMatrixRecord current = Identity("current", "1.0.0-preview09", "current-hash");
@@ -228,13 +298,28 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 () => CompatibilityMatrixIdentityValidator.Validate(released, current, current.AssemblySha256));
 
             released.PackageVersion = "1.0.0-preview07";
-            current.AssemblySha256 = released.AssemblySha256;
-            Assert.ThrowsException<InvalidOperationException>(
-                () => CompatibilityMatrixIdentityValidator.Validate(released, current, "current-hash"));
-
-            current.AssemblySha256 = "current-hash";
             Assert.ThrowsException<InvalidOperationException>(
                 () => CompatibilityMatrixIdentityValidator.Validate(released, current, "stale-current-hash"));
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public void ValidateIdentity_RejectsEitherMatchingBinaryIdentifier(bool sameHash)
+        {
+            CompatibilityMatrixRecord released = Identity("released", "1.0.0-preview07", "released-hash");
+            CompatibilityMatrixRecord current = Identity("current", "1.0.0-preview09", "current-hash");
+            if (sameHash)
+            {
+                current.AssemblySha256 = released.AssemblySha256.ToUpperInvariant();
+            }
+            else
+            {
+                current.AssemblyMvid = released.AssemblyMvid.ToUpperInvariant();
+            }
+
+            Assert.ThrowsException<InvalidOperationException>(
+                () => CompatibilityMatrixIdentityValidator.Validate(released, current, current.AssemblySha256));
         }
 
         [TestMethod]
@@ -250,6 +335,19 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
 
             Assert.AreEqual(@"Q:\repo\bin\Debug\net8.0\CompatMatrix.Released.dll", workers["released"]);
             Assert.AreEqual(@"Q:\repo\bin\Debug\net8.0\CompatMatrix.Current.dll", workers["current"]);
+        }
+
+        [DataTestMethod]
+        [DataRow("CompatMatrix.Released.csproj|released.dll", "must contain one released and one current worker")]
+        [DataRow("CompatMatrix.Released.csproj|released.dll\nCompatMatrix.Current.csproj|current.dll\nCompatMatrix.Current.csproj|duplicate.dll", "Duplicate current")]
+        [DataRow("CompatMatrix.Released.csproj|released.dll\nCompatMatrix.Current.csproj|current.dll\nUnknown.csproj|unknown.dll", "Unknown compatibility worker project")]
+        [DataRow("CompatMatrix.Released.csproj|released.dll\nCompatMatrix.Current.csproj|current.dll\nmissing-separator", "Invalid compatibility worker manifest line")]
+        public void ParseWorkerManifest_RejectsInvalidEntries(string manifest, string expectedMessage)
+        {
+            InvalidOperationException error = Assert.ThrowsException<InvalidOperationException>(
+                () => CompatibilityMatrixWorkerManifest.Parse(manifest.Split('\n')));
+
+            StringAssert.Contains(error.Message, expectedMessage);
         }
 
         [TestMethod]
@@ -279,16 +377,25 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
         }
 
         [TestMethod]
-        public void CreateWorkerStartInfo_RemovesAccountKeyForIdentityAction()
+        [DoNotParallelize]
+        public void CreateWorkerStartInfo_RemovesInheritedAccountKeyForIdentityAction()
         {
-            ProcessStartInfo startInfo = CompatibilityMatrixWorkerProcess.CreateStartInfo(
-                @"Q:\repo\CompatMatrix.Current.dll",
-                null,
-                new[] { "--action=identity" });
+            const string variable = CompatibilityMatrixWorkerProcess.AccountKeyEnvironmentVariable;
+            string originalValue = Environment.GetEnvironmentVariable(variable);
+            Environment.SetEnvironmentVariable(variable, "inherited-test-key");
+            try
+            {
+                ProcessStartInfo startInfo = CompatibilityMatrixWorkerProcess.CreateStartInfo(
+                    @"Q:\repo\CompatMatrix.Current.dll",
+                    null,
+                    new[] { "--action=identity" });
 
-            Assert.IsFalse(
-                startInfo.Environment.ContainsKey(
-                    CompatibilityMatrixWorkerProcess.AccountKeyEnvironmentVariable));
+                Assert.IsFalse(startInfo.Environment.ContainsKey(variable));
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(variable, originalValue);
+            }
         }
 
         private static CompatibilityMatrixRecord Pass(string scenarioId)
