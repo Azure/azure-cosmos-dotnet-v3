@@ -137,59 +137,299 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [DataTestMethod]
-        [DataRow(nameof(JsonProcessor.Stream))]
-        [DataRow(nameof(JsonProcessor.Newtonsoft))]
-        public async Task DeserializeAndDecryptResponse_ReportsProcessorUsedForPage(string processorName)
+        [DataRow(nameof(JsonProcessor.Stream), "writable", false)]
+        [DataRow(nameof(JsonProcessor.Stream), "read-only", false)]
+        [DataRow(nameof(JsonProcessor.Stream), "forward-only", false)]
+        [DataRow(nameof(JsonProcessor.Stream), "forward-only", true)]
+        [DataRow(nameof(JsonProcessor.Newtonsoft), "writable", false)]
+        public async Task ReadNextAsync_ReportsProcessorUsedForEncryptedQueryPage(string processorName, string streamKind, bool mixedAlgorithms)
         {
             JsonProcessor processor = Enum.Parse<JsonProcessor>(processorName);
             TestDoc expected = TestDoc.Create();
-            using MemoryStream encryptedItem = new();
-            await EncryptionProcessor.EncryptAsync(
-                expected.ToStream(),
-                encryptedItem,
-                mockEncryptor.Object,
-                CreateMdeOptions(),
-                JsonProcessor.Stream,
-                CosmosDiagnosticsContext.Create(null),
-                CancellationToken.None);
-            encryptedItem.Position = 0;
-            using StreamReader reader = new(encryptedItem);
-            string itemJson = reader.ReadToEnd();
-            using MemoryStream feed = new(System.Text.Encoding.UTF8.GetBytes($"{{\"Documents\":[{itemJson}],\"_count\":1}}"));
+            expected.NonSensitive = "\"quoted\"\\path";
+            byte[] encryptedItem = await EncryptTestDocAsync(expected, CreateMdeOptions(), JsonProcessor.Stream);
+            string itemJson = System.Text.Encoding.UTF8.GetString(encryptedItem);
+            TestDoc legacy = null;
+            if (mixedAlgorithms)
+            {
+                legacy = TestDoc.Create();
+                EncryptionOptions legacyOptions = CreateMdeOptions();
+#pragma warning disable CS0618
+                legacyOptions.EncryptionAlgorithm = CosmosEncryptionAlgorithm.AEAes256CbcHmacSha256Randomized;
+#pragma warning restore CS0618
+                byte[] legacyBytes = await EncryptTestDocAsync(legacy, legacyOptions, JsonProcessor.Newtonsoft);
+                itemJson += "," + System.Text.Encoding.UTF8.GetString(legacyBytes);
+            }
+
+            int count = mixedAlgorithms ? 2 : 1;
+            byte[] pageBytes = System.Text.Encoding.UTF8.GetBytes($"{{\"Documents\":[{itemJson}],\"_count\":{count}}}");
+            using Stream feed = streamKind == "forward-only"
+                ? new ForwardOnlyStream(pageBytes)
+                : new MemoryStream(pageBytes, writable: streamKind == "writable");
+            using ResponseMessage response = new(System.Net.HttpStatusCode.OK) { Content = feed };
+            response.Headers.Add("x-ms-continuation", "next-page");
+            Mock<Container> container = CreateContainerMock();
+            QueryDefinition query = new("SELECT * FROM c WHERE c.id = @id");
+            QueryRequestOptions options = new()
+            {
+                Properties = new Dictionary<string, object> { [JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey] = processorName },
+            };
+            Mock<FeedIterator> source = new();
+            source.Setup(iterator => iterator.ReadNextAsync(It.IsAny<CancellationToken>())).ReturnsAsync(response);
+            container.Setup(c => c.GetItemQueryStreamIterator(query, null, options)).Returns(source.Object);
+            using FeedIterator iterator = container.Object.WithEncryptor(mockEncryptor.Object).GetItemQueryStreamIterator(query, requestOptions: options);
 
             using Activity operation = new Activity("TestFeedDecryption").SetIdFormat(ActivityIdFormat.W3C).Start();
             List<string> attempts = new();
-            using ActivityListener listener = new()
+            using ActivityListener listener = TrackProcessorScopes(operation, attempts);
+
+            using ResponseMessage decrypted = await iterator.ReadNextAsync();
+            Assert.AreEqual("next-page", decrypted.ContinuationToken);
+            Stream output = decrypted.Content;
+            Assert.AreEqual(0L, output.Position);
+            byte[] plaintext = await ReadBytesAsync(output);
+            Assert.AreEqual(streamKind == "writable" && processor == JsonProcessor.Stream, ReferenceEquals(feed, output));
+            decrypted.Dispose();
+            Assert.IsFalse(feed.CanRead, "Disposing the response also owns the original body.");
+            Assert.IsFalse(output.CanRead, "Disposing the response releases the returned body.");
+            JObject page = JObject.Parse(System.Text.Encoding.UTF8.GetString(plaintext));
+            Assert.AreEqual(count, (int)page["_count"]);
+            Assert.AreEqual(expected.SensitiveStr, (string)page["Documents"]?[0]?[nameof(TestDoc.SensitiveStr)]);
+            Assert.AreEqual(expected.NonSensitive, (string)page["Documents"]?[0]?[nameof(TestDoc.NonSensitive)]);
+            if (legacy != null)
+            {
+                Assert.AreEqual(legacy.SensitiveStr, (string)page["Documents"]?[1]?[nameof(TestDoc.SensitiveStr)]);
+                CollectionAssert.AreEqual(
+                    new[] { "EncryptionProcessor.Decrypt.LegacyAead", CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + processor }, attempts);
+            }
+            else
+            {
+                CollectionAssert.AreEqual(new[] { CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + processor }, attempts);
+            }
+        }
+
+        [TestMethod]
+        public async Task ReadNextAsync_TypedReadOnlyQueryUsesStream()
+        {
+            TestDoc expected = TestDoc.Create();
+            byte[] encryptedItem = await EncryptTestDocAsync(expected, CreateMdeOptions(), JsonProcessor.Newtonsoft);
+            string itemJson = System.Text.Encoding.UTF8.GetString(encryptedItem);
+            using Stream body = new MemoryStream(System.Text.Encoding.UTF8.GetBytes($"{{\"Documents\":[{itemJson}],\"_count\":1}}"), writable: false);
+            Mock<CosmosResponseFactory> factory = new();
+            factory.Setup(f => f.CreateItemFeedResponse<JObject>(It.IsAny<ResponseMessage>()))
+                .Returns((ResponseMessage response) =>
+                {
+                    using (response)
+                    {
+                        JObject envelope = EncryptionProcessor.BaseSerializer.FromStream<JObject>(response.Content);
+                        Mock<FeedResponse<JObject>> page = new();
+                        page.SetupGet(p => p.Resource).Returns(envelope["Documents"].ToObject<JObject[]>());
+                        return page.Object;
+                    }
+                });
+            Mock<Container> inner = CreateContainerMock(factory.Object);
+            Mock<FeedIterator> source = new();
+            source.Setup(iterator => iterator.ReadNextAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ResponseMessage(System.Net.HttpStatusCode.OK) { Content = body });
+            inner.Setup(c => c.GetItemQueryStreamIterator("SELECT * FROM c", null, null)).Returns(source.Object);
+            Container container = inner.Object.WithEncryptor(mockEncryptor.Object).UseStreamingJsonProcessingByDefault();
+            using FeedIterator<JObject> iterator = container.GetItemQueryIterator<JObject>("SELECT * FROM c");
+            using Activity operation = new Activity("TestTypedQuery").SetIdFormat(ActivityIdFormat.W3C).Start();
+            List<string> attempts = new();
+            using ActivityListener listener = TrackProcessorScopes(operation, attempts);
+
+            FeedResponse<JObject> result = await iterator.ReadNextAsync();
+
+            Assert.AreEqual(expected, result.Resource.Single().ToObject<TestDoc>());
+            CollectionAssert.AreEqual(new[] { CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream }, attempts);
+        }
+
+        [DataTestMethod]
+        [DataRow(null, true, false, "Stream")]
+        [DataRow("Newtonsoft", false, false, "Newtonsoft")]
+        [DataRow(null, true, true, "Stream")]
+        public async Task ReadItem_UsesContainerDefaultUnlessExplicitlyOverridden(string processor, bool forwardOnly, bool lazy, string expectedProcessor)
+        {
+            TestDoc expected = TestDoc.Create();
+            byte[] encrypted = await EncryptTestDocAsync(expected, CreateMdeOptions(), JsonProcessor.Newtonsoft);
+            using Stream body = forwardOnly ? new ForwardOnlyStream(encrypted) : new MemoryStream(encrypted, writable: false);
+            Mock<Container> inner = CreateContainerMock();
+            inner.Setup(c => c.ReadItemStreamAsync("id", new PartitionKey("pk"), It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ResponseMessage(System.Net.HttpStatusCode.OK) { Content = body });
+            Container container = inner.Object.WithEncryptor(mockEncryptor.Object).UseStreamingJsonProcessingByDefault();
+            ItemRequestOptions options = processor == null ? null : new ItemRequestOptions
+            {
+                Properties = new Dictionary<string, object> { [JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey] = processor },
+            };
+
+            using Activity operation = new Activity("TestReadItem").SetIdFormat(ActivityIdFormat.W3C).Start();
+            List<string> attempts = new();
+            using ActivityListener listener = TrackProcessorScopes(operation, attempts);
+            TestDoc actual;
+            if (lazy)
+            {
+                ItemResponse<DecryptableItem> response = await container.ReadItemAsync<DecryptableItem>("id", new PartitionKey("pk"), options);
+                CollectionAssert.AreEqual(Array.Empty<string>(), attempts);
+                await using DecryptableItem item = response.Resource;
+                (actual, _) = await item.GetItemAsync<TestDoc>();
+            }
+            else
+            {
+                using ResponseMessage response = await container.ReadItemStreamAsync("id", new PartitionKey("pk"), options);
+                actual = TestCommon.FromStream<TestDoc>(response.Content);
+            }
+
+            Assert.AreEqual(expected, actual);
+            Assert.IsFalse(body.CanRead);
+            CollectionAssert.AreEqual(new[] { CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + expectedProcessor }, attempts);
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task CreateItem_PreservesExplicitOnlyWriteSelectionAndUsesItForTheEcho(bool optIn, bool lazy)
+        {
+            TestDoc expected = TestDoc.Create();
+            PartitionKey partitionKey = new ("pk");
+            ItemRequestOptions options = optIn
+                ? RequestOptionsOverrideHelper.Create(CreateMdeOptions(), JsonProcessor.Stream)
+                : new EncryptionItemRequestOptions { EncryptionOptions = CreateMdeOptions() };
+            Mock<Container> inner = CreateContainerMock();
+            inner.Setup(c => c.CreateItemStreamAsync(It.IsAny<Stream>(), partitionKey, options, It.IsAny<CancellationToken>()))
+                .Returns(async (Stream body, PartitionKey _, ItemRequestOptions _, CancellationToken _) =>
+                {
+                    using (body)
+                    {
+                        byte[] bytes = await ReadBytesAsync(body);
+                        return new ResponseMessage(System.Net.HttpStatusCode.Created)
+                        {
+                            Content = optIn ? new ForwardOnlyStream(bytes) : new MemoryStream(bytes, writable: false),
+                        };
+                    }
+                });
+            Container container = inner.Object.WithEncryptor(mockEncryptor.Object).UseStreamingJsonProcessingByDefault();
+            using Activity operation = new Activity("TestWriteEcho").SetIdFormat(ActivityIdFormat.W3C).Start();
+            List<string> attempts = new();
+            using ActivityListener listener = TrackProcessorScopes(operation, attempts);
+            TestDoc actual;
+            if (lazy)
+            {
+                ItemResponse<EncryptableItem<TestDoc>> response = await container.CreateItemAsync(new EncryptableItem<TestDoc>(expected), partitionKey, options);
+                CollectionAssert.AreEqual(new[] { CosmosDiagnosticsContext.ScopeEncryptModeSelectionPrefix + JsonProcessor.Stream }, attempts);
+                await using DecryptableItem item = response.Resource.DecryptableItem;
+                (actual, _) = await item.GetItemAsync<TestDoc>();
+            }
+            else
+            {
+                using Stream payload = expected.ToStream();
+                using ResponseMessage response = await container.CreateItemStreamAsync(payload, partitionKey, options);
+                actual = TestCommon.FromStream<TestDoc>(response.Content);
+            }
+
+            Assert.AreEqual(expected, actual);
+            JsonProcessor processor = optIn ? JsonProcessor.Stream : JsonProcessor.Newtonsoft;
+            CollectionAssert.AreEqual(
+                new[] { CosmosDiagnosticsContext.ScopeEncryptModeSelectionPrefix + processor, CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + processor },
+                attempts);
+        }
+
+        [TestMethod]
+        public async Task ReadNextAsync_UnsupportedFormatDoesNotRetryWithNewtonsoft()
+        {
+            byte[] encrypted = await EncryptTestDocAsync(TestDoc.Create(), CreateMdeOptions(), JsonProcessor.Stream);
+            JObject item = JObject.Parse(System.Text.Encoding.UTF8.GetString(encrypted));
+            item["_ei"]["_ef"] = int.MaxValue;
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes($"{{\"Documents\":[{item}]}}");
+            using MemoryStream content = new (bytes, writable: false);
+            Mock<FeedIterator> source = new();
+            source.Setup(iterator => iterator.ReadNextAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ResponseMessage(System.Net.HttpStatusCode.OK) { Content = content });
+            using EncryptionFeedIterator iterator = new (source.Object, mockEncryptor.Object, JsonProcessor.Stream);
+            using Activity operation = new Activity("TestUnsupportedFormat").SetIdFormat(ActivityIdFormat.W3C).Start();
+            List<string> attempts = new();
+            using ActivityListener listener = TrackProcessorScopes(operation, attempts);
+
+            NotSupportedException error = await Assert.ThrowsExceptionAsync<NotSupportedException>(() => iterator.ReadNextAsync());
+
+            StringAssert.Contains(error.Message, "Unknown encryption format version");
+            CollectionAssert.AreEqual(new[] { CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + JsonProcessor.Stream }, attempts);
+            Assert.IsFalse(content.CanRead, "A failed response still releases its body.");
+        }
+
+        private static Mock<Container> CreateContainerMock(CosmosResponseFactory responseFactory = null)
+        {
+            Mock<Container> container = new();
+            Mock<Database> database = new();
+            Mock<CosmosClient> client = new();
+            Mock<CosmosSerializer> serializer = new();
+            serializer.Setup(s => s.FromStream<TestDoc>(It.IsAny<Stream>())).Returns((Stream content) => TestCommon.FromStream<TestDoc>(content));
+            serializer.Setup(s => s.ToStream(It.IsAny<TestDoc>())).Returns((TestDoc doc) => doc.ToStream());
+            client.SetupGet(c => c.ClientOptions).Returns(new CosmosClientOptions { Serializer = serializer.Object });
+            client.SetupGet(c => c.ResponseFactory).Returns(responseFactory);
+            database.SetupGet(d => d.Client).Returns(client.Object);
+            container.SetupGet(c => c.Database).Returns(database.Object);
+            return container;
+        }
+
+        private static async Task<byte[]> EncryptTestDocAsync(TestDoc doc, EncryptionOptions options, JsonProcessor processor)
+        {
+            using Stream input = doc.ToStream();
+            using Stream encrypted = await EncryptionProcessor.EncryptAsync(
+                input, mockEncryptor.Object, RequestOptionsOverrideHelper.Create(options, processor), CosmosDiagnosticsContext.Create(null), CancellationToken.None);
+            encrypted.Position = 0;
+            return await ReadBytesAsync(encrypted);
+        }
+
+        private static async Task<byte[]> ReadBytesAsync(Stream content)
+        {
+            using MemoryStream bytes = new();
+            await content.CopyToAsync(bytes);
+            return bytes.ToArray();
+        }
+
+        private static ActivityListener TrackProcessorScopes(Activity operation, List<string> attempts)
+        {
+            ActivityListener listener = new()
             {
                 ShouldListenTo = source => source.Name == "Microsoft.Azure.Cosmos.Encryption.Custom",
                 Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
                 ActivityStopped = activity =>
                 {
-                    if (activity.TraceId == operation.TraceId && activity.ParentSpanId == operation.SpanId
-                        && activity.DisplayName.StartsWith(CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix, StringComparison.Ordinal))
+                    if (activity.TraceId == operation.TraceId &&
+                        (activity.DisplayName.StartsWith(CosmosDiagnosticsContext.ScopeEncryptModeSelectionPrefix, StringComparison.Ordinal) ||
+                         activity.DisplayName.StartsWith(CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix, StringComparison.Ordinal) ||
+                         activity.DisplayName == "EncryptionProcessor.Decrypt.LegacyAead"))
                     {
-                        lock (attempts)
-                        {
-                            attempts.Add(activity.DisplayName);
-                        }
+                        attempts.Add(activity.DisplayName);
                     }
                 },
             };
             ActivitySource.AddActivityListener(listener);
+            return listener;
+        }
 
-            using Stream decrypted = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
-                feed,
-                mockEncryptor.Object,
-                processor,
-                CancellationToken.None);
-            JObject page = EncryptionProcessor.BaseSerializer.FromStream<JObject>(decrypted);
-            Assert.AreEqual(expected.SensitiveStr, (string)page["Documents"]?[0]?[nameof(TestDoc.SensitiveStr)]);
-            lock (attempts)
+        private sealed class ForwardOnlyStream : MemoryStream
+        {
+            public ForwardOnlyStream(byte[] content)
+                : base(content, writable: false)
             {
-                CollectionAssert.AreEqual(
-                    new[] { CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + processor },
-                    attempts);
             }
+
+            public override bool CanSeek => false;
+
+            public override long Length => throw new NotSupportedException();
+
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                => base.ReadAsync(buffer.Slice(0, Math.Min(7, buffer.Length)), cancellationToken);
         }
 #endif
 

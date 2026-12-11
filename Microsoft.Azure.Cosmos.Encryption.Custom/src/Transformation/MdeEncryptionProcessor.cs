@@ -20,14 +20,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 
         private readonly Lazy<IMdeJsonProcessorAdapter> newtonsoftAdapter;
 #if NET8_0_OR_GREATER
-        private readonly Lazy<IMdeJsonProcessorAdapter> streamAdapter;
+        private readonly Lazy<SystemTextJsonStreamAdapter> streamAdapter;
 #endif
 
         public MdeEncryptionProcessor()
         {
             this.newtonsoftAdapter = new Lazy<IMdeJsonProcessorAdapter>(() => new NewtonsoftAdapter(this.JObjectEncryptionProcessor));
 #if NET8_0_OR_GREATER
-            this.streamAdapter = new Lazy<IMdeJsonProcessorAdapter>(() => new SystemTextJsonStreamAdapter(this.StreamProcessor));
+            this.streamAdapter = new Lazy<SystemTextJsonStreamAdapter>(() => new SystemTextJsonStreamAdapter(this.StreamProcessor));
 #endif
         }
 
@@ -143,7 +143,28 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
         }
 
 #if NET8_0_OR_GREATER
-        public async Task<Stream> DecryptJsonArrayStreamInPlaceAsync(
+        internal async Task<(Stream, DecryptionContext)> DecryptStreamItemAsync(
+            Stream input,
+            Encryptor encryptor,
+            bool legacyFallback,
+            CosmosDiagnosticsContext diagnosticsContext,
+            CancellationToken cancellationToken)
+        {
+            EncryptionProperties properties = await EncryptionPropertiesStreamReader.ReadAsync(
+                input, PooledJsonSerializer.SerializerOptions, cancellationToken).ConfigureAwait(false);
+            if (legacyFallback && EncryptionProcessor.IsLegacyAeadAlgorithm(properties?.EncryptionAlgorithm))
+            {
+                return await EncryptionProcessor.DecryptLegacyAeadAsync(
+                    input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+            }
+
+            using IDisposable selectionScope = diagnosticsContext.CreateScope(
+                CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + nameof(JsonProcessor.Stream));
+            return await this.streamAdapter.Value.DecryptWithMetadataAsync(
+                input, encryptor, properties, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<Stream> DecryptJsonArrayStreamAsync(
             Stream input,
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
@@ -151,9 +172,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
         {
             using IDisposable selectionScope = diagnosticsContext.CreateScope(
                 CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + nameof(JsonProcessor.Stream));
-            await this.StreamProcessor.DecryptJsonArrayStreamInPlaceAsync(input, encryptor, diagnosticsContext, cancellationToken);
-
-            return input;
+            return await this.StreamProcessor.DecryptJsonArrayStreamAsync(input, encryptor, diagnosticsContext, cancellationToken);
         }
 #endif
 

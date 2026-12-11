@@ -49,6 +49,16 @@ internal sealed class SystemTextJsonStreamAdapter : IMdeJsonProcessorAdapter
     public async Task<(Stream, DecryptionContext)> DecryptAsync(Stream input, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken)
     {
         EncryptionProperties properties = await ReadMdeEncryptionPropertiesStreamingAsync(input, cancellationToken);
+        return await this.DecryptWithMetadataAsync(input, encryptor, properties, diagnosticsContext, cancellationToken);
+    }
+
+    internal async Task<(Stream, DecryptionContext)> DecryptWithMetadataAsync(
+        Stream input,
+        Encryptor encryptor,
+        EncryptionProperties properties,
+        CosmosDiagnosticsContext diagnosticsContext,
+        CancellationToken cancellationToken)
+    {
         if (properties == null)
         {
             return (input, null);
@@ -59,10 +69,7 @@ internal sealed class SystemTextJsonStreamAdapter : IMdeJsonProcessorAdapter
         {
             DecryptionContext context = await this.streamProcessor.DecryptStreamAsync(input, bufferWriter, encryptor, properties, diagnosticsContext, cancellationToken);
 
-            // This adapter owns input-stream disposal on the success path (matching the Newtonsoft
-            // adapter and the documented processor contract). EncryptionProcessor.DecryptAsync also
-            // disposes input on success; Stream.Dispose is idempotent, so the double-dispose is
-            // benign. Do not rely on either layer alone to release the input.
+            // The adapter owns input disposal when it returns a replacement.
             await input.DisposeAsync();
             return (new ReadOnlyBufferWriterStream(bufferWriter), context);
         }

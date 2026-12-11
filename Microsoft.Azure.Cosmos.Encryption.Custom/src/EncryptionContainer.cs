@@ -70,6 +70,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 throw new NotSupportedException($"{nameof(partitionKey)} cannot be null for operations using {nameof(EncryptionContainer)}.");
             }
 
+            JsonProcessor processor = requestOptions.GetJsonProcessor();
             CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
             using (diagnosticsContext.CreateScope("CreateItem"))
             {
@@ -77,18 +78,20 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
                 if (item is EncryptableItem encryptableItem)
                 {
+                    ValidateEncryptableItemProcessor(encryptableItem, processor);
                     using (Stream streamPayload = encryptableItem.ToStream(this.CosmosSerializer))
                     {
                         responseMessage = await this.CreateItemHelperAsync(
                             streamPayload,
                             partitionKey.Value,
                             requestOptions,
+                            processor,
                             decryptResponse: false,
                             diagnosticsContext,
                             cancellationToken);
                     }
 
-                    this.SetDecryptableItemIfContentAvailable(encryptableItem, responseMessage);
+                    await this.SetDecryptableItemIfContentAvailableAsync(encryptableItem, responseMessage, processor, cancellationToken);
 
                     return new EncryptionItemResponse<T>(
                         responseMessage,
@@ -102,6 +105,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                             itemStream,
                             partitionKey.Value,
                             requestOptions,
+                            processor,
                             decryptResponse: true,
                             diagnosticsContext,
                             cancellationToken);
@@ -127,6 +131,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     streamPayload,
                     partitionKey,
                     requestOptions,
+                    requestOptions.GetJsonProcessor(),
                     decryptResponse: true,
                     diagnosticsContext,
                     cancellationToken);
@@ -137,6 +142,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Stream streamPayload,
             PartitionKey partitionKey,
             ItemRequestOptions requestOptions,
+            JsonProcessor processor,
             bool decryptResponse,
             CosmosDiagnosticsContext diagnosticsContext,
             CancellationToken cancellationToken)
@@ -154,7 +160,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             streamPayload = await EncryptionProcessor.EncryptAsync(
                 streamPayload,
                 this.Encryptor,
-                encryptionItemRequestOptions,
+                encryptionItemRequestOptions.EncryptionOptions,
+                processor,
                 diagnosticsContext,
                 cancellationToken);
 
@@ -166,12 +173,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
             if (decryptResponse)
             {
-                (responseMessage.Content, _) = await EncryptionProcessor.DecryptAsync(
-                    responseMessage.Content,
-                    this.Encryptor,
-                    diagnosticsContext,
-                    requestOptions,
-                    cancellationToken);
+                await this.DecryptItemResponseAsync(responseMessage, processor, diagnosticsContext, cancellationToken);
             }
 
             return responseMessage;
@@ -209,6 +211,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             ItemRequestOptions requestOptions = null,
             CancellationToken cancellationToken = default)
         {
+            JsonProcessor processor = requestOptions.GetJsonProcessor(this.DefaultJsonProcessor);
             CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
             using (diagnosticsContext.CreateScope("ReadItem"))
             {
@@ -220,9 +223,27 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                         id,
                         partitionKey,
                         requestOptions,
+                        processor,
                         decryptResponse: false,
                         diagnosticsContext,
                         cancellationToken);
+
+#if NET8_0_OR_GREATER
+                    if (processor == JsonProcessor.Stream)
+                    {
+                        try
+                        {
+                            responseMessage.EnsureSuccessStatusCode();
+                            DecryptableItem streamItem = await this.TakeStreamDecryptableItemAsync(responseMessage, cancellationToken);
+                            return new EncryptionItemResponse<T>(responseMessage, (T)(object)streamItem);
+                        }
+                        catch
+                        {
+                            responseMessage.Dispose();
+                            throw;
+                        }
+                    }
+#endif
 
                     DecryptableItemCore decryptableItem = new (
                         EncryptionProcessor.BaseSerializer.FromStream<JObject>(responseMessage.Content),
@@ -238,6 +259,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     id,
                     partitionKey,
                     requestOptions,
+                    processor,
                     decryptResponse: true,
                     diagnosticsContext,
                     cancellationToken);
@@ -259,6 +281,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     id,
                     partitionKey,
                     requestOptions,
+                    requestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
                     decryptResponse: true,
                     diagnosticsContext,
                     cancellationToken);
@@ -269,6 +292,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             string id,
             PartitionKey partitionKey,
             ItemRequestOptions requestOptions,
+            JsonProcessor processor,
             bool decryptResponse,
             CosmosDiagnosticsContext diagnosticsContext,
             CancellationToken cancellationToken)
@@ -281,12 +305,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
             if (decryptResponse)
             {
-                (responseMessage.Content, _) = await EncryptionProcessor.DecryptAsync(
-                    responseMessage.Content,
-                    this.Encryptor,
-                    diagnosticsContext,
-                    requestOptions,
-                    cancellationToken);
+                await this.DecryptItemResponseAsync(responseMessage, processor, diagnosticsContext, cancellationToken);
             }
 
             return responseMessage;
@@ -318,6 +337,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 throw new NotSupportedException($"{nameof(partitionKey)} cannot be null for operations using {nameof(EncryptionContainer)}.");
             }
 
+            JsonProcessor processor = requestOptions.GetJsonProcessor();
             CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
             using (diagnosticsContext.CreateScope("ReplaceItem"))
             {
@@ -325,6 +345,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
                 if (item is EncryptableItem encryptableItem)
                 {
+                    ValidateEncryptableItemProcessor(encryptableItem, processor);
                     using (Stream streamPayload = encryptableItem.ToStream(this.CosmosSerializer))
                     {
                         responseMessage = await this.ReplaceItemHelperAsync(
@@ -332,12 +353,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                             id,
                             partitionKey.Value,
                             requestOptions,
+                            processor,
                             decryptResponse: false,
                             diagnosticsContext,
                             cancellationToken);
                     }
 
-                    this.SetDecryptableItemIfContentAvailable(encryptableItem, responseMessage);
+                    await this.SetDecryptableItemIfContentAvailableAsync(encryptableItem, responseMessage, processor, cancellationToken);
 
                     return new EncryptionItemResponse<T>(
                         responseMessage,
@@ -352,6 +374,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                             id,
                             partitionKey.Value,
                             requestOptions,
+                            processor,
                             decryptResponse: true,
                             diagnosticsContext,
                             cancellationToken);
@@ -380,6 +403,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     id,
                     partitionKey,
                     requestOptions,
+                    requestOptions.GetJsonProcessor(),
                     decryptResponse: true,
                     diagnosticsContext,
                     cancellationToken);
@@ -391,6 +415,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             string id,
             PartitionKey partitionKey,
             ItemRequestOptions requestOptions,
+            JsonProcessor processor,
             bool decryptResponse,
             CosmosDiagnosticsContext diagnosticsContext,
             CancellationToken cancellationToken)
@@ -409,7 +434,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             streamPayload = await EncryptionProcessor.EncryptAsync(
                 streamPayload,
                 this.Encryptor,
-                encryptionItemRequestOptions,
+                encryptionItemRequestOptions.EncryptionOptions,
+                processor,
                 diagnosticsContext,
                 cancellationToken);
 
@@ -422,12 +448,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
             if (decryptResponse)
             {
-                (responseMessage.Content, _) = await EncryptionProcessor.DecryptAsync(
-                    responseMessage.Content,
-                    this.Encryptor,
-                    diagnosticsContext,
-                    requestOptions,
-                    cancellationToken);
+                await this.DecryptItemResponseAsync(responseMessage, processor, diagnosticsContext, cancellationToken);
             }
 
             return responseMessage;
@@ -456,6 +477,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 throw new NotSupportedException($"{nameof(partitionKey)} cannot be null for operations using {nameof(EncryptionContainer)}.");
             }
 
+            JsonProcessor processor = requestOptions.GetJsonProcessor();
             CosmosDiagnosticsContext diagnosticsContext = CosmosDiagnosticsContext.Create(requestOptions);
             using (diagnosticsContext.CreateScope("UpsertItem"))
             {
@@ -463,18 +485,20 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
                 if (item is EncryptableItem encryptableItem)
                 {
+                    ValidateEncryptableItemProcessor(encryptableItem, processor);
                     using (Stream streamPayload = encryptableItem.ToStream(this.CosmosSerializer))
                     {
                         responseMessage = await this.UpsertItemHelperAsync(
                             streamPayload,
                             partitionKey.Value,
                             requestOptions,
+                            processor,
                             decryptResponse: false,
                             diagnosticsContext,
                             cancellationToken);
                     }
 
-                    this.SetDecryptableItemIfContentAvailable(encryptableItem, responseMessage);
+                    await this.SetDecryptableItemIfContentAvailableAsync(encryptableItem, responseMessage, processor, cancellationToken);
 
                     return new EncryptionItemResponse<T>(
                         responseMessage,
@@ -488,6 +512,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                             itemStream,
                             partitionKey.Value,
                             requestOptions,
+                            processor,
                             decryptResponse: true,
                             diagnosticsContext,
                             cancellationToken);
@@ -513,6 +538,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     streamPayload,
                     partitionKey,
                     requestOptions,
+                    requestOptions.GetJsonProcessor(),
                     decryptResponse: true,
                     diagnosticsContext,
                     cancellationToken);
@@ -523,6 +549,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Stream streamPayload,
             PartitionKey partitionKey,
             ItemRequestOptions requestOptions,
+            JsonProcessor processor,
             bool decryptResponse,
             CosmosDiagnosticsContext diagnosticsContext,
             CancellationToken cancellationToken)
@@ -540,7 +567,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             streamPayload = await EncryptionProcessor.EncryptAsync(
                 streamPayload,
                 this.Encryptor,
-                encryptionItemRequestOptions,
+                encryptionItemRequestOptions.EncryptionOptions,
+                processor,
                 diagnosticsContext,
                 cancellationToken);
 
@@ -552,12 +580,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
             if (decryptResponse)
             {
-                (responseMessage.Content, _) = await EncryptionProcessor.DecryptAsync(
-                    responseMessage.Content,
-                    this.Encryptor,
-                    diagnosticsContext,
-                    requestOptions,
-                    cancellationToken);
+                await this.DecryptItemResponseAsync(responseMessage, processor, diagnosticsContext, cancellationToken);
             }
 
             return responseMessage;
@@ -919,13 +942,17 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     Stream changes,
                     CancellationToken cancellationToken) =>
                 {
+                    JsonProcessor processor = this.DefaultJsonProcessor;
                     Stream decryptedChanges = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
                         changes,
                         this.Encryptor,
-                        this.DefaultJsonProcessor,
+                        processor,
                         cancellationToken);
-
-                    // Call the original passed in delegate
+#if NET8_0_OR_GREATER
+                    using Stream ownedChanges = processor == JsonProcessor.Stream && !ReferenceEquals(changes, decryptedChanges)
+                        ? decryptedChanges
+                        : null;
+#endif
                     await onChangesDelegate(context, decryptedChanges, cancellationToken);
                 });
         }
@@ -942,13 +969,17 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     Func<Task> tryCheckpointAsync,
                     CancellationToken cancellationToken) =>
                 {
+                    JsonProcessor processor = this.DefaultJsonProcessor;
                     Stream decryptedChanges = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
                         changes,
                         this.Encryptor,
-                        this.DefaultJsonProcessor,
+                        processor,
                         cancellationToken);
-
-                    // Call the original passed in delegate
+#if NET8_0_OR_GREATER
+                    using Stream ownedChanges = processor == JsonProcessor.Stream && !ReferenceEquals(changes, decryptedChanges)
+                        ? decryptedChanges
+                        : null;
+#endif
                     await onChangesDelegate(context, decryptedChanges, tryCheckpointAsync, cancellationToken);
                 });
         }
@@ -1017,7 +1048,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
 #if NET8_0_OR_GREATER
         /// <summary>
-        /// Sets <c>JsonProcessor.Stream</c> as the default for subsequent encryption operations on this container.
+        /// Sets <c>JsonProcessor.Stream</c> as the default for subsequent reads on this container.
         /// </summary>
         /// <remarks>
         /// <para>
@@ -1062,18 +1093,52 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 readManyRequestOptions,
                 cancellationToken);
 
-            Stream decryptedContent = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
-                responseMessage.Content,
+            return await EncryptionProcessor.DecryptFeedResponseAsync(
+                responseMessage,
                 this.Encryptor,
                 readManyRequestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
                 cancellationToken);
-
-            return new DecryptedResponseMessage(responseMessage, decryptedContent);
         }
 
-        private void SetDecryptableItemIfContentAvailable(
+        private async Task DecryptItemResponseAsync(
+            ResponseMessage response,
+            JsonProcessor processor,
+            CosmosDiagnosticsContext diagnosticsContext,
+            CancellationToken cancellationToken)
+        {
+#if NET8_0_OR_GREATER
+            if (processor == JsonProcessor.Stream && !response.IsSuccessStatusCode)
+            {
+                return;
+            }
+#endif
+            try
+            {
+                (response.Content, _) = await EncryptionProcessor.DecryptItemAsync(
+                    response.Content, this.Encryptor, diagnosticsContext, processor, cancellationToken);
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+        }
+
+        private static void ValidateEncryptableItemProcessor(EncryptableItem item, JsonProcessor processor)
+        {
+#if NET8_0_OR_GREATER
+            if (processor == JsonProcessor.Stream && item is not IStreamEncryptableItem)
+            {
+                throw new NotSupportedException("Stream processing of a lazy write response requires an SDK-provided EncryptableItem type.");
+            }
+#endif
+        }
+
+        private Task SetDecryptableItemIfContentAvailableAsync(
             EncryptableItem encryptableItem,
-            ResponseMessage responseMessage)
+            ResponseMessage responseMessage,
+            JsonProcessor processor,
+            CancellationToken cancellationToken)
         {
             if (!responseMessage.IsSuccessStatusCode)
             {
@@ -1083,14 +1148,78 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 }
             }
 
-            if (responseMessage.Content != null)
+            if (responseMessage.Content == null)
             {
-                encryptableItem.SetDecryptableItem(
-                    EncryptionProcessor.BaseSerializer.FromStream<JObject>(responseMessage.Content),
-                    this.Encryptor,
-                    this.CosmosSerializer);
+                return Task.CompletedTask;
+            }
+
+#if NET8_0_OR_GREATER
+            if (processor == JsonProcessor.Stream)
+            {
+                return this.SetStreamDecryptableItemAsync((IStreamEncryptableItem)encryptableItem, responseMessage, cancellationToken);
+            }
+#endif
+            encryptableItem.SetDecryptableItem(
+                EncryptionProcessor.BaseSerializer.FromStream<JObject>(responseMessage.Content),
+                this.Encryptor,
+                this.CosmosSerializer);
+            return Task.CompletedTask;
+        }
+
+#if NET8_0_OR_GREATER
+        private async Task SetStreamDecryptableItemAsync(
+            IStreamEncryptableItem item,
+            ResponseMessage response,
+            CancellationToken cancellationToken)
+        {
+            StreamDecryptableItem decryptable = null;
+            try
+            {
+                decryptable = await this.TakeStreamDecryptableItemAsync(response, cancellationToken);
+                item.SetStreamDecryptableItem(decryptable);
+            }
+            catch
+            {
+                if (decryptable != null)
+                {
+                    await decryptable.DisposeAsync();
+                }
+
+                response.Dispose();
+                throw;
             }
         }
+
+        private async Task<StreamDecryptableItem> TakeStreamDecryptableItemAsync(
+            ResponseMessage response,
+            CancellationToken cancellationToken)
+        {
+            Stream source = response.Content ?? throw new InvalidOperationException("The response did not contain an item.");
+            Stream content = source.CanSeek
+                ? source
+                : await EncryptionProcessor.CopyToSeekableStreamAsync(source, cancellationToken);
+            try
+            {
+                StreamDecryptableItem item = new (content, this.Encryptor, this.CosmosSerializer);
+                if (!ReferenceEquals(source, content))
+                {
+                    await source.DisposeAsync();
+                }
+
+                response.Content = null;
+                return item;
+            }
+            catch
+            {
+                if (!ReferenceEquals(source, content))
+                {
+                    await content.DisposeAsync();
+                }
+
+                throw;
+            }
+        }
+#endif
 
         private async Task<List<T>> DecryptChangeFeedDocumentsAsync<T>(
             IReadOnlyCollection<JObject> documents,
