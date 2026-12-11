@@ -11,6 +11,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
     using System.Linq;
     using System.Net;
     using System.Net.Http;
+    using System.Text.Json;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -18,6 +19,56 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
     [TestClass]
     public class CompatibilityMatrixInfrastructureTests
     {
+        private const string ExpectedStreamPayload = @"{
+            ""id"":""probe"",
+            ""PK"":""compat-matrix"",
+            ""Sensitive"":""secret"",
+            ""EncEscaped"":""q=\"" b=\\ nl=\n"",
+            ""EncAstral"":""\uD83D\uDE00"",
+            ""esc\""name\\x"":""named-secret"",
+            ""EncObj"":{""a"":null,""b"":1},
+            ""EncArr"":[1,null,2],
+            ""EncLong"":9007199254740993,
+            ""EncIntegralDouble"":5.0,
+            ""EncNormalDouble"":1234.5
+        }";
+
+        [TestMethod]
+        public void ValidateStreamPayload_AcceptsEquivalentJsonWithServiceMetadata()
+        {
+            string actualJson = ExpectedStreamPayload
+                .Insert(1, @"""_etag"":""emulator"",")
+                .Replace(@"q=\"" b=\\ nl=\n", @"q=\u0022 b=\u005c nl=\u000a", StringComparison.Ordinal)
+                .Replace(@"{""a"":null,""b"":1}", @"{""b"":1,""a"":null}", StringComparison.Ordinal);
+            using JsonDocument expected = JsonDocument.Parse(ExpectedStreamPayload);
+            using JsonDocument actual = JsonDocument.Parse(actualJson);
+
+            CompatibilityMatrixStreamReadOracle.Validate(actual.RootElement, expected.RootElement);
+        }
+
+        [DataTestMethod]
+        [DataRow("Sensitive", "\"Sensitive\":\"secret\",", "")]
+        [DataRow("EncEscaped", @"q=\"" b=\\ nl=\n", "corrupted")]
+        [DataRow("EncAstral", @"\uD83D\uDE00", "corrupted")]
+        [DataRow("esc\"name\\x", @"esc\""name\\x", "escName")]
+        [DataRow("EncObj", @"{""a"":null,""b"":1}", @"{""b"":1}")]
+        [DataRow("EncArr", "[1,null,2]", "[2,null,1]")]
+        [DataRow("EncLong", "9007199254740993", "9007199254740992")]
+        [DataRow("EncIntegralDouble", "5.0", "5")]
+        public void ValidateStreamPayload_RejectsMissingOrChangedFixtureContent(
+            string propertyName,
+            string original,
+            string replacement)
+        {
+            using JsonDocument expected = JsonDocument.Parse(ExpectedStreamPayload);
+            using JsonDocument actual = JsonDocument.Parse(ExpectedStreamPayload.Replace(original, replacement, StringComparison.Ordinal));
+
+            InvalidOperationException exception = Assert.ThrowsException<InvalidOperationException>(
+                () => CompatibilityMatrixStreamReadOracle.Validate(actual.RootElement, expected.RootElement));
+
+            StringAssert.Contains(exception.Message, propertyName);
+        }
+
         [TestMethod]
         public void BuiltWorkerManifest_PinsReleasedPackageAndCurrentProject()
         {
