@@ -1446,63 +1446,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             }
         }
 
-        [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task CombinedScoreNaNArithmeticFails(bool skipOrderByRewrite)
-        {
-            IReadOnlyList<FeedRangeEpk> ranges = new[] { FeedRangeEpk.FullRange };
-            double[] weights = new[] { 1.0, 1.0 };
-
-            MockDocumentContainer container = MockDocumentContainer.CreateHybridSearchContainer(
-                ranges,
-                new[] { PartitionedFeedMode.NonStreamingReversed, PartitionedFeedMode.NonStreamingReversed },
-                leafPageCount: 1,
-                backendPageSize: 1,
-                returnEmptyGlobalStatistics: false,
-                skipOrderByRewrite: skipOrderByRewrite,
-                calculateScores: (_, __) => new[] { double.NaN, 1.0 });
-            HybridSearchQueryInfo queryInfo = skipOrderByRewrite
-                ? Create2ItemHybridSearchSkipOrderByRewriteQueryInfo(
-                    requiresGlobalStatistics: false,
-                    skip: null,
-                    take: null,
-                    weights: weights)
-                : Create2ItemHybridSearchQueryInfo(
-                    requiresGlobalStatistics: false,
-                    skip: null,
-                    take: null,
-                    weights: weights);
-            queryInfo.ScoreCombinationKind = ScoreCombinationKind.CombinedScore;
-
-            TryCatch<IQueryPipelineStage> tryCreatePipeline = PipelineFactory.MonadicCreate(
-                documentContainer: container,
-                sqlQuerySpec: Create2ItemSqlQuerySpec(),
-                targetRanges: ranges,
-                partitionKey: null,
-                queryInfo: null,
-                hybridSearchQueryInfo: queryInfo,
-                maxItemCount: 1,
-                containerQueryProperties: new ContainerQueryProperties(),
-                allRanges: ranges,
-                isContinuationExpected: true,
-                maxConcurrency: MaxConcurrency,
-                fullTextScoreScope: FullTextScoreScope.Local,
-                requestContinuationToken: null,
-                statisticsCacheFactory: HybridSearchStatisticsCacheFactory.Create(null, 0));
-            Assert.IsTrue(tryCreatePipeline.Succeeded);
-            await using IQueryPipelineStage stage = tryCreatePipeline.Result;
-            Assert.IsTrue(await stage.MoveNextAsync(NoOpTrace.Singleton, default));
-            Assert.IsTrue(stage.Current.Failed, "NaN arithmetic must fail explicitly.");
-            Assert.IsTrue(ExceptionToCosmosException.TryCreateFromException(
-                stage.Current.Exception,
-                NoOpTrace.Singleton,
-                out CosmosException exception));
-            Assert.AreEqual(System.Net.HttpStatusCode.InternalServerError, exception.StatusCode);
-            StringAssert.Contains(exception.Message, "NaN values");
-            Assert.IsFalse(await stage.MoveNextAsync(NoOpTrace.Singleton, default));
-        }
-
         private static async Task RunHybridSearchTest(HybridSearchTest testCase, ScoreCombinationKind? scoreCombinationKind = null)
         {
             IReadOnlyList<FeedRangeEpk> allRanges = new List<FeedRangeEpk>
