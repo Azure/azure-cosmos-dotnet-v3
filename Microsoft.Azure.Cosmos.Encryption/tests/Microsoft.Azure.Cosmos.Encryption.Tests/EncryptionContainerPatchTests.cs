@@ -6,10 +6,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 {
     using System;
     using System.Collections.Generic;
+    using System.IO;
     using System.Runtime.Serialization;
     using System.Threading;
     using System.Threading.Tasks;
+    using global::Azure.Core.Cryptography;
+    using Microsoft.Azure.Cosmos.Encryption.Tests.TestHelpers;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
+    using Moq;
+    using Newtonsoft.Json.Linq;
 
     [TestClass]
     public class EncryptionContainerPatchTests
@@ -17,6 +22,18 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         private static T CreateUninitialized<T>() where T : class
         {
             return (T)FormatterServices.GetUninitializedObject(typeof(T));
+        }
+
+        private static CosmosClient CreateEncryptionClient()
+        {
+            Mock<CosmosSerializer> serializer = new Mock<CosmosSerializer>();
+            serializer.Setup(value => value.ToStream(It.IsAny<string>()))
+                .Returns((string value) => TestCommon.ToStream(value));
+            return new CosmosClient(
+                "https://localhost:8081",
+                Convert.ToBase64String(new byte[64]),
+                new CosmosClientOptions { Serializer = serializer.Object })
+                .WithEncryption(Mock.Of<IKeyEncryptionKeyResolver>(), "test");
         }
 
         private static EncryptionSettings CreateEncryptionSettingsWithEncryptedProperty(string propertyName, EncryptionContainer container)
@@ -94,6 +111,111 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 Assert.AreSame(secondOperation, result[1]);
                 Assert.AreEqual(PatchOperationType.Increment, result[1].OperationType);
             }
+        }
+
+        [DataTestMethod]
+        [DataRow("/Sensitive", "Sensitive")]
+        [DataRow("/Sensitive~0Field", "Sensitive~Field")]
+        [DataRow("/Sensitive~01Field", "Sensitive~1Field")]
+        [DataRow("/Sensitive~00Field", "Sensitive~0Field")]
+        [DataRow("/Sensitive~0Field/child~1name", "Sensitive~Field")]
+        [DataRow("/Sensitive~0Field/0", "Sensitive~Field")]
+        [DataRow("/id", "id")]
+        public async Task EncryptPatchOperationsAsync_UsesDecodedPropertyName(string path, string propertyName)
+        {
+            using CosmosClient client = CreateEncryptionClient();
+            EncryptionContainer container = (EncryptionContainer)client.GetContainer("database", "container");
+            EncryptionSettings settings = TestCryptoHelpers.CreateSettingsWithInjected(
+                propertyName,
+                Microsoft.Data.Encryption.Cryptography.EncryptionType.Deterministic);
+
+            const string value = "updated protected value";
+            List<PatchOperation> operations = new List<PatchOperation>
+            {
+                PatchOperation.Add(path, value),
+                PatchOperation.Replace(path, value),
+                PatchOperation.Set(path, value),
+                PatchOperation.Set("/Plain~0Field", "public value"),
+                PatchOperation.Remove(path),
+            };
+
+            using Stream documentStream = EncryptionProcessor.BaseSerializer.ToStream(
+                new JObject { [propertyName] = value });
+            using Stream encryptedDocumentStream = await EncryptionProcessor.EncryptAsync(
+                documentStream,
+                settings,
+                operationDiagnostics: null,
+                cancellationToken: CancellationToken.None);
+            JObject encryptedDocument = EncryptionProcessor.BaseSerializer.FromStream<JObject>(encryptedDocumentStream);
+
+            List<PatchOperation> result = await container.EncryptPatchOperationsAsync(
+                operations,
+                settings,
+                new EncryptionDiagnosticsContext(),
+                CancellationToken.None);
+
+            Assert.AreEqual(operations.Count, result.Count);
+            for (int i = 0; i < 3; i++)
+            {
+                Assert.AreEqual(path, result[i].Path);
+                Assert.AreEqual(operations[i].OperationType, result[i].OperationType);
+                Assert.AreNotSame(operations[i], result[i]);
+                Assert.AreEqual(value, ((PatchOperation<string>)operations[i]).Value);
+                Assert.IsTrue(result[i].TrySerializeValueParameter(container.CosmosSerializer, out Stream encryptedValueStream));
+                using (encryptedValueStream)
+                {
+                    JToken encryptedValue = EncryptionProcessor.BaseSerializer.FromStream<JToken>(encryptedValueStream);
+                    Assert.AreNotEqual(value, encryptedValue.Value<string>());
+                    Assert.IsTrue(JToken.DeepEquals(encryptedDocument[propertyName], encryptedValue),
+                        "PATCH must use the same encryption policy and encoding as a whole-document write.");
+                }
+            }
+
+            Assert.AreSame(operations[3], result[3]);
+            Assert.AreSame(operations[4], result[4]);
+        }
+
+        [DataTestMethod]
+        [DataRow("/Sensitive~0Field", "Sensitive~Field")]
+        [DataRow("/Sensitive~01Field", "Sensitive~1Field")]
+        [DataRow("/Sensitive~0Field/child~1name", "Sensitive~Field")]
+        public async Task EncryptPatchOperationsAsync_Increment_On_EscapedEncrypted_Path_Throws(string path, string propertyName)
+        {
+            EncryptionContainer container = CreateUninitialized<EncryptionContainer>();
+            EncryptionSettings settings = CreateEncryptionSettingsWithEncryptedProperty(propertyName, container);
+            List<PatchOperation> operations = new List<PatchOperation> { PatchOperation.Increment(path, 1) };
+
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => container.EncryptPatchOperationsAsync(
+                    operations,
+                    settings,
+                    new EncryptionDiagnosticsContext(),
+                    CancellationToken.None));
+
+            StringAssert.Contains(exception.Message, "Increment patch operation is not allowed for encrypted path");
+            StringAssert.Contains(exception.Message, path);
+        }
+
+        [DataTestMethod]
+        [DataRow("/Sensitive~1Field", "Sensitive~1Field")]
+        [DataRow("/Sensitive%7EField", "Sensitive~Field")]
+        [DataRow("/Plain~0Field", "Sensitive~Field")]
+        public async Task EncryptPatchOperationsAsync_NonMatchingDecodedProperty_Passes_Through(string path, string protectedProperty)
+        {
+            using CosmosClient client = CreateEncryptionClient();
+            EncryptionContainer container = (EncryptionContainer)client.GetContainer("database", "container");
+            EncryptionSettings settings = TestCryptoHelpers.CreateSettingsWithInjected(
+                protectedProperty,
+                Microsoft.Data.Encryption.Cryptography.EncryptionType.Deterministic);
+            PatchOperation operation = PatchOperation.Set(path, "public value");
+
+            List<PatchOperation> result = await container.EncryptPatchOperationsAsync(
+                new List<PatchOperation> { operation },
+                settings,
+                new EncryptionDiagnosticsContext(),
+                CancellationToken.None);
+
+            Assert.AreSame(operation, result[0]);
         }
     }
 }

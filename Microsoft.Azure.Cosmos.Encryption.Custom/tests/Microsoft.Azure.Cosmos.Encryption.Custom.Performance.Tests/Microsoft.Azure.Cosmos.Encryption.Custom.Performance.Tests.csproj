@@ -26,6 +26,7 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(SdkProjectRef)' == 'True' and '$(ProjectRef)' != 'True'">
+    <ProjectReference Include="..\..\..\Microsoft.Azure.Cosmos\Direct\src\Microsoft.Azure.Cosmos.Direct.csproj" PrivateAssets="All" />
     <PackageReference Include="Microsoft.HybridRow" Version="[$(HybridRowVersion)]" PrivateAssets="All" />
   </ItemGroup>
 
