@@ -206,7 +206,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 dekProperties.EncryptionKeyWrapMetadata);
 
             // Use different DEK provider to avoid (unintentional) cache impact
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             await dekProvider.InitializeAsync(database, keyContainer.Id);
             DataEncryptionKeyProperties readProperties = await dekProvider.DataEncryptionKeyContainer.ReadDataEncryptionKeyAsync(dekId);
             Assert.AreEqual(dekProperties, readProperties);
@@ -215,7 +215,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
         [TestMethod]
         public async Task FetchDataEncryptionKeyWithRawKey()
         {
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             await dekProvider.InitializeAsync(database, keyContainer.Id);
             DataEncryptionKey k = await dekProvider.FetchDataEncryptionKeyAsync(dekProperties.Id, dekProperties.EncryptionAlgorithm, CancellationToken.None);
             Assert.IsNotNull(k.RawKey);
@@ -224,7 +224,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
         [TestMethod]
         public async Task FetchDataEncryptionKeyWithoutRawKey()
         {
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             await dekProvider.InitializeAsync(database, keyContainer.Id);
             DataEncryptionKey k = await dekProvider.FetchDataEncryptionKeyWithoutRawKeyAsync(dekProperties.Id, dekProperties.EncryptionAlgorithm, CancellationToken.None);
             Assert.IsNull(k.RawKey);
@@ -234,7 +234,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
         [Obsolete("Obsoleted algorithm")]
         public async Task FetchDataEncryptionKeyMdeDEKAndLegacyBasedAlgorithm()
         {
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             await dekProvider.InitializeAsync(database, keyContainer.Id);
             DataEncryptionKey k = await dekProvider.FetchDataEncryptionKeyAsync(dekProperties.Id, CosmosEncryptionAlgorithm.AEAes256CbcHmacSha256Randomized, CancellationToken.None);
             Assert.IsNotNull(k.RawKey);
@@ -247,7 +247,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             string dekId = "legacyDEK";
             DataEncryptionKeyProperties dekProperties = await CreateDekAsync(MdeCustomEncryptionTests.dekProvider, dekId, CosmosEncryptionAlgorithm.AEAes256CbcHmacSha256Randomized);
             // Use different DEK provider to avoid (unintentional) cache impact
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestKeyWrapProvider(), new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestKeyWrapProvider(), new TestEncryptionKeyStoreProvider());
             await dekProvider.InitializeAsync(database, keyContainer.Id);
             DataEncryptionKey k = await dekProvider.FetchDataEncryptionKeyAsync(dekProperties.Id, CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized, CancellationToken.None);
             Assert.IsNotNull(k.RawKey);
@@ -276,7 +276,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 dekProperties.EncryptionKeyWrapMetadata);
 
             // Use different DEK provider to avoid (unintentional) cache impact
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             await dekProvider.InitializeAsync(database, keyContainer.Id);
             DataEncryptionKeyProperties readProperties = await dekProvider.DataEncryptionKeyContainer.ReadDataEncryptionKeyAsync(dekId);
             Assert.AreEqual(dekProperties, readProperties);
@@ -321,7 +321,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             Assert.AreEqual(2, testKeyStoreProvider.WrapKeyCallsCount[newMetadata.Value]);
 
             // Use different DEK provider to avoid (unintentional) cache impact
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             await dekProvider.InitializeAsync(database, keyContainer.Id);
             DataEncryptionKeyProperties readProperties = await dekProvider.DataEncryptionKeyContainer.ReadDataEncryptionKeyAsync(dekId);
             Assert.AreEqual(dekProperties, readProperties);
@@ -333,7 +333,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             Container newKeyContainer = await database.CreateContainerAsync(Guid.NewGuid().ToString(), "/id", 400);
             try
             {
-                CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+                CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
                 await dekProvider.InitializeAsync(database, newKeyContainer.Id);
 
                 string contosoV1 = "Contoso_v001";
@@ -879,7 +879,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 dekProperties.EncryptionKeyWrapMetadata);
 
             // Caching for 30 min.
-            CosmosDataEncryptionKeyProvider dekProvider = new(testEncryptionKeyStoreProvider);
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(testEncryptionKeyStoreProvider);
             await dekProvider.InitializeAsync(database, keyContainer.Id);
 
             TestEncryptor encryptor = new(dekProvider);
@@ -896,7 +896,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             };
 
             // No caching
-            dekProvider = new CosmosDataEncryptionKeyProvider(testEncryptionKeyStoreProvider);
+            dekProvider = CosmosDataEncryptionKeyProvider.Create(testEncryptionKeyStoreProvider);
             await dekProvider.InitializeAsync(database, keyContainer.Id);
 
             encryptor = new TestEncryptor(dekProvider);
@@ -914,7 +914,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             // 2 hours default
             testEncryptionKeyStoreProvider = new TestEncryptionKeyStoreProvider();
 
-            dekProvider = new CosmosDataEncryptionKeyProvider(testEncryptionKeyStoreProvider);
+            dekProvider = CosmosDataEncryptionKeyProvider.Create(testEncryptionKeyStoreProvider);
             await dekProvider.InitializeAsync(database, keyContainer.Id);
 
             encryptor = new TestEncryptor(dekProvider);
@@ -945,9 +945,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 DataEncryptionKeyCacheTimeToLive = TimeSpan.Zero
             };
 
-            CosmosDataEncryptionKeyProvider cachingProvider = new(cachingStoreProvider);
+            CosmosDataEncryptionKeyProvider cachingProvider = CosmosDataEncryptionKeyProvider.Create(cachingStoreProvider);
             await cachingProvider.InitializeAsync(database, keyContainer.Id);
-            CosmosDataEncryptionKeyProvider noRetentionProvider = new(noRetentionStoreProvider);
+            CosmosDataEncryptionKeyProvider noRetentionProvider = CosmosDataEncryptionKeyProvider.Create(noRetentionStoreProvider);
             await noRetentionProvider.InitializeAsync(database, keyContainer.Id);
 
             Encryptor cachingEncryptor = usePublicFallback ? new TestEncryptor(cachingProvider) : new CosmosEncryptor(cachingProvider);
@@ -990,7 +990,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 DataEncryptionKeyCacheTimeToLive = cacheTtl
             };
 
-            CosmosDataEncryptionKeyProvider dekProvider = new(storeProvider);
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(storeProvider);
             await dekProvider.InitializeAsync(database, keyContainer.Id);
 
             Container container = itemContainer.WithEncryptor(new TestEncryptor(dekProvider));
@@ -1447,7 +1447,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             PermissionProperties restrictedUserPermission = await restrictedUser.CreatePermissionAsync(
                 new PermissionProperties(Guid.NewGuid().ToString(), PermissionMode.All, itemContainer));
 
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             TestEncryptor encryptor = new(dekProvider);
 
             CosmosClient clientForRestrictedUser = TestCommon.CreateCosmosClient(
@@ -1492,7 +1492,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             PermissionProperties keyManagerUserPermission = await keyManagerUser.CreatePermissionAsync(
                 new PermissionProperties(Guid.NewGuid().ToString(), PermissionMode.All, keyContainer));
 
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             TestEncryptor encryptor = new(dekProvider);
             CosmosClient clientForKeyManagerUser = TestCommon.CreateCosmosClient(keyManagerUserPermission.Token);
 
@@ -1711,7 +1711,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             // create the Dek container
             Container dekContainerWithCosmosSystemTextJsonSerializer = await databaseWithCosmosSystemTextJsonSerializer.CreateContainerAsync(Guid.NewGuid().ToString(), "/id", 400);
 
-            CosmosDataEncryptionKeyProvider dekProviderWithCosmosSystemTextJsonSerializer = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProviderWithCosmosSystemTextJsonSerializer = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             await dekProviderWithCosmosSystemTextJsonSerializer.InitializeAsync(databaseWithCosmosSystemTextJsonSerializer, dekContainerWithCosmosSystemTextJsonSerializer.Id);
 
             TestEncryptor encryptorWithCosmosSystemTextJsonSerializer = new(dekProviderWithCosmosSystemTextJsonSerializer);
@@ -1726,7 +1726,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 dekProperties.EncryptionKeyWrapMetadata);
 
             // Use different DEK provider to avoid (unintentional) cache impact
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             await dekProvider.InitializeAsync(databaseWithCosmosSystemTextJsonSerializer, dekContainerWithCosmosSystemTextJsonSerializer.Id);
             DataEncryptionKeyProperties readProperties = await dekProviderWithCosmosSystemTextJsonSerializer.DataEncryptionKeyContainer.ReadDataEncryptionKeyAsync(dekId);
             Assert.AreEqual(dekProperties, readProperties);
@@ -2505,7 +2505,7 @@ cancellationToken) =>
 
         private static CosmosDataEncryptionKeyProvider CreateCacheTestProvider(CosmosClient testClient, IDistributedCache cache, string keyPrefix)
         {
-            CosmosDataEncryptionKeyProvider provider = new CosmosDataEncryptionKeyProvider(
+            CosmosDataEncryptionKeyProvider provider = CosmosDataEncryptionKeyProvider.Create(
                 new TestEncryptionKeyStoreProvider(),
                 new DekCacheOptions
                 {
@@ -3022,7 +3022,10 @@ cancellationToken) =>
                 dekProperties.EncryptionKeyWrapMetadata);
 
             // Use different DEK provider to avoid (unintentional) cache impact
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestKeyWrapProvider(), new TestEncryptionKeyStoreProvider(), TimeSpan.FromMinutes(30));
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(
+                new TestKeyWrapProvider(),
+                new TestEncryptionKeyStoreProvider(),
+                new DekCacheOptions { DekPropertiesTimeToLive = TimeSpan.FromMinutes(30) });
             await dekProvider.InitializeAsync(database, keyContainer.Id);
             DataEncryptionKeyProperties readProperties = await dekProvider.DataEncryptionKeyContainer.ReadDataEncryptionKeyAsync(dekId);
             Assert.AreEqual(dekProperties, readProperties);
@@ -3046,7 +3049,7 @@ cancellationToken) =>
                 DataEncryptionKeyCacheTimeToLive = TimeSpan.FromSeconds(3600)
             };
 
-            CosmosDataEncryptionKeyProvider dekProvider = new(testKeyStoreProvider);
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(testKeyStoreProvider);
             try
             {
                 await CreateDekAsync(dekProvider, dekId, CosmosEncryptionAlgorithm.AEAes256CbcHmacSha256Randomized);
@@ -3150,7 +3153,7 @@ cancellationToken) =>
                 dataEncryptionKeyProperties.EncryptionKeyWrapMetadata);
 
             // Use different DEK provider to avoid (unintentional) cache impact
-            CosmosDataEncryptionKeyProvider dekProvider = new(new TestEncryptionKeyStoreProvider());
+            CosmosDataEncryptionKeyProvider dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestEncryptionKeyStoreProvider());
             await dekProvider.InitializeAsync(database, keyContainer.Id);
             DataEncryptionKeyProperties readProperties = await dekProvider.DataEncryptionKeyContainer.ReadDataEncryptionKeyAsync(dekId);
             Assert.AreEqual(dataEncryptionKeyProperties, readProperties);
@@ -3330,14 +3333,14 @@ cancellationToken) =>
         {
             MdeCustomEncryptionTests.testKeyStoreProvider.DataEncryptionKeyCacheTimeToLive = TimeSpan.FromSeconds(3600);
 
-            dekProvider = new CosmosDataEncryptionKeyProvider(new TestKeyWrapProvider(), MdeCustomEncryptionTests.testKeyStoreProvider);
+            dekProvider = CosmosDataEncryptionKeyProvider.Create(new TestKeyWrapProvider(), MdeCustomEncryptionTests.testKeyStoreProvider);
             legacytestKeyWrapProvider = new TestKeyWrapProvider();
 
             TestEncryptionKeyStoreProvider testKeyStoreProvider = new()
             {
                 DataEncryptionKeyCacheTimeToLive = TimeSpan.Zero
             };
-            dualDekProvider = new CosmosDataEncryptionKeyProvider(legacytestKeyWrapProvider, testKeyStoreProvider);
+            dualDekProvider = CosmosDataEncryptionKeyProvider.Create(legacytestKeyWrapProvider, testKeyStoreProvider);
             await dualDekProvider.InitializeAsync(database, keyContainer.Id);
 
             _ = await CreateLegacyDekAsync(MdeCustomEncryptionTests.dualDekProvider, MdeCustomEncryptionTests.legacydekId);

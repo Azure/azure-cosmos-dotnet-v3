@@ -44,8 +44,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 DataEncryptionKeyCacheTimeToLive = TimeSpan.Zero,
             };
 
-            using CosmosDataEncryptionKeyProvider cachingProvider = new (cachingStore);
-            using CosmosDataEncryptionKeyProvider noRetentionProvider = new (noRetentionStore);
+            using CosmosDataEncryptionKeyProvider cachingProvider = CosmosDataEncryptionKeyProvider.Create(cachingStore);
+            using CosmosDataEncryptionKeyProvider noRetentionProvider = CosmosDataEncryptionKeyProvider.Create(noRetentionStore);
             // Seed wrapped DEK metadata without a remote container; key acquisition and encryption remain real.
             cachingProvider.DekCache.SetDekProperties(DekId, dekProperties);
             noRetentionProvider.DekCache.SetDekProperties(DekId, dekProperties);
