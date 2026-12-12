@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [6233](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6233) Query: Updates Linux x64 and ARM64 native query planning to Microsoft.Azure.Cosmos.QueryPlanInterop 1.0.1 and adds opt-in Windows ARM64 support. Set `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=true` before process startup to enable native planning on Linux or Windows ARM64. The existing Linux-only `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX` flag remains supported when `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` is unset; `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` takes precedence if both are set. Windows x64 continues to use ServiceInterop, and unavailable native libraries fallback to gateway planning.
 #### Breaking Changes
 
+- [6222](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6222) LINQ: Fixes `Nullable<T>.HasValue` returning true for properties stored as `null`. Such documents no longer match `HasValue`, now match `!HasValue`, and project `false`. Missing properties and values are unchanged. See [#4864](https://github.com/Azure/azure-cosmos-dotnet-v3/issues/4864).
+
 #### Bugs Fixed
 
 #### Other Changes
