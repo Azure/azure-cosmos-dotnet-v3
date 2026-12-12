@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- Fault injection: Fixed duplicate ThinClient rule applications and incorrect decoding of injected responses, and preserved injected HTTP responses in diagnostics.
+
 #### Other Changes
 
 ### <a name="3.66.0-preview.0"/> [3.66.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.0) - 2026-12-07
