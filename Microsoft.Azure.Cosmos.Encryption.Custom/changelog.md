@@ -58,6 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The optional distributed cache stores wrapped (encrypted) DEK **properties** only. Raw (unwrapped) DEK material remains process-local for security and is never written to `IDistributedCache`.
 - When configuring a distributed cache, ensure the cache infrastructure uses encryption in transit (TLS) and encryption at rest.
 
+#### Breaking changes
+- [#6109](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6109) Disposing an encrypted `TransactionalBatchResponse` now also closes its decrypted result streams. Read those streams before disposing the response. Batch results use one processor per execution: set `Properties["encryption-json-processor"]` on the options passed to `ExecuteAsync` to override the container default. Encrypted writes still use Newtonsoft unless the individual write selects streaming; that write setting does not affect result decryption.
+- Transactional batch writes now encrypt in `ExecuteAsync`. Handle the original encryption exception from `ExecuteAsync` instead of catching an `AggregateException` when adding an operation.
+- Streams used for transactional batch encryption are now read and disposed on successful encryption during `ExecuteAsync`, not when added. Keep the input open until execution, as with a plain SDK batch. Typed items can now be serialized at execution too; leave queued items and request options unchanged until the batch finishes.
+
 ### <a name="1.0.0-preview07"/> [1.0.0-preview07](https://www.nuget.org/packages/Microsoft.Azure.Cosmos.Encryption.Custom/1.0.0-preview07) - 2024-06-12
 
 #### Fixes 
