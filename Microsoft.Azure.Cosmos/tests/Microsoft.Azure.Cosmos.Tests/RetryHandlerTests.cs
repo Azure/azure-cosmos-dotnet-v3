@@ -599,31 +599,76 @@ namespace Microsoft.Azure.Cosmos.Tests
         [TestMethod]
         public async Task RetryHandlerNoRetryOnAuthError()
         {
-            await this.RetryHandlerExpectedCallsOnStatusCode(HttpStatusCode.Unauthorized, SubStatusCodes.Unknown, expectedCalls: 1);
+            // Every send returns 401: exactly one send proves no retry (a retry would show 2+).
+            (int calls, HttpStatusCode final) = await this.SendWithErrorForFirstCallsAsync(
+                HttpStatusCode.Unauthorized, SubStatusCodes.Unknown, OperationType.Read, errorCalls: int.MaxValue);
+            Assert.AreEqual(1, calls);
+            Assert.AreEqual(HttpStatusCode.Unauthorized, final);
+        }
+
+        [TestMethod]
+        public async Task RetryHandlerRetriesOnceOnWriteForbiddenThenSucceeds()
+        {
+            // 403/3 triggers endpoint rediscovery and a retry; it is not a no-retry status.
+            (int calls, HttpStatusCode final) = await this.SendWithErrorForFirstCallsAsync(
+                HttpStatusCode.Forbidden, SubStatusCodes.WriteForbidden, OperationType.Create, errorCalls: 1);
+            Assert.AreEqual(2, calls);
+            Assert.AreEqual(HttpStatusCode.OK, final);
+        }
+
+        [TestMethod]
+        public async Task RetryHandlerSessionNotAvailableSingleMasterRetriesTwiceThenSurfaces404()
+        {
+            // Single-master 404/1002: 1 send + MaxSessionTokenRetryCount (2) retries, then the 404 surfaces.
+            (int calls, HttpStatusCode final) = await this.SendWithErrorForFirstCallsAsync(
+                HttpStatusCode.NotFound, SubStatusCodes.ReadSessionNotAvailable, OperationType.Read, errorCalls: int.MaxValue);
+            Assert.AreEqual(3, calls);
+            Assert.AreEqual(HttpStatusCode.NotFound, final);
         }
 
         [TestMethod]
         public async Task RetryHandlerRetriesOnWriteForbidden()
         {
-            await this.RetryHandlerExpectedCallsOnStatusCode(HttpStatusCode.Forbidden, SubStatusCodes.WriteForbidden, expectedCalls: 2);
+            (int calls, HttpStatusCode final) = await this.SendWithErrorForFirstCallsAsync(
+                HttpStatusCode.Forbidden, SubStatusCodes.WriteForbidden, OperationType.Read, errorCalls: 1);
+            Assert.AreEqual(2, calls);
+            Assert.AreEqual(HttpStatusCode.OK, final);
         }
 
         [TestMethod]
         public async Task RetryHandlerRetriesOnSessionNotAvailable()
         {
-            await this.RetryHandlerExpectedCallsOnStatusCode(HttpStatusCode.NotFound, SubStatusCodes.ReadSessionNotAvailable, expectedCalls: 2);
+            (int calls, HttpStatusCode final) = await this.SendWithErrorForFirstCallsAsync(
+                HttpStatusCode.NotFound, SubStatusCodes.ReadSessionNotAvailable, OperationType.Read, errorCalls: 1);
+            Assert.AreEqual(2, calls);
+            Assert.AreEqual(HttpStatusCode.OK, final);
         }
 
         [TestMethod]
         public async Task RetryHandlerRetriesOnDatabaseAccountNotFound()
         {
-            await this.RetryHandlerExpectedCallsOnStatusCode(HttpStatusCode.Forbidden, SubStatusCodes.DatabaseAccountNotFound, expectedCalls: 2);
+            // 403/1008 on a single-master write is not retried.
+            (int calls, HttpStatusCode final) = await this.SendWithErrorForFirstCallsAsync(
+                HttpStatusCode.Forbidden, SubStatusCodes.DatabaseAccountNotFound, OperationType.Create, errorCalls: int.MaxValue);
+            Assert.AreEqual(1, calls);
+            Assert.AreEqual(HttpStatusCode.Forbidden, final);
         }
 
-        private async Task RetryHandlerExpectedCallsOnStatusCode(
+        [TestMethod]
+        public async Task RetryHandlerDatabaseAccountNotFoundOnReadRetriesThenSucceeds()
+        {
+            // Contrast with the write case: 403/1008 on a read fails over to the next preferred region.
+            (int calls, HttpStatusCode final) = await this.SendWithErrorForFirstCallsAsync(
+                HttpStatusCode.Forbidden, SubStatusCodes.DatabaseAccountNotFound, OperationType.Read, errorCalls: 1);
+            Assert.AreEqual(2, calls);
+            Assert.AreEqual(HttpStatusCode.OK, final);
+        }
+
+        private async Task<(int calls, HttpStatusCode finalStatus)> SendWithErrorForFirstCallsAsync(
                 HttpStatusCode statusCode,
                 SubStatusCodes subStatusCode,
-                int expectedCalls)
+                OperationType operationType,
+                int errorCalls)
         {
             int handlerCalls = 0;
             TestHandler testHandler = new TestHandler((request, response) =>
@@ -631,7 +676,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 request.OnBeforeSendRequestActions(request.ToDocumentServiceRequest());
                 handlerCalls++;
 
-                if (handlerCalls == 1)
+                if (handlerCalls <= errorCalls)
                 {
                     return TestHandler.ReturnStatusCode(statusCode, subStatusCode);
                 }
@@ -683,18 +728,14 @@ namespace Microsoft.Azure.Cosmos.Tests
             {
                 InnerHandler = retryHandler
             };
-            using RequestMessage requestMessage = new RequestMessage(HttpMethod.Get, RetryHandlerTests.TestUri);
+            using RequestMessage requestMessage = new RequestMessage(
+                operationType == OperationType.Read ? HttpMethod.Get : HttpMethod.Post,
+                RetryHandlerTests.TestUri);
             requestMessage.Headers.Add(HttpConstants.HttpHeaders.PartitionKey, "[]");
             requestMessage.ResourceType = ResourceType.Document;
-            requestMessage.OperationType = OperationType.Read;
-            using ResponseMessage result = await invoker.SendAsync(requestMessage, CancellationToken.None);
-
-            Assert.AreEqual(expectedCalls, handlerCalls);
-            Assert.AreEqual(expectedCalls == 1 ? statusCode : HttpStatusCode.OK, result.StatusCode);
-            if (expectedCalls == 1)
-            {
-                Assert.AreEqual(subStatusCode, result.Headers.SubStatusCode);
-            }
+            requestMessage.OperationType = operationType;
+            using ResponseMessage response = await invoker.SendAsync(requestMessage, CancellationToken.None);
+            return (handlerCalls, response.StatusCode);
         }
 
         [TestMethod]
@@ -729,24 +770,20 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [TestMethod]
-        public async Task InvalidPartitionExceptionRetryHandlerDoesNotRetryOn410()
+        public async Task InvalidPartitionExceptionRetryHandlerRetriesOnceOn410NameCacheStaleThenSucceeds()
         {
             using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
 
             NamedCacheRetryHandler retryHandler = new NamedCacheRetryHandler();
-            int handlerCalls = 0;
-            int expectedHandlerCalls = 2;
+            List<bool> forceNameCacheRefreshPerCall = new List<bool>();
             TestHandler testHandler = new TestHandler((request, cancellationToken) =>
             {
-                request.OnBeforeSendRequestActions(request.ToDocumentServiceRequest());
-                if (handlerCalls == 0)
-                {
-                    handlerCalls++;
-                    return TestHandler.ReturnStatusCode((HttpStatusCode)StatusCodes.Gone, SubStatusCodes.NameCacheIsStale);
-                }
-
-                handlerCalls++;
-                return TestHandler.ReturnSuccess();
+                DocumentServiceRequest dsr = request.ToDocumentServiceRequest();
+                forceNameCacheRefreshPerCall.Add(dsr.ForceNameCacheRefresh);
+                request.OnBeforeSendRequestActions(dsr);
+                return forceNameCacheRefreshPerCall.Count == 1
+                    ? TestHandler.ReturnStatusCode((HttpStatusCode)StatusCodes.Gone, SubStatusCodes.NameCacheIsStale)
+                    : TestHandler.ReturnSuccess();
             });
 
             retryHandler.InnerHandler = testHandler;
@@ -761,8 +798,41 @@ namespace Microsoft.Azure.Cosmos.Tests
             };
             RequestMessage requestMessage = new RequestMessage(HttpMethod.Get, new Uri("https://dummy.documents.azure.com:443/dbs"));
 
-            await invoker.SendAsync(requestMessage, new CancellationToken());
-            Assert.AreEqual(expectedHandlerCalls, handlerCalls);
+            ResponseMessage response = await invoker.SendAsync(requestMessage, new CancellationToken());
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            CollectionAssert.AreEqual(new[] { false, true }, forceNameCacheRefreshPerCall, "Retry must force a name-cache refresh");
+        }
+
+        [TestMethod]
+        public async Task InvalidPartitionExceptionRetryHandlerDoesNotRetrySecond410NameCacheStale()
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+
+            NamedCacheRetryHandler retryHandler = new NamedCacheRetryHandler();
+            int handlerCalls = 0;
+            TestHandler testHandler = new TestHandler((request, cancellationToken) =>
+            {
+                handlerCalls++;
+                request.OnBeforeSendRequestActions(request.ToDocumentServiceRequest());
+                return TestHandler.ReturnStatusCode((HttpStatusCode)StatusCodes.Gone, SubStatusCodes.NameCacheIsStale);
+            });
+
+            retryHandler.InnerHandler = testHandler;
+            RequestInvokerHandler invoker = new RequestInvokerHandler(
+                client,
+                requestedClientConsistencyLevel: null,
+                requestedClientReadConsistencyStrategy: null,
+                requestedClientPriorityLevel: null,
+                requestedClientThroughputBucket: null)
+            {
+                InnerHandler = retryHandler
+            };
+            RequestMessage requestMessage = new RequestMessage(HttpMethod.Get, new Uri("https://dummy.documents.azure.com:443/dbs"));
+
+            ResponseMessage response = await invoker.SendAsync(requestMessage, new CancellationToken());
+            Assert.AreEqual(2, handlerCalls, "410/1000 is retried exactly once");
+            Assert.AreEqual(HttpStatusCode.Gone, response.StatusCode);
+            Assert.AreEqual(SubStatusCodes.NameCacheIsStale, response.Headers.SubStatusCode);
         }
 
         private static RequestMessage CreateDtxRequestMessage(

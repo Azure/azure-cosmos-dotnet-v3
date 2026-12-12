@@ -294,6 +294,122 @@ namespace Microsoft.Azure.Documents
                             failedReplicaUri);
         }
 
+        [TestMethod]
+        [DataRow(true, DisplayName = "Shortfall from too few resolved addresses")]
+        [DataRow(false, DisplayName = "Shortfall from Gone responses on resolved replicas")]
+        public async Task ReadMultipleReplica_QuorumShortfall_ForcesAddressRefreshSecondPass(bool tooFewAddresses)
+        {
+            string[] staleReplicas = tooFewAddresses ? new[] { "1111s" } : new[] { "1111s", "2222s" };
+            string[] refreshedReplicas = new[] { "3333s", "4444s", "5555s" };
+
+            (DocumentServiceRequest entity, List<bool> forceRefreshCalls, List<string> invokedReplicas, StoreReader storeReader) =
+                CreateQuorumShortfallHarness(staleReplicas, refreshedReplicas, goneOnStale: !tooFewAddresses, performLocalRefresh: true);
+
+            IList<ReferenceCountedDisposable<StoreResult>> results = await storeReader.ReadMultipleReplicaAsync(
+                entity, includePrimary: false, replicaCountToRead: 2, requiresValidLsn: true, useSessionToken: false, readMode: ReadMode.Any);
+
+            CollectionAssert.AreEqual(new[] { false, true }, forceRefreshCalls, "Second pass must resolve addresses with forceRefresh: true");
+            Assert.IsTrue(entity.RequestContext.ForceRefreshAddressCache);
+            Assert.AreEqual(2, results.Count, "Second pass reaches quorum on refreshed addresses");
+            foreach (ReferenceCountedDisposable<StoreResult> result in results)
+            {
+                string replica = result.Target.StorePhysicalAddress.OriginalString;
+                Assert.IsTrue(refreshedReplicas.Any(r => replica.EndsWith(r)), $"Result from {replica} must come from the refreshed address set");
+            }
+
+            Assert.IsTrue(invokedReplicas.Skip(tooFewAddresses ? 0 : staleReplicas.Length).All(r => refreshedReplicas.Any(r.EndsWith)));
+            if (tooFewAddresses)
+            {
+                Assert.AreEqual(0, invokedReplicas.Count(r => staleReplicas.Any(r.EndsWith)), "With too few addresses, no stale replica is contacted before refresh");
+            }
+        }
+
+        [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task ReadMultipleReplica_QuorumShortfall_WithoutLocalRefresh_DoesNotForceRefresh(bool tooFewAddresses)
+        {
+            string[] staleReplicas = tooFewAddresses ? new[] { "1111s" } : new[] { "1111s", "2222s" };
+            (DocumentServiceRequest entity, List<bool> forceRefreshCalls, _, StoreReader storeReader) =
+                CreateQuorumShortfallHarness(staleReplicas, new[] { "3333s", "4444s", "5555s" }, goneOnStale: !tooFewAddresses, performLocalRefresh: false);
+
+            if (tooFewAddresses)
+            {
+                IList<ReferenceCountedDisposable<StoreResult>> results = await storeReader.ReadMultipleReplicaAsync(
+                    entity, includePrimary: false, replicaCountToRead: 2, requiresValidLsn: true, useSessionToken: false, readMode: ReadMode.Any);
+                Assert.AreEqual(0, results.Count);
+            }
+            else
+            {
+                await Assert.ThrowsExceptionAsync<GoneException>(() => storeReader.ReadMultipleReplicaAsync(
+                    entity, includePrimary: false, replicaCountToRead: 2, requiresValidLsn: true, useSessionToken: false, readMode: ReadMode.Any));
+            }
+
+            CollectionAssert.AreEqual(new[] { false }, forceRefreshCalls, "Without PerformLocalRefreshOnGoneException there is no forced second pass");
+            Assert.IsFalse(entity.RequestContext.ForceRefreshAddressCache);
+        }
+
+        private static (DocumentServiceRequest, List<bool>, List<string>, StoreReader) CreateQuorumShortfallHarness(
+            string[] staleReplicas,
+            string[] refreshedReplicas,
+            bool goneOnStale,
+            bool performLocalRefresh)
+        {
+            const string prefix = "rntbd://dummytenant.documents.azure.com:14003/apps/APPGUID/services/SERVICEGUID/partitions/00000000-0000-0000-0000-000000000000/replicas/";
+            static AddressInformation[] ToAddresses(IEnumerable<string> replicas) => replicas
+                .Select(r => new AddressInformation(physicalUri: prefix + r, isPrimary: false, protocol: Protocol.Tcp, isPublic: true, isAuxiliary: false))
+                .Prepend(new AddressInformation(physicalUri: prefix + "0000p", isPrimary: true, protocol: Protocol.Tcp, isPublic: true, isAuxiliary: false))
+                .ToArray();
+
+            DocumentServiceRequest entity = DocumentServiceRequest.Create(OperationType.Read, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+            entity.RequestContext = new DocumentServiceRequestContext
+            {
+                ClientRequestStatistics = new ClientSideRequestStatistics(),
+                RequestChargeTracker = new RequestChargeTracker(),
+                TimeoutHelper = new TimeoutHelper(TimeSpan.FromMinutes(2)),
+                PerformLocalRefreshOnGoneException = performLocalRefresh,
+            };
+
+            List<bool> forceRefreshCalls = new List<bool>();
+            Mock<IAddressResolver> resolver = new Mock<IAddressResolver>(MockBehavior.Strict);
+            resolver.Setup(x => x.ResolveAsync(entity, It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                .Returns((DocumentServiceRequest _, bool forceRefresh, CancellationToken _) =>
+                {
+                    forceRefreshCalls.Add(forceRefresh);
+                    return Task.FromResult(new PartitionAddressInformation(ToAddresses(forceRefresh ? refreshedReplicas : staleReplicas)));
+                });
+
+            List<string> invokedReplicas = new List<string>();
+            Mock<TransportClient> transport = new Mock<TransportClient>(MockBehavior.Strict);
+            transport.Setup(x => x.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), entity))
+                .Returns((TransportAddressUri uri, DocumentServiceRequest _) =>
+                {
+                    lock (invokedReplicas)
+                    {
+                        invokedReplicas.Add(uri.Uri.OriginalString);
+                    }
+
+                    if (goneOnStale && staleReplicas.Any(uri.Uri.OriginalString.EndsWith))
+                    {
+                        throw new GoneException("stale replica", SubStatusCodes.Unknown);
+                    }
+
+                    return Task.FromResult(new StoreResponse
+                    {
+                        Status = 200,
+                        Headers = new DictionaryNameValueCollection(new NameValueCollection { { WFConstants.BackendHeaders.LSN, "100" } }),
+                    });
+                });
+
+            StoreReader storeReader = new StoreReader(
+                transport.Object,
+                new AddressSelector(resolver.Object, Protocol.Tcp),
+                new AddressEnumerator(),
+                new SessionContainer(string.Empty),
+                enableReplicaValidation: false);
+            return (entity, forceRefreshCalls, invokedReplicas, storeReader);
+        }
+
         private sealed class TestTraceListener : TraceListener
         {
             public Action<string> Callback { get; set; }
