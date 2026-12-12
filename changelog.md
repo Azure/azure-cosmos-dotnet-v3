@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [6233](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6233) Query: Updates Linux x64 and ARM64 native query planning to Microsoft.Azure.Cosmos.QueryPlanInterop 1.0.1 and adds opt-in Windows ARM64 support. Set `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=true` before process startup to enable native planning on Linux or Windows ARM64. The existing Linux-only `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX` flag remains supported when `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` is unset; `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` takes precedence if both are set. Windows x64 continues to use ServiceInterop, and unavailable native libraries fallback to gateway planning.
 #### Breaking Changes
 
+- [6223](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6223) LINQ: Fixes `string.Length`, the `Count` of supported collection types and seven `DateTime` parts translating to undefined document paths; they now translate to `LENGTH`, `ARRAY_LENGTH` and `DateTimePart`, and C# one-dimensional array `Length` (which threw) to `ARRAY_LENGTH`. Ordering by one of these members can now fail with error 2206. `DateTime` parts of `Local` values are UTC parts, and `LENGTH` counts code points. See [#2387](https://github.com/Azure/azure-cosmos-dotnet-v3/issues/2387) and [#2837](https://github.com/Azure/azure-cosmos-dotnet-v3/issues/2837).
+
 #### Bugs Fixed
 
 #### Other Changes
