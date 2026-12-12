@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- [6275](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6275) Change feed: Sets `HasMoreResults` to false when iterator initialization returns a malformed-continuation-token error, preventing repeated reads of the same terminal failure.
+
 #### Other Changes
 
 ### <a name="3.66.0-preview.0"/> [3.66.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.0) - 2026-12-07
