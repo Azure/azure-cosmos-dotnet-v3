@@ -10,6 +10,7 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
     using System.Globalization;
     using System.Threading;
     using System.Threading.Tasks;
+    using Microsoft.Azure.Cosmos.Common;
     using Microsoft.Azure.Documents;
     using Microsoft.Azure.Documents.Client;
     using Microsoft.Azure.Documents.Collections;
@@ -19,6 +20,46 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
     [TestClass]
     public sealed class ReplicatedResourceClientTests
     {
+        [TestMethod]
+        public async Task DirectRead_CapturesResponseSessionTokenIntoSessionContainer()
+        {
+            const string collection = "dbs/OVJwAA==/colls/OVJwAOcMtA0=";
+            List<string> addresses = new List<string> { "http://one.com/", "http://two.com/" };
+            SessionContainer sessions = new SessionContainer("test");
+            Mock<Documents.TransportClient> transport = new Mock<Documents.TransportClient>();
+            transport.Setup(client => client.InvokeResourceOperationAsync(
+                It.IsAny<TransportAddressUri>(), It.IsAny<DocumentServiceRequest>()))
+                .ReturnsAsync(() => new StoreResponse
+                {
+                    Status = 200,
+                    Headers = new RequestNameValueCollection
+                    {
+                        { HttpConstants.HttpHeaders.SessionToken, "1#105#3=50" },
+                        { WFConstants.BackendHeaders.LSN, "105" },
+                        { WFConstants.BackendHeaders.LocalLSN, "105" },
+                        { WFConstants.BackendHeaders.QuorumAckedLSN, "105" },
+                        { WFConstants.BackendHeaders.PartitionKeyRangeId, "0" }
+                    }
+                });
+            StoreClient store = new StoreClient(
+                new MockAddressResolver(addresses, addresses), sessions,
+                new MockServiceConfigurationReader(ConsistencyLevel.Session), new MockAuthorizationTokenProvider(),
+                Protocol.Tcp, transport.Object);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Read, ResourceType.Document, collection + "/docs/OVJwAOcMtA0BAAAAAAAAAA==/",
+                AuthorizationTokenType.PrimaryMasterKey,
+                new RequestNameValueCollection { { HttpConstants.HttpHeaders.ConsistencyLevel, "Session" } });
+            request.RequestContext.ResolvedCollectionRid = "OVJwAOcMtA0=";
+            Assert.AreEqual(string.Empty, sessions.GetSessionToken(collection));
+            DocumentServiceResponse response = await store.ProcessMessageAsync(request);
+            Assert.AreEqual(System.Net.HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("0:1#105#3=50", response.Headers[HttpConstants.HttpHeaders.SessionToken]);
+            Assert.AreEqual("0:1#105#3=50", sessions.GetSessionToken(collection));
+            Assert.AreEqual("0:1#105#3=50", sessions.ResolveGlobalSessionToken(request));
+            transport.Verify(client => client.InvokeResourceOperationAsync(
+                It.IsAny<TransportAddressUri>(), It.IsAny<DocumentServiceRequest>()), Times.Once);
+        }
+
         /// <summary>
         /// Validates that even if the user cancels the token, we still handle the address resolution request.
         /// </summary>
