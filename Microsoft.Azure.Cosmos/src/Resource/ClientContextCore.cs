@@ -61,9 +61,7 @@ namespace Microsoft.Azure.Cosmos
             this.documentClient = documentClient;
             this.userAgent = userAgent;
             this.batchExecutorCache = batchExecutorCache;
-
-            ISecondaryIndexMetadataProvider secondaryIndexMetadataProvider = new SecondaryIndexMetadataProvider(documentClient);
-            this.secondaryIndexMetadataCache = new SecondaryIndexMetadataCache(secondaryIndexMetadataProvider, clientOptions.EnableAsyncCacheExceptionNoSharing);
+            this.secondaryIndexMetadataCache = documentClient.SecondaryIndexMetadataCache;
         }
 
         internal static CosmosClientContext Create(
@@ -99,7 +97,8 @@ namespace Microsoft.Azure.Cosmos
                chaosInterceptorFactory: clientOptions.ChaosInterceptorFactory,
                enableAsyncCacheExceptionNoSharing: clientOptions.EnableAsyncCacheExceptionNoSharing,
                useLengthAwareRangeComparer: clientOptions.UseLengthAwareRangeComparer,
-               enableMetadataHedging: ConfigurationManager.GetMetadataHedgingOptIn());
+               enableMetadataHedging: ConfigurationManager.GetMetadataHedgingOptIn(),
+               enableSecondaryIndexRouting: clientOptions.EnableSecondaryIndexRouting);
 
             return ClientContextCore.Create(
                 cosmosClient,
