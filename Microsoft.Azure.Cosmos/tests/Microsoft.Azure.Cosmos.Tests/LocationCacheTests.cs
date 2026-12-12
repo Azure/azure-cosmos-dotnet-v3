@@ -300,6 +300,23 @@ namespace Microsoft.Azure.Cosmos.Client.Tests
             Assert.AreEqual(expectedRegionName, regionName);
         }
 
+        [DataTestMethod]
+        [DataRow("")]
+        [DataRow("random/path")]
+        public void ValidateTryGetLocationForGatewayDiagnosticsOnRegionalDefaultEndpoint(string path)
+        {
+            using GlobalEndpointManager endpointManager = this.Initialize(
+                useMultipleWriteLocations: false,
+                enableEndpointDiscovery: true,
+                isPreferredLocationsListEmpty: false,
+                enforceSingleMasterSingleWriteLocation: true,
+                isDefaultEndpointARegionalEndpoint: true);
+
+            Assert.IsTrue(this.cache.TryGetLocationForGatewayDiagnostics(
+                new Uri(LocationCacheTests.DefaultRegionalEndpoint, path), out string regionName));
+            Assert.AreEqual("location1", regionName);
+        }
+
         [TestMethod]
         [Owner("ntripician")]
         public void ValidateTryGetLocationForGatewayDiagnosticsOnDefaultEndpointForMultiMasterWithClientOptOut()
