@@ -544,7 +544,7 @@ namespace Microsoft.Azure.Cosmos
 
                 if (delayForNextRequest != TimeSpan.Zero)
                 {
-                    await Task.Delay(delayForNextRequest);
+                    await Task.Delay(delayForNextRequest, cancellationToken);
                 }
             }
         }

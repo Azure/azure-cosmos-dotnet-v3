@@ -1436,6 +1436,42 @@ namespace Microsoft.Azure.Cosmos.Tests
             CollectionAssert.AreEqual(new[] { "Send1", "Dispose1", "Send2", "Return200" }, journal);
         }
 
+        [TestMethod]
+        public async Task SendHttpAsync_CancelsPromptlyDuringRetryDelayAsync()
+        {
+            int sendCount = 0;
+            TaskCompletionSource<bool> firstAttemptStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<HttpResponseMessage> SendAsync(HttpRequestMessage httpRequest, CancellationToken cancellationToken)
+            {
+                sendCount++;
+                firstAttemptStarted.TrySetResult(true);
+                throw new HttpRequestException("simulated transient failure");
+            }
+
+            using DocumentServiceRequest request = CreateDocumentServiceRequestByOperation(ResourceType.Document, OperationType.Read);
+            HttpTimeoutPolicy policy = new LongDelayRetryTimeoutPolicy(TimeSpan.FromSeconds(15));
+            using CosmosHttpClient client = MockCosmosUtil.CreateCosmosHttpClient(() => new HttpClient(new MockMessageHandler(SendAsync)));
+            using ITrace trace = Trace.GetRootTrace(nameof(SendHttpAsync_CancelsPromptlyDuringRetryDelayAsync));
+            using CancellationTokenSource cts = new CancellationTokenSource();
+
+            Task<HttpResponseMessage> sendTask = client.SendHttpAsync(
+                () => new ValueTask<HttpRequestMessage>(new HttpRequestMessage(HttpMethod.Get, "http://localhost")),
+                ResourceType.Document,
+                policy,
+                new ClientSideRequestStatisticsTraceDatum(DateTime.UtcNow, trace),
+                cts.Token,
+                request);
+
+            await firstAttemptStarted.Task;
+            await Task.Delay(50);
+            cts.Cancel();
+
+            Task completed = await Task.WhenAny(sendTask, Task.Delay(TimeSpan.FromSeconds(2)));
+            Assert.AreSame(sendTask, completed, "SendHttpAsync should cancel promptly during retry backoff delay.");
+            await Assert.ThrowsExceptionAsync<TaskCanceledException>(() => sendTask);
+            Assert.AreEqual(1, sendCount);
+        }
+
         private static DocumentServiceRequest CreateDocumentServiceRequestByOperation(
             ResourceType resourceType,
             OperationType operationType)
@@ -1500,6 +1536,31 @@ namespace Microsoft.Azure.Cosmos.Tests
                     this.IsDisposed = true;
                     this.onDisposed?.Invoke();
                 }
+            }
+        }
+
+        private sealed class LongDelayRetryTimeoutPolicy : HttpTimeoutPolicy
+        {
+            private readonly TimeSpan retryDelay;
+
+            public LongDelayRetryTimeoutPolicy(TimeSpan retryDelay)
+            {
+                this.retryDelay = retryDelay;
+            }
+
+            public override string TimeoutPolicyName => nameof(LongDelayRetryTimeoutPolicy);
+
+            public override int TotalRetryCount => 2;
+
+            public override IEnumerator<(TimeSpan requestTimeout, TimeSpan delayForNextRequest)> GetTimeoutEnumerator()
+            {
+                yield return (TimeSpan.FromSeconds(5), this.retryDelay);
+                yield return (TimeSpan.FromSeconds(5), TimeSpan.Zero);
+            }
+
+            public override bool ShouldRetryBasedOnResponse(HttpMethod requestHttpMethod, HttpResponseMessage responseMessage)
+            {
+                return false;
             }
         }
     }
