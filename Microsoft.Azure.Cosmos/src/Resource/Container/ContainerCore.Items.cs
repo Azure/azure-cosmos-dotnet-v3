@@ -1418,14 +1418,15 @@ namespace Microsoft.Azure.Cosmos
         /// <param name="paramName">The name of the parameter being converted, used for exception messages.</param>
         /// <returns>The converted FeedRangeInternal object.</returns>
         /// <exception cref="ArgumentException">Thrown when the provided feed range cannot be parsed into a known format.</exception>
-        private static FeedRangeInternal ConvertToFeedRangeInternal(FeedRange feedRange, string paramName)
+        internal static FeedRangeInternal ConvertToFeedRangeInternal(FeedRange feedRange, string paramName)
         {
             if (feedRange is not FeedRangeInternal feedRangeInternal)
             {
-                if (!FeedRangeInternal.TryParse(feedRange.ToJsonString(), out feedRangeInternal))
+                string feedRangeJson = feedRange.ToJsonString();
+                if (!FeedRangeInternal.TryParse(feedRangeJson, out feedRangeInternal))
                 {
                     throw new ArgumentException(
-                        string.Format("The provided string, '{0}', for '{1}', does not represent any known format.", feedRange.ToJsonString(), paramName));
+                        string.Format("The provided string, '{0}', for '{1}', does not represent any known format.", feedRangeJson, paramName));
                 }
             }
 

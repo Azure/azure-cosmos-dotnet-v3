@@ -678,6 +678,23 @@ namespace Microsoft.Azure.Cosmos
                 openTelemetry: new (OpenTelemetryConstants.Operations.DeleteAllItemsByPartitionKey, (response) => new OpenTelemetryResponse(response)));
         }
 
+#if PREVIEW
+#nullable enable annotations
+        public override Task<FeedRangeOwnershipContext> CreateFeedRangeOwnershipContextAsync(
+            IReadOnlyList<FeedRange> feedRanges,
+            CancellationToken cancellationToken = default)
+        {
+            return this.ClientContext.OperationHelperAsync(
+                operationName: nameof(CreateFeedRangeOwnershipContextAsync),
+                containerName: this.Id,
+                databaseName: this.Database.Id,
+                operationType: Documents.OperationType.ReadFeed,
+                requestOptions: null,
+                task: (trace) => base.CreateFeedRangeOwnershipContextAsync(feedRanges, trace, cancellationToken));
+        }
+#nullable restore annotations
+#endif
+
         public override Task<bool> IsFeedRangePartOfAsync(
             FeedRange x,
             FeedRange y,
