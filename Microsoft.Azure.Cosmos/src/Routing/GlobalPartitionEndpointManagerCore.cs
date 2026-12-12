@@ -829,27 +829,28 @@ namespace Microsoft.Azure.Cosmos.Routing
                 bool isReadOnlyRequest,
                 DateTime currentTime)
             {
-                this.SnapshotPartitionFailoverTimestamps(
-                    out DateTime _,
-                    out DateTime lastRequestFailureTime);
-
-                if (currentTime - lastRequestFailureTime > this.TimeoutCounterResetWindowInMinutes)
+                lock (this.timestampLock)
                 {
-                    Interlocked.Exchange(ref this.ConsecutiveReadRequestFailureCount, 0);
-                    Interlocked.Exchange(ref this.ConsecutiveWriteRequestFailureCount, 0);
-                }
+                    lock (this.counterLock)
+                    {
+                        if (currentTime - this.LastRequestFailureTime > this.TimeoutCounterResetWindowInMinutes)
+                        {
+                            this.ConsecutiveReadRequestFailureCount = 0;
+                            this.ConsecutiveWriteRequestFailureCount = 0;
+                        }
 
-                if (isReadOnlyRequest)
-                {
-                    Interlocked.Increment(ref this.ConsecutiveReadRequestFailureCount);
-                }
-                else
-                {
-                    Interlocked.Increment(ref this.ConsecutiveWriteRequestFailureCount);
+                        if (isReadOnlyRequest)
+                        {
+                            this.ConsecutiveReadRequestFailureCount++;
+                        }
+                        else
+                        {
+                            this.ConsecutiveWriteRequestFailureCount++;
+                        }
 
+                        this.LastRequestFailureTime = currentTime;
+                    }
                 }
-
-                this.LastRequestFailureTime = currentTime;
             }
 
             /// <summary>
