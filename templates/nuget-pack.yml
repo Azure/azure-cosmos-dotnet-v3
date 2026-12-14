@@ -22,6 +22,9 @@ parameters:
   - name: CleanupFolder
     type: boolean
     default: false
+  - name: ManualPartnerUpload
+    type: boolean
+    default: false
 
 jobs:
 - job: GenerateNugetPackages
@@ -60,6 +63,12 @@ jobs:
       inputs:
         BuildDropPath: '$(Build.ArtifactStagingDirectory)/bin/AnyCPU/$(BuildConfiguration)/Microsoft.Azure.Cosmos'
 
+  - task: PublishBuildArtifacts@1
+    displayName: 'Publish Artifacts: Microsoft.Azure.Cosmos'
+    inputs:
+      artifactName: Microsoft.Azure.Cosmos
+
+  - ${{ if and(eq(parameters.ReleasePackage, true), not(parameters.ManualPartnerUpload)) }}:
     - ${{ if ne(parameters.BlobVersion, '') }}:
       - task: AzureFileCopy@6
         displayName: 'Copy Artifacts to Azure SDK Release blob storage'
@@ -72,8 +81,3 @@ jobs:
           ContainerName: 'drops'
           BlobPrefix: 'cosmosdb/csharp/${{ parameters.BlobVersion }}'
           CleanTargetBeforeCopy: ${{ parameters.CleanupFolder }}
-
-  - task: PublishBuildArtifacts@1
-    displayName: 'Publish Artifacts: Microsoft.Azure.Cosmos'
-    inputs:
-      artifactName: Microsoft.Azure.Cosmos

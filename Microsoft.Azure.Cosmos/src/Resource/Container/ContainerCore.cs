@@ -459,11 +459,18 @@ namespace Microsoft.Azure.Cosmos
             }
         }
 
-        public override async Task<PartitionKeyDefinition> GetPartitionKeyDefinitionAsync(CancellationToken cancellationToken = default)
+        public override Task<PartitionKeyDefinition> GetPartitionKeyDefinitionAsync(CancellationToken cancellationToken = default)
+        {
+            return this.GetPartitionKeyDefinitionAsync(NoOpTrace.Singleton, cancellationToken);
+        }
+
+        public override async Task<PartitionKeyDefinition> GetPartitionKeyDefinitionAsync(
+            ITrace trace,
+            CancellationToken cancellationToken)
         {
             ContainerProperties cachedContainerPropertiesAsync = await this.GetCachedContainerPropertiesAsync(
                 forceRefresh: false,
-                trace: NoOpTrace.Singleton,
+                trace: trace,
                 cancellationToken: cancellationToken);
             return cachedContainerPropertiesAsync?.PartitionKey;
         }
