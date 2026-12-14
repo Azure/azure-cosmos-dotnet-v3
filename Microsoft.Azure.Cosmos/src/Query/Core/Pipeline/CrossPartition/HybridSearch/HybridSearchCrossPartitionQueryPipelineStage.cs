@@ -340,7 +340,10 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
                 QueryPage page = sourceStage.Current.Result;
 
-                HybridSearchDebugTraceHelpers.TraceQueryResultTSVHeader(1, ScoreCombinationKind.Rrf);
+                ScoreCombinationKind scoreCombinationKind =
+                    this.hybridSearchQueryInfo.ScoreCombinationKind ?? ScoreCombinationKind.Rrf;
+
+                HybridSearchDebugTraceHelpers.TraceQueryResultTSVHeader(1, scoreCombinationKind);
 
                 List<CosmosElement> documents = new List<CosmosElement>(page.Documents.Count);
                 foreach (CosmosElement cosmosElement in page.Documents)

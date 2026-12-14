@@ -1274,55 +1274,56 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             }
         }
 
-        [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task CombinedScorePipelineTests(bool skipOrderByRewrite)
+        [TestMethod]
+        public async Task CombinedScorePipelineTests()
         {
-            foreach (FullTextScoreScope scope in new[] { FullTextScoreScope.Local, FullTextScoreScope.Global })
+            foreach (bool skipOrderByRewrite in new[] { false, true })
             {
-                foreach (double[] weights in new[] { null, new[] { 2.0, 1.0 }, new[] { -2.0, -1.0 } })
+                foreach (FullTextScoreScope scope in new[] { FullTextScoreScope.Local, FullTextScoreScope.Global })
                 {
-                    HybridSearchTest test = skipOrderByRewrite
-                        ? MakeHybridSearchSkipOrderByRewriteTest(
-                            leafPageCount: 3,
-                            backendPageSize: 4,
-                            pageSize: 2,
-                            requiresGlobalStatistics: true,
-                            skip: 2,
-                            take: 5,
-                            weights: weights,
-                            fullTextScoreScope: scope,
-                            targetRangeCount: 2)
-                        : MakeHybridSearchTest(
-                            leafPageCount: 3,
-                            backendPageSize: 4,
-                            pageSize: 2,
-                            requiresGlobalStatistics: true,
-                            skip: 2,
-                            take: 5,
-                            weights: weights,
-                            fullTextScoreScope: scope,
-                            targetRangeCount: 2);
-                    await RunHybridSearchTest(test, ScoreCombinationKind.CombinedScore);
+                    foreach (double[] weights in new[] { null, new[] { 2.0, 1.0 }, new[] { -2.0, -1.0 } })
+                    {
+                        HybridSearchTest test = skipOrderByRewrite
+                            ? MakeHybridSearchSkipOrderByRewriteTest(
+                                leafPageCount: 3,
+                                backendPageSize: 4,
+                                pageSize: 2,
+                                requiresGlobalStatistics: true,
+                                skip: 2,
+                                take: 5,
+                                weights: weights,
+                                fullTextScoreScope: scope,
+                                targetRangeCount: 2)
+                            : MakeHybridSearchTest(
+                                leafPageCount: 3,
+                                backendPageSize: 4,
+                                pageSize: 2,
+                                requiresGlobalStatistics: true,
+                                skip: 2,
+                                take: 5,
+                                weights: weights,
+                                fullTextScoreScope: scope,
+                                targetRangeCount: 2);
+                        await RunHybridSearchTest(test, ScoreCombinationKind.CombinedScore);
+                    }
                 }
-            }
 
-            foreach (int leafPageCount in new[] { 0, 1 })
-            {
-                await RunHybridSearchTest(
-                    MakeHybridSearchTest(
-                        leafPageCount: leafPageCount,
-                        backendPageSize: 1,
-                        requiresGlobalStatistics: true,
-                        skip: null,
-                        take: 10,
-                        weights: null,
-                        pageSize: 1,
-                        returnEmptyGlobalStatistics: leafPageCount == 0,
-                        skipOrderByRewrite: skipOrderByRewrite,
-                        targetRangeCount: 1),
-                    ScoreCombinationKind.CombinedScore);
+                foreach (int leafPageCount in new[] { 0, 1 })
+                {
+                    await RunHybridSearchTest(
+                        MakeHybridSearchTest(
+                            leafPageCount: leafPageCount,
+                            backendPageSize: 1,
+                            requiresGlobalStatistics: true,
+                            skip: null,
+                            take: 10,
+                            weights: null,
+                            pageSize: 1,
+                            returnEmptyGlobalStatistics: leafPageCount == 0,
+                            skipOrderByRewrite: skipOrderByRewrite,
+                            targetRangeCount: 1),
+                        ScoreCombinationKind.CombinedScore);
+                }
             }
         }
 

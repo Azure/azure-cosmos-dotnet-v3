@@ -169,33 +169,39 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     SELECT c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
                     ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))",
+                    ValidationMode.None,
                     partitionKey: new PartitionKey(2)),
                 MakeSanityTest(@"
                     SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
                     ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))
-                    OFFSET 5 LIMIT 10"),
+                    OFFSET 5 LIMIT 10",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))
-                    OFFSET 0 LIMIT 11"),
+                    OFFSET 0 LIMIT 11",
+                    ValidationMode.None),
             };
 
             await this.RunTests(testCases);
@@ -315,7 +321,8 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 MakeSanityTest(@"
                     SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text, FullTextScore(c.title, 'John') as TitleScore, FullTextScore(c.text, 'John') as TextScore, FullTextScore(c.text, 'United States') as UnitedStatesScore
                     FROM c
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))",
+                    ValidationMode.None),
             };
 
             await this.RunTests(testCases, enableFullTextPreviewFeatures: true);
@@ -414,37 +421,44 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     SELECT c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [1, 1])"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [1, 1])",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [10, 10])"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [10, 10])",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [0.1, 0.1])"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [0.1, 0.1])",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, -1])"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, -1])",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1])"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1])",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), 3)"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), 3)",
+                    ValidationMode.None),
                 MakeSanityTest(@"
                     SELECT TOP 10 c.index AS Index, c.title AS Title, c.text AS Text
                     FROM c
                     WHERE FullTextContains(c.title, 'John') OR FullTextContains(c.text, 'John') OR FullTextContains(c.text, 'United States')
-                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1], 3)"),
+                    ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1], 3)",
+                    ValidationMode.None),
             };
 
             await this.RunTests(testCases);
@@ -469,11 +483,11 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     ORDER BY RANK ";
             List<SanityTestCase> testCases = new List<SanityTestCase>
             {
-                MakeSanityTest(Prefix + "RRF(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
-                MakeSanityTest(Prefix + "RRF(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, 1])"),
-                MakeSanityTest(Prefix + "COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))"),
-                MakeSanityTest(Prefix + "COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1])"),
-                MakeSanityTest(Prefix + "COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, 1])"),
+                MakeSanityTest(Prefix + "RRF(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))", ValidationMode.None),
+                MakeSanityTest(Prefix + "RRF(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, 1])", ValidationMode.None),
+                MakeSanityTest(Prefix + "COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'))", ValidationMode.None),
+                MakeSanityTest(Prefix + "COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [2, -1])", ValidationMode.None),
+                MakeSanityTest(Prefix + "COMBINEDSCORE(FullTextScore(c.title, 'John'), FullTextScore(c.text, 'United States'), [-1, 1])", ValidationMode.None),
             };
 
             await this.RunTests(testCases, additionalDocuments: documents);
@@ -1010,7 +1024,7 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
 
         private static SanityTestCase MakeSanityTest(
             string query,
-            ValidationMode validationMode = ValidationMode.None,
+            ValidationMode validationMode,
             PartitionKey? partitionKey = null)
         {
             // Results are validated only against the independently computed scores.
