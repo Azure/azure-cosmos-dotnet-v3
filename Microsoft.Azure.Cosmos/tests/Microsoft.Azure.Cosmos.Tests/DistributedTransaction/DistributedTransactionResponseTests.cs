@@ -1628,14 +1628,15 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [DataTestMethod]
+        [DataRow("", DisplayName = "Empty sessionToken")]
         [DataRow(" ", DisplayName = "Single space sessionToken")]
         [DataRow("   ", DisplayName = "Multiple spaces sessionToken")]
-        [Description("When sessionToken is whitespace-only, FromJson treats it the same as absent — SessionToken remains null.")]
-        public async Task FromResponseMessage_OperationResult_SessionToken_NullWhenSessionTokenIsWhitespace(string whitespaceToken)
+        [Description("When sessionToken is empty or whitespace-only, FromJson treats it the same as absent — SessionToken remains null.")]
+        public async Task FromResponseMessage_OperationResult_SessionToken_NullWhenSessionTokenIsEmptyOrWhitespace(string sessionToken)
         {
             DistributedTransactionServerRequest serverRequest = await BuildServerRequestAsync(operationCount: 1);
 
-            string json = $@"{{""operationResponses"":[{{""index"":0,""statusCode"":201,""sessionToken"":""{whitespaceToken}"",""partitionKeyRangeId"":""0""}}]}}";
+            string json = $@"{{""operationResponses"":[{{""index"":0,""statusCode"":201,""sessionToken"":""{sessionToken}"",""partitionKeyRangeId"":""0""}}]}}";
             ResponseMessage responseMessage = BuildResponseMessage(HttpStatusCode.OK, json);
 
             DistributedTransactionResponse response = await DistributedTransactionResponse.FromResponseMessageAsync(
@@ -1646,7 +1647,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 CancellationToken.None);
 
             Assert.IsNull(response[0].SessionToken,
-                $"SessionToken must be null when the sessionToken value is whitespace ('{whitespaceToken}').");
+                $"SessionToken must be null when the sessionToken value is empty or whitespace ('{sessionToken}').");
         }
 
         [DataTestMethod]

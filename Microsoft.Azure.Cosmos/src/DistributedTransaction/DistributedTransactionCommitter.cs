@@ -365,7 +365,7 @@ namespace Microsoft.Azure.Cosmos
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    string message = DistributedTransactionCommitter.TraceSessionTokenFailure(
+                    string message = DistributedTransactionCommitter.FormatSessionTokenFailure(
                         result.Index,
                         collectionFullName,
                         ex.Message);
@@ -375,7 +375,7 @@ namespace Microsoft.Azure.Cosmos
 
                 if (malformedTokenDetails != null)
                 {
-                    validationFailures.Add(DistributedTransactionCommitter.TraceSessionTokenFailure(
+                    validationFailures.Add(DistributedTransactionCommitter.FormatSessionTokenFailure(
                         result.Index,
                         collectionFullName,
                         malformedTokenDetails));
@@ -404,7 +404,7 @@ namespace Microsoft.Azure.Cosmos
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    string message = DistributedTransactionCommitter.TraceSessionTokenFailure(
+                    string message = DistributedTransactionCommitter.FormatSessionTokenFailure(
                         token.operationIndex,
                         token.collectionFullName,
                         ex.Message);
@@ -414,7 +414,7 @@ namespace Microsoft.Azure.Cosmos
             }
         }
 
-        private static string TraceSessionTokenFailure(
+        private static string FormatSessionTokenFailure(
             int operationIndex,
             string collectionFullName,
             string failureDetails)
@@ -423,11 +423,7 @@ namespace Microsoft.Azure.Cosmos
                 ? string.Empty
                 : $" for collection '{collectionFullName}'";
 
-            string message = $"Session token for operation index {operationIndex} could not be recorded{collectionScope}: {failureDetails}";
-
-            // Keep server-supplied braces out of the format string.
-            DefaultTrace.TraceWarning("{0} Session token was not recorded.", message);
-            return message;
+            return $"Session token for operation index {operationIndex} could not be recorded{collectionScope}: {failureDetails}";
         }
 
         private static bool TryValidateSessionToken(string sessionToken, out string failureReason)

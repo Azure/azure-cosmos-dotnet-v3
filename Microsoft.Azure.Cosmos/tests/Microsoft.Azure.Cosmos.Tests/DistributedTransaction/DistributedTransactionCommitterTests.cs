@@ -15,7 +15,6 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Common;
-    using Microsoft.Azure.Cosmos.Core.Trace;
     using Microsoft.Azure.Cosmos.Handlers;
     using Microsoft.Azure.Cosmos.Tests;
     using Microsoft.Azure.Cosmos.Tracing;
@@ -117,15 +116,23 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         [Description("Verifies that the correct collectionRid and collectionFullname are passed to SetSessionToken for each operation")]
         public async Task ExecuteTransactionAsync_PassesCorrectCollectionToSetSessionToken()
         {
-            const string lsnOnly = "1#5#4=3";
-            const string pkRangeId = "0";
-            const string assembledToken = "0:1#5#4=3";
+            const string firstSessionToken = "0:1#5#4=3";
+            const string secondSessionToken = "1:1#9#4=8";
             const string container2 = "testcontainer2";
 
             string collectionRid1 = ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString();
             string collectionRid2 = ResourceId.NewDocumentCollectionId(42, 200).DocumentCollectionId.ToString();
 
             Mock<ISessionContainer> mockSessionContainer = new Mock<ISessionContainer>();
+            Dictionary<string, string> capturedTokens = new Dictionary<string, string>();
+            mockSessionContainer
+                .Setup(s => s.SetSessionToken(
+                    It.IsAny<string>(),
+                    It.IsAny<string>(),
+                    It.IsAny<INameValueCollection>()))
+                .Callback<string, string, INameValueCollection>(
+                    (collectionRid, collectionFullName, headers) =>
+                        capturedTokens.Add(collectionRid, headers[HttpConstants.HttpHeaders.SessionToken]));
 
             MockDocumentClient documentClient = new MockDocumentClient
             {
@@ -157,8 +164,8 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     Encoding.UTF8.GetBytes(BuildDtcResponseJson(
                         new[]
                         {
-                            (statusCode: 200, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: pkRangeId),
-                            (statusCode: 200, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: pkRangeId),
+                            (statusCode: 200, subStatusCode: (int?)null, sessionToken: firstSessionToken, partitionKeyRangeId: "0"),
+                            (statusCode: 200, subStatusCode: (int?)null, sessionToken: secondSessionToken, partitionKeyRangeId: "1"),
                         })))
             };
             mockContext.Setup(c => c.ProcessResourceOperationStreamAsync(
@@ -202,8 +209,8 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             mockSessionContainer.Verify(
                 s => s.SetSessionToken(
                     collectionRid1,
-                   DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName),
-                    It.Is<INameValueCollection>(h => h[HttpConstants.HttpHeaders.SessionToken] == assembledToken)),
+                    DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName),
+                    It.IsAny<INameValueCollection>()),
                 Times.Once,
                 "SetSessionToken should be called for the first operation with its collection RID and fullname.");
 
@@ -211,9 +218,14 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 s => s.SetSessionToken(
                     collectionRid2,
                     DistributedTransactionConstants.GetCollectionFullName(DatabaseName, container2),
-                    It.Is<INameValueCollection>(h => h[HttpConstants.HttpHeaders.SessionToken] == assembledToken)),
+                    It.IsAny<INameValueCollection>()),
                 Times.Once,
                 "SetSessionToken should be called for the second operation with its collection RID and fullname.");
+
+            Assert.AreEqual(firstSessionToken, capturedTokens[collectionRid1],
+                "The first operation's token must be captured before the shared headers are reused.");
+            Assert.AreEqual(secondSessionToken, capturedTokens[collectionRid2],
+                "The second operation must retain its own token and collection identity.");
         }
 
         [TestMethod]
@@ -696,63 +708,6 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 Times.Never,
                 "SetSessionToken must not be called for an operation whose pkRangeId is absent.");
         }
-
-        [TestMethod]
-        [Description("m9: When an operation result carries a session token with no partitionKeyRangeId, the capture path " +
-                     "emits a TraceWarning before surfacing so the failure is observable in diagnostic traces.")]
-        public async Task ExecuteTransactionAsync_EmitsTraceWarning_WhenPartitionKeyRangeIdIsAbsent()
-        {
-            const string lsnOnly = "1#9#4=8#5=7";
-
-            SessionContainer sessionContainer = new SessionContainer("testhost");
-
-            string responseJson = BuildDtcResponseJson(
-                new[] { (statusCode: 201, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: (string)null) });
-
-            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
-                sessionContainer,
-                responseContent: responseJson,
-                statusCode: HttpStatusCode.OK);
-
-            List<DistributedTransactionOperation> operations = new List<DistributedTransactionOperation>
-            {
-                new DistributedTransactionOperation(
-                    OperationType.Create, operationIndex: 0,
-                    DatabaseName, ContainerName, new PartitionKey("pk1"), id: "doc1")
-            };
-
-            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
-                operations, mockContext.Object, OperationType.CommitDistributedTransaction);
-
-            List<string> capturedWarnings = new List<string>();
-            System.Diagnostics.TraceListener listener = new DelegatingTraceListener(
-                (eventType, message) =>
-                {
-                    if (eventType == System.Diagnostics.TraceEventType.Warning)
-                    {
-                        capturedWarnings.Add(message);
-                    }
-                });
-
-            System.Diagnostics.SourceLevels previousLevel = DefaultTrace.TraceSource.Switch.Level;
-            DefaultTrace.TraceSource.Switch.Level = System.Diagnostics.SourceLevels.All;
-            DefaultTrace.TraceSource.Listeners.Add(listener);
-            try
-            {
-                await Assert.ThrowsExceptionAsync<InvalidOperationException>(
-                    () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
-            }
-            finally
-            {
-                DefaultTrace.TraceSource.Listeners.Remove(listener);
-                DefaultTrace.TraceSource.Switch.Level = previousLevel;
-            }
-
-            Assert.IsTrue(
-                capturedWarnings.Any(m => m.Contains("partitionKeyRangeId")),
-                "A TraceWarning mentioning 'partitionKeyRangeId' should be emitted when pkRangeId is absent.");
-        }
-
 
         [TestMethod]
         [Description("A malformed token on a retriable response surfaces before the transaction can retry.")]
@@ -3502,36 +3457,6 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             ResponseMessage message = new ResponseMessage(statusCode);
             message.Headers.SubStatusCodeLiteral = subStatusCode.ToString();
             return message;
-        }
-
-        /// <summary>
-        /// A <see cref="System.Diagnostics.TraceListener"/> that forwards each event to a delegate,
-        /// used in tests to assert that specific trace messages are emitted.
-        /// </summary>
-        private sealed class DelegatingTraceListener : System.Diagnostics.TraceListener
-        {
-            private readonly Action<System.Diagnostics.TraceEventType, string> onEvent;
-
-            public DelegatingTraceListener(Action<System.Diagnostics.TraceEventType, string> onEvent)
-                => this.onEvent = onEvent;
-
-            public override void Write(string message) { }
-
-            public override void WriteLine(string message) { }
-
-            public override void TraceEvent(
-                System.Diagnostics.TraceEventCache eventCache,
-                string source,
-                System.Diagnostics.TraceEventType eventType,
-                int id,
-                string format,
-                params object[] args)
-            {
-                string message = args != null && args.Length > 0
-                    ? string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args)
-                    : format;
-                this.onEvent(eventType, message);
-            }
         }
     }
 }
