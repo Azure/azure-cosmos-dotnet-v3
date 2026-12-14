@@ -61,7 +61,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 return await this.container.CreateItemAsync<T>(
                     item,
                     partitionKey,
-                    requestOptions,
+                    requestOptions.StripJsonProcessorSelector(),
                     cancellationToken);
             }
 
@@ -147,21 +147,23 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 return await this.container.CreateItemStreamAsync(
                     streamPayload,
                     partitionKey,
-                    requestOptions,
+                    requestOptions.StripJsonProcessorSelector(),
                     cancellationToken);
             }
 
+            JsonProcessor processor = requestOptions.GetJsonProcessor();
             streamPayload = await EncryptionProcessor.EncryptAsync(
                 streamPayload,
                 this.Encryptor,
-                encryptionItemRequestOptions,
+                encryptionItemRequestOptions.EncryptionOptions,
+                processor,
                 diagnosticsContext,
                 cancellationToken);
 
             ResponseMessage responseMessage = await this.container.CreateItemStreamAsync(
                 streamPayload,
                 partitionKey,
-                requestOptions,
+                requestOptions.StripJsonProcessorSelector(),
                 cancellationToken);
 
             if (decryptResponse)
@@ -170,7 +172,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     responseMessage.Content,
                     this.Encryptor,
                     diagnosticsContext,
-                    requestOptions,
+                    processor,
                     cancellationToken);
             }
 
@@ -186,7 +188,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             return this.container.DeleteItemAsync<T>(
                 id,
                 partitionKey,
-                requestOptions,
+                requestOptions.StripJsonProcessorSelector(),
                 cancellationToken);
         }
 
@@ -199,7 +201,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             return this.container.DeleteItemStreamAsync(
                 id,
                 partitionKey,
-                requestOptions,
+                requestOptions.StripJsonProcessorSelector(),
                 cancellationToken);
         }
 
@@ -273,10 +275,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             CosmosDiagnosticsContext diagnosticsContext,
             CancellationToken cancellationToken)
         {
+            JsonProcessor processor = requestOptions.GetJsonProcessor();
             ResponseMessage responseMessage = await this.container.ReadItemStreamAsync(
                 id,
                 partitionKey,
-                requestOptions,
+                requestOptions.StripJsonProcessorSelector(),
                 cancellationToken);
 
             if (decryptResponse)
@@ -285,7 +288,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     responseMessage.Content,
                     this.Encryptor,
                     diagnosticsContext,
-                    requestOptions,
+                    processor,
                     cancellationToken);
             }
 
@@ -309,7 +312,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     item,
                     id,
                     partitionKey,
-                    requestOptions,
+                    requestOptions.StripJsonProcessorSelector(),
                     cancellationToken);
             }
 
@@ -402,14 +405,16 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     streamPayload,
                     id,
                     partitionKey,
-                    requestOptions,
+                    requestOptions.StripJsonProcessorSelector(),
                     cancellationToken);
             }
 
+            JsonProcessor processor = requestOptions.GetJsonProcessor();
             streamPayload = await EncryptionProcessor.EncryptAsync(
                 streamPayload,
                 this.Encryptor,
-                encryptionItemRequestOptions,
+                encryptionItemRequestOptions.EncryptionOptions,
+                processor,
                 diagnosticsContext,
                 cancellationToken);
 
@@ -417,7 +422,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 streamPayload,
                 id,
                 partitionKey,
-                requestOptions,
+                requestOptions.StripJsonProcessorSelector(),
                 cancellationToken);
 
             if (decryptResponse)
@@ -426,7 +431,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     responseMessage.Content,
                     this.Encryptor,
                     diagnosticsContext,
-                    requestOptions,
+                    processor,
                     cancellationToken);
             }
 
@@ -447,7 +452,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 return await this.container.UpsertItemAsync(
                     item,
                     partitionKey,
-                    requestOptions,
+                    requestOptions.StripJsonProcessorSelector(),
                     cancellationToken);
             }
 
@@ -533,21 +538,23 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 return await this.container.UpsertItemStreamAsync(
                     streamPayload,
                     partitionKey,
-                    requestOptions,
+                    requestOptions.StripJsonProcessorSelector(),
                     cancellationToken);
             }
 
+            JsonProcessor processor = requestOptions.GetJsonProcessor();
             streamPayload = await EncryptionProcessor.EncryptAsync(
                 streamPayload,
                 this.Encryptor,
-                encryptionItemRequestOptions,
+                encryptionItemRequestOptions.EncryptionOptions,
+                processor,
                 diagnosticsContext,
                 cancellationToken);
 
             ResponseMessage responseMessage = await this.container.UpsertItemStreamAsync(
                 streamPayload,
                 partitionKey,
-                requestOptions,
+                requestOptions.StripJsonProcessorSelector(),
                 cancellationToken);
 
             if (decryptResponse)
@@ -556,7 +563,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     responseMessage.Content,
                     this.Encryptor,
                     diagnosticsContext,
-                    requestOptions,
+                    processor,
                     cancellationToken);
             }
 

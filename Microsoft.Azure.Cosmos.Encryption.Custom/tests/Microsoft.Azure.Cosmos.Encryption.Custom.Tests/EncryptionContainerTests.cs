@@ -9,6 +9,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
     using System.IO;
     using System.Linq;
     using System.Net;
+    using System.Net.Http;
     using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
@@ -112,6 +113,108 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.AreSame(expected, exception);
             StringAssert.Contains(exception.Message, "synthetic throttling");
             Assert.ThrowsException<ObjectDisposedException>(() => innerResponse.Content = null);
+        }
+
+#if NET8_0_OR_GREATER
+        [TestMethod]
+        public async Task CreateItemStreamAsync_StripsProcessorSelectorAndUsesStreamForRoundTrip()
+        {
+            const string keyId = "key";
+            Dictionary<string, object> properties = CreateJsonProcessorPropertyBag(StreamProcessorName);
+            EncryptionItemRequestOptions options = new ()
+            {
+                Properties = properties,
+                EnableContentResponseOnWrite = true,
+                EncryptionOptions = new EncryptionOptions
+                {
+                    DataEncryptionKeyId = keyId,
+                    EncryptionAlgorithm = CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized,
+                    PathsToEncrypt = new[] { "/secret" },
+                },
+            };
+            EncryptionContainer container = new (this.innerContainerMock.Object, TestEncryptorFactory.CreateMde(keyId));
+            PartitionKey partitionKey = new ("pk1");
+            ItemRequestOptions forwardedOptions = null;
+            Type encryptedPayloadType = null;
+            JToken encryptedSecret = null;
+            this.innerContainerMock
+                .Setup(c => c.CreateItemStreamAsync(It.IsAny<Stream>(), partitionKey, It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+                .Returns((Stream encrypted, PartitionKey _, ItemRequestOptions forwarded, CancellationToken _) =>
+                {
+                    forwardedOptions = forwarded;
+                    encryptedPayloadType = encrypted.GetType();
+                    using StreamReader reader = new (encrypted, Encoding.UTF8, true, 1024, leaveOpen: true);
+                    encryptedSecret = JObject.Parse(reader.ReadToEnd())["secret"];
+                    encrypted.Position = 0;
+                    return Task.FromResult(new ResponseMessage(HttpStatusCode.Created) { Content = encrypted });
+                });
+
+            using Stream payload = new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"doc1\",\"pk\":\"pk1\",\"secret\":\"plaintext\"}"));
+            using ResponseMessage response = await container.CreateItemStreamAsync(payload, partitionKey, options);
+
+            Assert.AreNotSame(options, forwardedOptions);
+            Assert.IsNull(forwardedOptions.Properties);
+            Assert.AreEqual(true, forwardedOptions.EnableContentResponseOnWrite);
+            Assert.AreSame(properties, options.Properties);
+            Assert.AreEqual(StreamProcessorName, properties[JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey]);
+            Assert.AreEqual(typeof(PooledMemoryStream), encryptedPayloadType);
+            Assert.IsNotNull(encryptedSecret);
+            Assert.AreNotEqual("plaintext", (string)encryptedSecret);
+            Assert.IsInstanceOfType(response.Content, typeof(ReadOnlyBufferWriterStream));
+            Assert.AreEqual("plaintext", (string)EncryptionProcessor.BaseSerializer.FromStream<JObject>(response.Content)["secret"]);
+        }
+#endif
+
+        [TestMethod]
+        public async Task DeleteItemStreamAsync_PreservesOtherCallerProperties()
+        {
+            const string selector = "Encryption-Json-Processor";
+            const string callerKey = "caller-property";
+            object callerValue = new ();
+            Dictionary<string, object> properties = new (StringComparer.OrdinalIgnoreCase)
+            {
+                [selector] = NewtonsoftProcessorName,
+                [callerKey] = callerValue,
+            };
+            ItemRequestOptions options = new () { Properties = properties, IfMatchEtag = "etag" };
+            PartitionKey partitionKey = new ("pk1");
+            ItemRequestOptions forwardedOptions = null;
+            using ResponseMessage innerResponse = new (HttpStatusCode.NoContent);
+            this.innerContainerMock
+                .Setup(c => c.DeleteItemStreamAsync("doc1", partitionKey, It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+                .Callback((string _, PartitionKey _, ItemRequestOptions forwarded, CancellationToken _) => forwardedOptions = forwarded)
+                .ReturnsAsync(innerResponse);
+
+            await this.encryptionContainer.DeleteItemStreamAsync("doc1", partitionKey, options);
+
+            Assert.AreEqual(1, forwardedOptions.Properties.Count);
+            Assert.AreSame(callerValue, forwardedOptions.Properties["CALLER-PROPERTY"]);
+            Assert.AreEqual("etag", forwardedOptions.IfMatchEtag);
+            Assert.AreSame(properties, options.Properties);
+            Assert.AreEqual(2, properties.Count);
+            Assert.AreEqual(NewtonsoftProcessorName, properties[selector]);
+        }
+
+        [TestMethod]
+        public async Task CreateItemStreamAsync_SelectorOnlyPassesBulkValidation()
+        {
+            using HttpClient httpClient = new (new Mock<HttpMessageHandler>(MockBehavior.Strict).Object);
+            using CosmosClient client = new (
+                "https://bulk-test.invalid",
+                Convert.ToBase64String(new byte[64]),
+                new CosmosClientOptions { AllowBulkExecution = true, HttpClientFactory = () => httpClient });
+            EncryptionContainer container = new (client.GetContainer("test-db", "test-container"), this.encryptorMock.Object);
+            ItemRequestOptions options = new () { Properties = CreateJsonProcessorPropertyBag(NewtonsoftProcessorName) };
+            IOException readFailure = new ("Stop after bulk options validation, before I/O.");
+            Mock<Stream> payload = new ();
+            payload.SetupGet(s => s.CanSeek).Returns(true);
+            payload.SetupGet(s => s.Length).Returns(1);
+            payload.Setup(s => s.ReadAsync(It.IsAny<byte[]>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(readFailure);
+
+            IOException actual = await Assert.ThrowsExceptionAsync<IOException>(() =>
+                container.CreateItemStreamAsync(payload.Object, new PartitionKey("pk1"), options));
+            Assert.AreSame(readFailure, actual);
         }
 
         [DataTestMethod]
