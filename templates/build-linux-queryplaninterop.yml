@@ -401,7 +401,7 @@ jobs:
           [xml] $trx = Get-Content -LiteralPath (Join-Path $liveResults 'linux-live.trx') -Raw
           $counters = $trx.TestRun.ResultSummary.Counters
           if (-not $counters -or [int]$counters.total -ne 8 -or [int]$counters.executed -ne 8) {
-              throw 'Expected exactly 8 executed LinuxQueryPlanInteropLive tests; missing or skipped tests are not accepted.'
+              throw 'Expected exactly 9 executed LinuxQueryPlanInteropLive tests; missing or skipped tests are not accepted.'
           }
           if ($testExitCode -ne 0) {
               throw 'Linux query-plan live regressions failed. See linux-live.trx; failures are not suppressed.'
