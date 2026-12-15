@@ -269,10 +269,12 @@ namespace Microsoft.Azure.Cosmos.Tests.Telemetry
         [DataRow(QueryTextMode.None, (int)QueryTextMode.All, false, true, DisplayName = "Request All overrides client None")]
         [DataRow(QueryTextMode.None, (int)QueryTextMode.ParameterizedOnly, true, true, DisplayName = "Request ParameterizedOnly: parameterized emitted")]
         [DataRow(QueryTextMode.None, (int)QueryTextMode.ParameterizedOnly, false, false, DisplayName = "Request ParameterizedOnly: non-parameterized not emitted")]
+        [DoNotParallelize]
         public void QueryTextMode_ControlsDbQueryTextOnOperationActivity(QueryTextMode clientMode, int requestMode, bool parameterized, bool expectEmitted)
         {
             AppContext.TryGetSwitch("Azure.Experimental.EnableActivitySource", out bool originalSwitch);
             AppContext.SetSwitch("Azure.Experimental.EnableActivitySource", true);
+            global::Azure.Core.ActivityExtensions.ResetFeatureSwitch();
             string operationName = "QueryTextModeTest_" + Guid.NewGuid().ToString("N");
             List<System.Diagnostics.Activity> stopped = new List<System.Diagnostics.Activity>();
             using System.Diagnostics.ActivityListener listener = new System.Diagnostics.ActivityListener
@@ -344,6 +346,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Telemetry
             finally
             {
                 AppContext.SetSwitch("Azure.Experimental.EnableActivitySource", originalSwitch);
+                global::Azure.Core.ActivityExtensions.ResetFeatureSwitch();
             }
         }
 
