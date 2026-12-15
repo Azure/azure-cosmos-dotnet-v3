@@ -39,6 +39,66 @@ namespace Microsoft.Azure.Cosmos.Client.Tests
         };
 
         [TestMethod]
+        [DataRow(true, false, false)]
+        [DataRow(true, false, true)]
+        [DataRow(false, false, false)]
+        [DataRow(false, false, true)]
+        [DataRow(false, true, false)]
+        [DataRow(false, true, true)]
+        public async Task RequestTimeoutByOperationAndSubStatusDoesNotRetry(
+            bool read, bool multiMaster, bool barrierThrottled)
+        {
+            using GlobalEndpointManager endpoints = CreateGlobalEndpointManager(multiMaster, true, true);
+            GlobalPartitionEndpointManager cache = CreatePartitionKeyRangeLocationCache(endpoints);
+            Mock<GlobalPartitionEndpointManager> observedCache = new Mock<GlobalPartitionEndpointManager>(MockBehavior.Strict);
+            observedCache.Setup(c => c.IsRequestEligibleForPerPartitionAutomaticFailover(It.IsAny<DocumentServiceRequest>()))
+                .Returns<DocumentServiceRequest>(cache.IsRequestEligibleForPerPartitionAutomaticFailover);
+            observedCache.Setup(c => c.IsRequestEligibleForPartitionLevelCircuitBreaker(It.IsAny<DocumentServiceRequest>()))
+                .Returns<DocumentServiceRequest>(cache.IsRequestEligibleForPartitionLevelCircuitBreaker);
+            observedCache.Setup(c => c.IncrementRequestFailureCounterAndCheckIfPartitionCanFailover(It.IsAny<DocumentServiceRequest>()))
+                .Returns<DocumentServiceRequest>(cache.IncrementRequestFailureCounterAndCheckIfPartitionCanFailover);
+            observedCache.Setup(c => c.TryMarkEndpointUnavailableForPartitionKeyRange(It.IsAny<DocumentServiceRequest>()))
+                .Returns<DocumentServiceRequest>(cache.TryMarkEndpointUnavailableForPartitionKeyRange);
+            observedCache.Setup(c => c.TryAddPartitionLevelLocationOverride(It.IsAny<DocumentServiceRequest>(), It.IsAny<bool>()))
+                .Returns<DocumentServiceRequest, bool>(cache.TryAddPartitionLevelLocationOverride);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                read ? OperationType.Read : OperationType.Create,
+                ResourceType.Document,
+                AuthorizationTokenType.PrimaryMasterKey);
+            request.RequestContext.ResolvedPartitionKeyRange = TestPartitionKeyRange;
+            ClientRetryPolicy policy = new ClientRetryPolicy(
+                endpoints, observedCache.Object, new RetryOptions(), enableEndpointDiscovery: true, isThinClientEnabled: false);
+
+            for (int i = 0; i < 12; i++)
+            {
+                policy.OnBeforeSendRequest(request);
+                ShouldRetryResult result = await policy.ShouldRetryAsync(
+                    CreateDocumentClientException(request, HttpStatusCode.RequestTimeout,
+                        barrierThrottled ? SubStatusCodes.Server_WriteBarrierThrottled : SubStatusCodes.Unknown),
+                    CancellationToken.None);
+                Assert.IsFalse(result.ShouldRetry, $"408 must not be retried on attempt {i}.");
+            }
+
+            if (barrierThrottled)
+            {
+                observedCache.Verify(c => c.IncrementRequestFailureCounterAndCheckIfPartitionCanFailover(It.IsAny<DocumentServiceRequest>()), Times.Never);
+                observedCache.Verify(c => c.TryMarkEndpointUnavailableForPartitionKeyRange(It.IsAny<DocumentServiceRequest>()), Times.Never);
+            }
+
+            using DocumentServiceRequest next = DocumentServiceRequest.Create(
+                read ? OperationType.Read : OperationType.Create,
+                ResourceType.Document,
+                AuthorizationTokenType.PrimaryMasterKey);
+            next.RequestContext.ResolvedPartitionKeyRange = TestPartitionKeyRange;
+            bool overridden = cache.TryAddPartitionLevelLocationOverride(next);
+            Assert.AreEqual(!barrierThrottled, overridden);
+            if (overridden)
+            {
+                Assert.AreEqual(endpoints.ReadEndpoints[1], next.RequestContext.LocationEndpointToRoute);
+            }
+        }
+
+        [TestMethod]
         public async Task RequestTimeoutWithWriteBarrierThrottledSubStatusDoesNotMarkEndpointUnavailable()
         {
             using GlobalEndpointManager endpointManager = CreateGlobalEndpointManager(

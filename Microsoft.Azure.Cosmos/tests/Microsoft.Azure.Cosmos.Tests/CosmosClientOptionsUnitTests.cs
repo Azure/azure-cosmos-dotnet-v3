@@ -31,6 +31,42 @@ namespace Microsoft.Azure.Cosmos.Tests
 
         public TestContext TestContext { get; set; }
 
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public void SerializerConflictPreservesSelectionAndAllowsReselectAfterNull(bool customFirst)
+        {
+            CosmosClientOptions options = new CosmosClientOptions();
+            CosmosSerializer serializer = new CosmosJsonDotNetSerializer();
+            CosmosSerializationOptions serializationOptions = new CosmosSerializationOptions();
+            if (customFirst)
+            {
+                options.Serializer = serializer;
+                ArgumentException error = Assert.ThrowsException<ArgumentException>(() => options.SerializerOptions = serializationOptions);
+                StringAssert.Contains(error.Message, nameof(CosmosClientOptions.SerializerOptions));
+                Assert.AreSame(serializer, options.Serializer);
+                Assert.IsNull(options.SerializerOptions);
+
+                options.Serializer = null;
+                options.SerializerOptions = serializationOptions;
+                Assert.AreSame(serializationOptions, options.SerializerOptions);
+                Assert.IsNull(options.Serializer);
+            }
+            else
+            {
+                options.SerializerOptions = serializationOptions;
+                ArgumentException error = Assert.ThrowsException<ArgumentException>(() => options.Serializer = serializer);
+                StringAssert.Contains(error.Message, nameof(CosmosClientOptions.Serializer));
+                Assert.AreSame(serializationOptions, options.SerializerOptions);
+                Assert.IsNull(options.Serializer);
+
+                options.SerializerOptions = null;
+                options.Serializer = serializer;
+                Assert.AreSame(serializer, options.Serializer);
+                Assert.IsNull(options.SerializerOptions);
+            }
+        }
+
         [TestMethod]
         public void FullTextStatisticsCacheMaxAgeDefaultsAndCopies()
         {
