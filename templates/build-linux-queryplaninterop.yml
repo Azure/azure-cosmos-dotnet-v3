@@ -400,7 +400,7 @@ jobs:
 
           [xml] $trx = Get-Content -LiteralPath (Join-Path $liveResults 'linux-live.trx') -Raw
           $counters = $trx.TestRun.ResultSummary.Counters
-          if (-not $counters -or [int]$counters.total -ne 8 -or [int]$counters.executed -ne 8) {
+          if (-not $counters -or [int]$counters.total -ne 9 -or [int]$counters.executed -ne 9) {
               throw 'Expected exactly 9 executed LinuxQueryPlanInteropLive tests; missing or skipped tests are not accepted.'
           }
           if ($testExitCode -ne 0) {
