@@ -454,11 +454,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
         private sealed class NoOpEncryptor : Encryptor
         {
-            public override Task<DataEncryptionKey> GetEncryptionKeyAsync(string dataEncryptionKeyId, string encryptionAlgorithm, CancellationToken cancellationToken = default)
-            {
-                return Task.FromResult<DataEncryptionKey>(null);
-            }
-
             public override Task<byte[]> EncryptAsync(byte[] plainText, string dataEncryptionKeyId, string encryptionAlgorithm, CancellationToken cancellationToken = default)
             {
                 return Task.FromResult(plainText);

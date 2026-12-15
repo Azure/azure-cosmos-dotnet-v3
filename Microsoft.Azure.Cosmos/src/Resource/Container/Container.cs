@@ -1880,6 +1880,78 @@ namespace Microsoft.Azure.Cosmos
         }
 
 #if PREVIEW
+#nullable enable annotations
+        /// <summary>
+        /// Prepares feed ranges and partition-key metadata for repeated ownership lookups.
+        /// </summary>
+        /// <param name="feedRanges">
+        /// Non-overlapping effective partition key ranges from this container, in any order.
+        /// Supports <see cref="Container.GetFeedRangesAsync(CancellationToken)"/> results, subsets, and JSON-restored ranges.
+        /// Ranges from <see cref="FeedRange.FromPartitionKey(PartitionKey)"/> and physical partition key range IDs are unsupported.
+        /// </param>
+        /// <param name="cancellationToken">(Optional) <see cref="CancellationToken"/> representing request cancellation.</param>
+        /// <returns>A reusable context for this container instance.</returns>
+        /// <remarks>
+        /// <para>
+        /// Preparation validates and sorts captured ranges without modifying the input.
+        /// Later input or metadata changes do not affect lookup state; returned ranges are not cloned.
+        /// Do not modify input during preparation.
+        /// </para>
+        /// <para>
+        /// Gaps and pre-split ranges are supported. Recreate the context when assignments or metadata become stale,
+        /// including after container recreation. Metadata uses the client cache or a service request on a cache miss;
+        /// recreating a context does not force a metadata refresh.
+        /// </para>
+        /// </remarks>
+        /// <exception cref="ArgumentNullException"><paramref name="feedRanges"/> is null.</exception>
+        /// <exception cref="ArgumentException">
+        /// The list contains null, unsupported, invalid, or overlapping ranges.
+        /// </exception>
+        /// <exception cref="CosmosException">The service request to load container metadata failed.</exception>
+        /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
+        public virtual Task<FeedRangeOwnershipContext> CreateFeedRangeOwnershipContextAsync(
+            IReadOnlyList<FeedRange> feedRanges,
+            CancellationToken cancellationToken = default)
+        {
+            throw new NotSupportedException("Deriving classes are expected to override this method with a valid implementation");
+        }
+
+        /// <summary>
+        /// Finds the feed range owning a partition key in the prepared context.
+        /// </summary>
+        /// <param name="context">A context created by this exact container instance.</param>
+        /// <param name="partitionKey">
+        /// The complete partition key. Hierarchical prefixes are unsupported.
+        /// <c>default(PartitionKey)</c> means <see cref="PartitionKey.Null"/>;
+        /// <see cref="PartitionKey.None"/> uses the captured missing-key representation.
+        /// </param>
+        /// <param name="cancellationToken">(Optional) <see cref="CancellationToken"/> representing cancellation.</param>
+        /// <returns>The original <see cref="FeedRange"/> instance, or null if no prepared range owns the key.</returns>
+        /// <remarks>
+        /// Lookups use captured state without requests or source-list access.
+        /// Contexts support concurrent lookups but cannot be shared between container instances, even for the same resource.
+        /// </remarks>
+        /// <example>
+        /// <code language="csharp">
+        /// FeedRangeOwnershipContext context = await container.CreateFeedRangeOwnershipContextAsync(feedRanges);
+        /// FeedRange? owner = container.GetFeedRangeForPartitionKey(context, new PartitionKey("WA"));
+        /// FeedRange? anotherOwner = container.GetFeedRangeForPartitionKey(context, new PartitionKey("CA"));
+        /// </code>
+        /// </example>
+        /// <exception cref="ArgumentNullException"><paramref name="context"/> is null.</exception>
+        /// <exception cref="ArgumentException">
+        /// The context belongs to another container instance, or the key has missing or extra components.
+        /// </exception>
+        /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
+        public virtual FeedRange? GetFeedRangeForPartitionKey(
+            FeedRangeOwnershipContext context,
+            PartitionKey partitionKey,
+            CancellationToken cancellationToken = default)
+        {
+            throw new NotSupportedException("Deriving classes are expected to override this method with a valid implementation");
+        }
+#nullable restore annotations
+
         /// <summary>
         /// Determines whether the given y feed range is a part of the specified x feed range.
         /// </summary>

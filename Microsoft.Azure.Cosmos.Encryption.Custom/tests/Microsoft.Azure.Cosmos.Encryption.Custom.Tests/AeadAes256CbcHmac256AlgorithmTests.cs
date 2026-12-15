@@ -43,18 +43,68 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [TestMethod]
-        public void DecryptUsingBufferDecryptsSuccessfully()
+        public void DecryptUsingBufferWithOffsets_VerifiesTagBeforeWritingOutput()
         {
+            const int cipherTextOffset = 3;
+            const int outputOffset = 2;
+            const byte sentinel = 0xA5;
             byte[] plainTextBytes = new byte[4] { 0, 1, 2, 3 };
             byte[] encrypted = algorithm.EncryptData(plainTextBytes);
+            byte[] input = Enumerable.Repeat(sentinel, cipherTextOffset + encrypted.Length + 1).ToArray();
+            encrypted.CopyTo(input, cipherTextOffset);
 
             int plainTextMaxLength = algorithm.GetDecryptByteCount(encrypted.Length);
-            byte[] decrypted = new byte[plainTextMaxLength];
+            byte[] untouchedOutput = Enumerable.Repeat(sentinel, outputOffset + plainTextMaxLength + 1).ToArray();
+            byte[] decrypted = (byte[])untouchedOutput.Clone();
 
-            int decryptedBytes = algorithm.DecryptData(encrypted, 0, encrypted.Length, decrypted, 0);
+            int decryptedBytes = algorithm.DecryptData(input, cipherTextOffset, encrypted.Length, decrypted, outputOffset);
 
             Assert.AreEqual(plainTextBytes.Length, decryptedBytes);
-            Assert.IsTrue(plainTextBytes.SequenceEqual(decrypted.AsSpan(0, decryptedBytes).ToArray()));
+            byte[] expected = (byte[])untouchedOutput.Clone();
+            plainTextBytes.CopyTo(expected, outputOffset);
+            CollectionAssert.AreEqual(expected, decrypted);
+
+            input[cipherTextOffset + 1] ^= 0xFF; // The authentication tag follows the version byte.
+            Array.Fill(decrypted, sentinel);
+
+            ArgumentException exception = Assert.ThrowsException<ArgumentException>(
+                () => algorithm.DecryptData(input, cipherTextOffset, encrypted.Length, decrypted, outputOffset));
+            StringAssert.Contains(exception.Message, "authentication tag");
+            CollectionAssert.AreEqual(untouchedOutput, decrypted);
+        }
+
+        [TestMethod]
+        public void DecryptData_TamperedAuthenticationTag_RejectedAtEveryBytePosition()
+        {
+            byte[] plainText = Enumerable.Range(0, 16).Select(i => (byte)i).ToArray();
+            byte[] cipher = algorithm.EncryptData(plainText);
+
+            // Cipher layout: [version:1][authTag:32][iv:16][ciphertext].
+            const int tagOffset = 1;
+            const int tagLength = 32;
+
+            for (int i = 0; i < tagLength; i++)
+            {
+                byte[] tampered = (byte[])cipher.Clone();
+                tampered[tagOffset + i] ^= 0xFF;
+
+                ArgumentException ex = Assert.ThrowsException<ArgumentException>(
+                    () => algorithm.DecryptData(tampered),
+                    $"A flipped authentication-tag byte at position {i} must be rejected.");
+                StringAssert.Contains(ex.Message, "authentication tag");
+            }
+        }
+
+        [TestMethod]
+        public void DecryptData_TamperedCipherText_Rejected()
+        {
+            byte[] plainText = Enumerable.Range(0, 16).Select(i => (byte)i).ToArray();
+            byte[] cipher = algorithm.EncryptData(plainText);
+
+            byte[] tampered = (byte[])cipher.Clone();
+            tampered[tampered.Length - 1] ^= 0xFF;
+
+            Assert.ThrowsException<ArgumentException>(() => algorithm.DecryptData(tampered));
         }
     }
 }

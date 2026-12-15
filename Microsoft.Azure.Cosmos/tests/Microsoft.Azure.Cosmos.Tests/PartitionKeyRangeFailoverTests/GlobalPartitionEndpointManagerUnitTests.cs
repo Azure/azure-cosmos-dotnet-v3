@@ -19,6 +19,63 @@ namespace Microsoft.Azure.Cosmos.Tests
     [TestClass]
     public class GlobalPartitionEndpointManagerUnitTests
     {
+        [DataTestMethod]
+        [DataRow(true, false, 10)]
+        [DataRow(false, true, 5)]
+        [DataRow(false, false, 10)]
+        public void CircuitBreaker_ReadAndWriteThresholdBoundaries(bool isRead, bool isMultiMaster, int threshold)
+        {
+            ReadOnlyCollection<Uri> endpoints = new List<Uri>
+            {
+                new Uri("https://region1.documents.azure.com"),
+                new Uri("https://region2.documents.azure.com"),
+                new Uri("https://region3.documents.azure.com")
+            }.AsReadOnly();
+            Mock<IGlobalEndpointManager> endpointManager = new(MockBehavior.Strict);
+            endpointManager.SetupGet(m => m.ReadEndpoints).Returns(endpoints);
+            endpointManager.SetupGet(m => m.AccountReadEndpoints).Returns(endpoints);
+            endpointManager.SetupGet(m => m.WriteEndpoints).Returns(endpoints);
+            endpointManager.Setup(m => m.CanSupportMultipleWriteLocations(ResourceType.Document, OperationType.Create)).Returns(isMultiMaster);
+
+            using GlobalPartitionEndpointManagerCore manager = new(
+                endpointManager.Object,
+                isPartitionLevelFailoverEnabled: false,
+                isPartitionLevelCircuitBreakerEnabled: true);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                isRead ? OperationType.Read : OperationType.Create,
+                ResourceType.Document,
+                AuthorizationTokenType.PrimaryMasterKey);
+            request.RequestContext.ResolvedPartitionKeyRange = new PartitionKeyRange { Id = "0", MinInclusive = "", MaxExclusive = "FF" };
+            request.RequestContext.RouteToLocation(endpoints[0]);
+
+            bool eligible = isRead || isMultiMaster;
+            for (int failure = 1; failure <= threshold; failure++)
+            {
+                bool canFailover = manager.IncrementRequestFailureCounterAndCheckIfPartitionCanFailover(request);
+                if (eligible)
+                {
+                    Assert.IsFalse(canFailover,
+                        $"Failure {failure} must not trip the circuit breaker at or below its threshold.");
+                }
+                else
+                {
+                    Assert.IsFalse(manager.TryMarkEndpointUnavailableForPartitionKeyRange(request));
+                }
+
+                Assert.IsFalse(manager.TryAddPartitionLevelLocationOverride(request));
+            }
+
+            bool canFailoverAfterThreshold = manager.IncrementRequestFailureCounterAndCheckIfPartitionCanFailover(request);
+            if (eligible)
+            {
+                Assert.IsTrue(canFailoverAfterThreshold);
+            }
+
+            Assert.AreEqual(eligible, manager.TryMarkEndpointUnavailableForPartitionKeyRange(request));
+            Assert.AreEqual(eligible, manager.TryAddPartitionLevelLocationOverride(request));
+            Assert.AreEqual(eligible ? endpoints[1] : endpoints[0], request.RequestContext.LocationEndpointToRoute);
+        }
+
         [TestMethod]
         [Timeout(10000)]
         public void TestSingleReadRegionScenario()

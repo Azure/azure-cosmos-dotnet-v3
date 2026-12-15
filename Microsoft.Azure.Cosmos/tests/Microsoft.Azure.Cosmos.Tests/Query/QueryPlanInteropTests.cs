@@ -7,10 +7,14 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
     using System;
     using System.Collections.Generic;
     using System.Collections.ObjectModel;
+    using System.Diagnostics;
+    using System.IO;
     using System.Linq;
     using System.Reflection;
     using System.Runtime.InteropServices;
+    using System.Security.Cryptography;
     using System.Text.RegularExpressions;
+    using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Query.Core;
     using Microsoft.Azure.Cosmos.Query.Core.Monads;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.Aggregate;
@@ -36,22 +40,50 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         // Routing: local library versus gateway
 
         [DataTestMethod]
-        [DataRow(null, false)]
-        [DataRow("false", false)]
-        [DataRow("true", true)]
-        [DataRow("TrUe", true)]
-        public void LinuxQueryPlanOptInReadsEnvironmentVariable(string value, bool expected)
+        [DataRow(null, null, false)]
+        [DataRow(null, "false", false)]
+        [DataRow(null, "true", true)]
+        [DataRow(null, "TrUe", true)]
+        [DataRow("true", null, true)]
+        [DataRow("true", "false", true)]
+        [DataRow("false", "true", false)]
+        [DataRow("1", "true", false)]
+        public void LinuxQueryPlanOptInReadsEnvironmentVariables(string queryPlanInterop, string legacy, bool expected)
         {
-            const string variable = "AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX";
-            string original = Environment.GetEnvironmentVariable(variable);
+            string originalQueryPlanInterop = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
+            string originalLegacy = Environment.GetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop);
             try
             {
-                Environment.SetEnvironmentVariable(variable, value);
-                Assert.AreEqual(expected, ConfigurationManager.IsQueryInteropEnabled());
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, queryPlanInterop);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, legacy);
+                Assert.AreEqual(expected, ConfigurationManager.IsLinuxQueryPlanInteropEnabled());
             }
             finally
             {
-                Environment.SetEnvironmentVariable(variable, original);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, originalQueryPlanInterop);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, originalLegacy);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(null, false)]
+        [DataRow("false", false)]
+        [DataRow("true", true)]
+        [DataRow("1", false)]
+        public void QueryPlanOptInReadsEnvironmentVariable(string value, bool expected)
+        {
+            string original = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
+            string originalLinux = Environment.GetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop);
+            try
+            {
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, "true");
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, value);
+                Assert.AreEqual(expected, ConfigurationManager.IsQueryPlanInteropEnabled(), "The legacy Linux flag must not enable Windows ARM64.");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, original);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, originalLinux);
             }
         }
 
@@ -76,49 +108,224 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         [TestMethod]
         public void QueryPlanRoutingPreservesDefaultsAndForceBypass()
         {
-            string originalOptIn = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryInterop);
+            string originalOptIn = Environment.GetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop);
+            string originalQueryPlanInterop = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
             string originalBypass = Environment.GetEnvironmentVariable(ConfigurationManager.BypassQueryParsing);
             try
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, null);
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                {
+                    Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, null);
+                }
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, null);
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, null);
                 bool defaultBypass = QueryPlanRetriever.BypassQueryParsing();
-                Assert.AreEqual(CustomTypeExtensions.ByPassQueryParsing(), defaultBypass);
+                if (QueryPlanInterop.Instance == WindowsArm64QueryPlanInterop.Instance)
+                {
+                    Assert.IsFalse(defaultBypass, "An opted-in Windows ARM64 process must use native planning.");
+                }
+                else
+                {
+                    Assert.AreEqual(CustomTypeExtensions.ByPassQueryParsing(), defaultBypass);
+                }
 
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, "false");
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, "false");
                 Assert.AreEqual(defaultBypass, QueryPlanRetriever.BypassQueryParsing());
 
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, "TrUe");
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, "TrUe");
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, "true");
                 Assert.IsTrue(QueryPlanRetriever.BypassQueryParsing());
 
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, null);
                 if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
                 {
-                    Assert.AreSame(WindowsX64QueryPlanInterop.Instance, QueryPlanInterop.Instance);
+                    IQueryPlanInterop expected = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+                        && ConfigurationManager.IsQueryPlanInteropEnabled()
+                        && RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                        ? WindowsArm64QueryPlanInterop.Instance
+                        : WindowsX64QueryPlanInterop.Instance;
+                    Assert.AreSame(expected, QueryPlanInterop.Instance);
                     Assert.AreEqual(defaultBypass, QueryPlanRetriever.BypassQueryParsing(), "Linux opt-in must not change other platforms.");
                 }
             }
             finally
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, originalOptIn);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, originalOptIn);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, originalQueryPlanInterop);
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, originalBypass);
             }
         }
 
         [TestMethod]
+        [TestCategory("Windows")]
+        [TestCategory("WindowsArm64QueryPlanInterop")]
+        public void OptedInWindowsArm64ProcessUsesNativePlanning()
+        {
+            EnsureWindowsArm64NativeInterop();
+            PartitionedQueryExecutionInfoInternal plan = Plan("SELECT TOP 5 * FROM c WHERE c.key = 42");
+            AssertPointRanges(plan, new object[] { 42 });
+            AssertQueryInfo(plan, new Expected { Top = 5 });
+
+            const string libraryName = "Cosmos.QueryPlanInterop.dll";
+            string assemblyDirectory = Path.GetDirectoryName(typeof(CosmosClient).Assembly.Location);
+            string expectedPath = Path.Combine(assemblyDirectory, "runtimes", "win-arm64", "native", libraryName);
+            if (!File.Exists(expectedPath))
+            {
+                expectedPath = Path.Combine(assemblyDirectory, libraryName);
+            }
+
+            using Process process = Process.GetCurrentProcess();
+            ProcessModule library = process.Modules.Cast<ProcessModule>().Single(module =>
+                string.Equals(module.ModuleName, libraryName, StringComparison.OrdinalIgnoreCase));
+            Assert.AreEqual(Path.GetFullPath(expectedPath), Path.GetFullPath(library.FileName), true,
+                "The planner must load the Windows ARM64 QueryPlanInterop payload shipped with this SDK.");
+            using Stream nativeLibrary = File.OpenRead(library.FileName);
+            using SHA256 sha = SHA256.Create();
+            Console.WriteLine($"QueryPlanInterop: {library.FileName}; SHA256={Convert.ToHexString(sha.ComputeHash(nativeLibrary))}; ProcessArchitecture={RuntimeInformation.ProcessArchitecture}");
+        }
+
+        [TestMethod]
         public void OptedInLinuxProcessUsesNativePlanning()
         {
+            string expectedArchitecture = Environment.GetEnvironmentVariable("QPIARCH");
+            Console.WriteLine($"Query-plan test process: {RuntimeInformation.ProcessArchitecture}; expected: {expectedArchitecture ?? "<not specified>"}");
+            if (expectedArchitecture != null)
+            {
+                Assert.AreEqual(
+                    expectedArchitecture,
+                    RuntimeInformation.ProcessArchitecture.ToString(),
+                    ignoreCase: true,
+                    message: "Native planning must execute in the requested architecture, not the build host's architecture.");
+            }
+
             // Check inherited flags without changing the process environment.
             if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
-                || !ConfigurationManager.IsQueryInteropEnabled())
+                || !ConfigurationManager.IsLinuxQueryPlanInteropEnabled())
             {
-                Assert.Inconclusive($"Requires a Linux process started with {ConfigurationManager.UseQueryInterop}=true.");
+                Assert.Inconclusive($"Requires a Linux process started with {ConfigurationManager.UseQueryPlanInterop}=true or {ConfigurationManager.UseLinuxQueryPlanInterop}=true.");
             }
 
             Assert.IsFalse(ConfigurationManager.ForceBypassQueryParsing(), $"{ConfigurationManager.BypassQueryParsing} must not force the gateway.");
             Assert.AreSame(LinuxQueryPlanInterop.Instance, QueryPlanInterop.Instance);
             Assert.IsFalse(QueryPlanRetriever.BypassQueryParsing(), "An opted-in Linux process must use QueryPlanInterop instead of the gateway.");
+
+            const string libraryName = "libQueryPlanInterop.so";
+            using Process process = Process.GetCurrentProcess();
+            ProcessModule library = process.Modules.Cast<ProcessModule>().Single(module =>
+                string.Equals(module.ModuleName, libraryName, StringComparison.Ordinal));
+            string assemblyDirectory = Path.GetDirectoryName(typeof(CosmosClient).Assembly.Location);
+            string runtimeIdentifier = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "linux-arm64" : "linux-x64";
+            string expectedPath = Path.Combine(assemblyDirectory, "runtimes", runtimeIdentifier, "native", libraryName);
+            if (!File.Exists(expectedPath))
+            {
+                expectedPath = Path.Combine(assemblyDirectory, libraryName);
+            }
+
+            Assert.AreEqual(Path.GetFullPath(expectedPath), Path.GetFullPath(library.FileName),
+                "The planner must load the QueryPlanInterop payload shipped with this SDK, not another installation.");
+            using Stream nativeLibrary = File.OpenRead(library.FileName);
+            using SHA256 sha = SHA256.Create();
+            Console.WriteLine($"QueryPlanInterop: {library.FileName}; SHA256={Convert.ToHexString(sha.ComputeHash(nativeLibrary))}; ProcessArchitecture={RuntimeInformation.ProcessArchitecture}");
+        }
+
+        [TestMethod]
+        [TestCategory("Windows")]
+        [TestCategory("ServiceInterop")]
+        public void WindowsX64ProcessUsesServiceInterop()
+        {
+            EnsureWindowsServiceInterop();
+
+            Assert.IsFalse(ConfigurationManager.ForceBypassQueryParsing(), $"{ConfigurationManager.BypassQueryParsing} must not force the gateway.");
+            Assert.AreSame(WindowsX64QueryPlanInterop.Instance, QueryPlanInterop.Instance);
+            Assert.IsFalse(QueryPlanRetriever.BypassQueryParsing(), "Windows x64 must use ServiceInterop instead of the gateway.");
+
+            PartitionedQueryExecutionInfoInternal plan = Plan("SELECT TOP 5 * FROM c WHERE c.key = 42");
+            AssertPointRanges(plan, new object[] { 42 });
+            AssertQueryInfo(plan, new Expected { Top = 5 });
+
+            const string libraryName = "Microsoft.Azure.Cosmos.ServiceInterop.dll";
+            using Process process = Process.GetCurrentProcess();
+            ProcessModule library = process.Modules.Cast<ProcessModule>().Single(module =>
+                string.Equals(module.ModuleName, libraryName, StringComparison.OrdinalIgnoreCase));
+            string expectedPath = Path.Combine(Path.GetDirectoryName(typeof(CosmosClient).Assembly.Location), libraryName);
+            Assert.AreEqual(Path.GetFullPath(expectedPath), Path.GetFullPath(library.FileName), true,
+                "The planner must load the ServiceInterop payload shipped with this SDK, not another installation.");
+            using Stream nativeLibrary = File.OpenRead(library.FileName);
+            using SHA256 sha = SHA256.Create();
+            Console.WriteLine($"ServiceInterop: {library.FileName}; SHA256={Convert.ToHexString(sha.ComputeHash(nativeLibrary))}; ProcessArchitecture={RuntimeInformation.ProcessArchitecture}");
+        }
+
+        [DataTestMethod]
+        [TestCategory("Windows")]
+        [TestCategory("ServiceInterop")]
+        [DataRow("SELECT * FROM c WHERE", "Syntax error")]
+        [DataRow("SELECT BADFUNC(c.key) FROM c", "BADFUNC")]
+        public void WindowsServiceInteropRecoversAfterQueryError(string query, string error)
+        {
+            EnsureWindowsServiceInterop();
+            AssertRecoveryAfterQueryError(query, error);
+        }
+
+        [DataTestMethod]
+        [TestCategory("Windows")]
+        [TestCategory("WindowsArm64QueryPlanInterop")]
+        [DataRow("SELECT * FROM c WHERE", "Syntax error")]
+        [DataRow("SELECT BADFUNC(c.key) FROM c", "BADFUNC")]
+        public void WindowsArm64QueryPlanInteropRecoversAfterQueryError(string query, string error)
+        {
+            EnsureWindowsArm64NativeInterop();
+            AssertRecoveryAfterQueryError(query, error);
+        }
+
+        private static void AssertRecoveryAfterQueryError(string query, string error)
+        {
+            using QueryPartitionProvider provider = new QueryPartitionProvider(
+                new Dictionary<string, object> { { "maxSqlQueryInputLength", 524288 } });
+
+            TryCatch<PartitionedQueryExecutionInfoInternal> invalid = TryPlan(
+                query, Key, PartitionKind.Hash, null, provider: provider);
+            Assert.IsTrue(invalid.Failed);
+            StringAssert.Contains(invalid.Exception.ToString(), error);
+
+            PartitionedQueryExecutionInfoInternal plan = Plan(
+                "SELECT TOP 5 * FROM c WHERE c.key = 42", provider: provider);
+            AssertPointRanges(plan, new object[] { 42 });
+            AssertQueryInfo(plan, new Expected { Top = 5 });
+        }
+
+        [TestMethod]
+        [TestCategory("Windows")]
+        [TestCategory("ServiceInterop")]
+        public void WindowsServiceInteropPlansConcurrentParameterizedQueries()
+        {
+            EnsureWindowsServiceInterop();
+            AssertConcurrentParameterizedQueries();
+        }
+
+        [TestMethod]
+        [TestCategory("Windows")]
+        [TestCategory("WindowsArm64QueryPlanInterop")]
+        public void WindowsArm64QueryPlanInteropPlansConcurrentParameterizedQueries()
+        {
+            EnsureWindowsArm64NativeInterop();
+            AssertConcurrentParameterizedQueries();
+        }
+
+        private static void AssertConcurrentParameterizedQueries()
+        {
+            using QueryPartitionProvider provider = new QueryPartitionProvider(
+                new Dictionary<string, object> { { "maxSqlQueryInputLength", 524288 } });
+
+            Parallel.For(0, 32, index =>
+            {
+                string key = $"tenant-\u6771\u4eac\U0001f642-{index}";
+                PartitionedQueryExecutionInfoInternal plan = Plan(
+                    "SELECT TOP @top * FROM c WHERE c.key = @key",
+                    parameters: new JArray(Param("@top", index + 1), Param("@key", key)),
+                    provider: provider);
+                AssertPointRanges(plan, new object[] { key });
+                AssertQueryInfo(plan, new Expected { Top = (uint)(index + 1) });
+            });
         }
 
         // Provider lifecycle and text encoding through the native library
@@ -128,11 +335,11 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         {
             EnsureNativePlatform();
 
-            string originalOptIn = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryInterop);
+            string originalOptIn = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
             string originalBypass = Environment.GetEnvironmentVariable(ConfigurationManager.BypassQueryParsing);
             try
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, "true");
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, "true");
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, "false");
                 Assert.IsFalse(QueryPlanRetriever.BypassQueryParsing(), "A supported, opted-in process must use native query planning.");
 
@@ -185,7 +392,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             }
             finally
             {
-                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, originalOptIn);
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, originalOptIn);
                 Environment.SetEnvironmentVariable(ConfigurationManager.BypassQueryParsing, originalBypass);
             }
         }
@@ -750,6 +957,35 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             {
                 Assert.Inconclusive("Native query planning is only available on Windows and Linux.");
             }
+            else if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+            {
+                EnsureWindowsArm64NativeInterop();
+            }
+        }
+
+        private static void EnsureWindowsArm64NativeInterop()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                || RuntimeInformation.ProcessArchitecture != Architecture.Arm64
+                || !ConfigurationManager.IsQueryPlanInteropEnabled())
+            {
+                Assert.Inconclusive($"Requires a native Windows ARM64 process started with {ConfigurationManager.UseQueryPlanInterop}=true.");
+            }
+
+            Assert.AreSame(WindowsArm64QueryPlanInterop.Instance, QueryPlanInterop.Instance);
+            Assert.IsFalse(QueryPlanRetriever.BypassQueryParsing(), "Windows ARM64 coverage must use native QueryPlanInterop, not gateway planning.");
+        }
+
+        private static void EnsureWindowsServiceInterop()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            {
+                Assert.Inconclusive("Requires Windows x64 ServiceInterop.");
+            }
+
+            Assert.AreSame(WindowsX64QueryPlanInterop.Instance, QueryPlanInterop.Instance);
+            Assert.IsFalse(QueryPlanRetriever.BypassQueryParsing(), "ServiceInterop coverage must not use gateway planning.");
         }
 
         private static JObject Param(string name, JToken value)
@@ -762,9 +998,10 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             string[] paths = null,
             PartitionKind kind = PartitionKind.Hash,
             JArray parameters = null,
-            bool hybridSearchSkipOrderByRewrite = false)
+            bool hybridSearchSkipOrderByRewrite = false,
+            QueryPartitionProvider provider = null)
         {
-            TryCatch<PartitionedQueryExecutionInfoInternal> result = TryPlan(query, paths ?? Key, kind, parameters, hybridSearchSkipOrderByRewrite);
+            TryCatch<PartitionedQueryExecutionInfoInternal> result = TryPlan(query, paths ?? Key, kind, parameters, hybridSearchSkipOrderByRewrite, provider);
             result.ThrowIfFailed();
             return result.Result;
         }
@@ -774,7 +1011,8 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             string[] paths,
             PartitionKind kind,
             JArray parameters,
-            bool hybridSearchSkipOrderByRewrite = false)
+            bool hybridSearchSkipOrderByRewrite = false,
+            QueryPartitionProvider provider = null)
         {
             EnsureNativePlatform();
             JObject querySpec = new JObject { { "query", query }, { "parameters", parameters ?? new JArray() } };
@@ -785,7 +1023,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 Version = PartitionKeyDefinitionVersion.V2,
             };
 
-            return QueryPartitionProviderTestInstance.Object.TryGetPartitionedQueryExecutionInfoInternal(
+            return (provider ?? QueryPartitionProviderTestInstance.Object).TryGetPartitionedQueryExecutionInfoInternal(
                 querySpecJsonString: querySpec.ToString(),
                 partitionKeyDefinition: partitionKey,
                 vectorEmbeddingPolicy: null,
