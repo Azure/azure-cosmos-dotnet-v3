@@ -55,6 +55,6 @@ namespace Microsoft.Azure.Cosmos
             return string.IsNullOrEmpty(regionName)
                 ? string.Empty
                 : regionName.Replace(" ", string.Empty).ToLowerInvariant();
-        }
     }
+}
 }

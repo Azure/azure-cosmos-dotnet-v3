@@ -657,7 +657,7 @@ namespace Microsoft.Azure.Cosmos.Routing
         }
 
         /// <summary>
-        /// Parse thinClientWritableLocations / thinClientReadableLocations from AdditionalProperties.
+        /// Parse thinClientWritableLocations / thinClientReadableLocations from AdditionalProperties. 
         /// </summary>
         private static void ParseThinClientLocationsFromAdditionalProperties(AccountProperties databaseAccount)
         {
@@ -950,8 +950,8 @@ namespace Microsoft.Azure.Cosmos.Routing
 
         private void OnPreferenceChanged(object sender, NotifyCollectionChangedEventArgs e)
         {
-            this.locationCache.OnLocationPreferenceChanged(
-                new ReadOnlyCollection<string>(this.connectionPolicy.PreferredLocations));
+            this.locationCache.OnLocationPreferenceChanged(new ReadOnlyCollection<string>(
+                this.connectionPolicy.PreferredLocations));
         }
 
         /// <summary>
@@ -1065,7 +1065,6 @@ namespace Microsoft.Azure.Cosmos.Routing
                 // dispatch safely falls back to Gateway V1 until a region is confirmed healthy, so there is no
                 // need to block the refresh on it.
                 _ = this.RunThinClientProbeCycleAsync();
-
             }
             catch (Exception ex)
             {

@@ -979,6 +979,7 @@ namespace Microsoft.Azure.Cosmos.Routing
         {
             return this.useMultipleWriteLocations && this.enableMultipleWriteLocations;
         }
+
         internal Uri ResolveThinClientEndpoint(DocumentServiceRequest request, bool isReadRequest)
         {
             if (request.RequestContext != null && request.RequestContext.LocationEndpointToRoute != null)
@@ -991,6 +992,7 @@ namespace Microsoft.Azure.Cosmos.Routing
             request.RequestContext.RouteToLocation(chosenEndpoint);
             return chosenEndpoint;
         }
+
         /// <summary>
         /// Computes the thin client regional endpoint that would be chosen for <paramref name="request"/>
         /// <b>without</b> pinning it onto the request context, so the routing layer can evaluate the candidate
@@ -1046,7 +1048,7 @@ namespace Microsoft.Azure.Cosmos.Routing
 
         /// <summary>
         /// Returns the set of thin client regional endpoints (read and write) from the most recent
-        /// topology refresh, used by the connectivity probe.
+        /// topology refresh, used by the connectivity probe. 
         /// </summary>
         internal HashSet<Uri> GetThinClientRegionalEndpoints()
         {
@@ -1112,7 +1114,7 @@ namespace Microsoft.Azure.Cosmos.Routing
                 this.AccountReadEndpoints = new List<Uri>() { defaultEndpoint }.AsReadOnly();
                 this.ReadEndpoints = new List<Uri>() { defaultEndpoint }.AsReadOnly();
                 this.EffectivePreferredLocations = new List<string>().AsReadOnly();
-
+                
                 this.ThinClientWriteLocations = new List<string>().AsReadOnly();
                 this.ThinClientReadLocations = new List<string>().AsReadOnly();
                 this.ThinClientWriteEndpointByLocation =
@@ -1141,7 +1143,7 @@ namespace Microsoft.Azure.Cosmos.Routing
                 this.AccountReadEndpoints = other.AccountReadEndpoints;
                 this.ReadEndpoints = other.ReadEndpoints;
                 this.EffectivePreferredLocations = other.EffectivePreferredLocations;
-
+                
                 this.ThinClientWriteLocations = other.ThinClientWriteLocations;
                 this.ThinClientReadLocations = other.ThinClientReadLocations;
                 this.ThinClientWriteEndpointByLocation = other.ThinClientWriteEndpointByLocation;
