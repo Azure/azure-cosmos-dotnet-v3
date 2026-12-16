@@ -1764,11 +1764,15 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         }
 
         [DataTestMethod]
-        [DataRow(true, false)]
-        [DataRow(true, true)]
-        [DataRow(false, false)]
-        [DataRow(false, true)]
-        public async Task ExecuteTransactionAsync_EnvelopeOptions_ReachGatewayTransport(bool read, bool ifExists)
+        [DataRow(true, false, HttpStatusCode.NotFound, new int[] { 424, 404 })]
+        [DataRow(true, true, HttpStatusCode.MultiStatus, new int[] { 200, 204 })]
+        [DataRow(false, false, HttpStatusCode.OK, new int[] { 200 })]
+        [DataRow(false, true, HttpStatusCode.OK, new int[] { 200 })]
+        public async Task ExecuteTransactionAsync_EnvelopeOptions_ReachGatewayTransport(
+            bool read,
+            bool ifExists,
+            HttpStatusCode transactionStatus,
+            int[] operationStatuses)
         {
             Uri endpoint = new Uri("https://account.documents.azure.com/");
             AccountProperties accountProperties = new AccountProperties
@@ -1811,9 +1815,9 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 }
 
                 return Task.FromResult(CreateHttpResponse(
-                    HttpStatusCode.OK,
+                    transactionStatus,
                     SubStatusCodes.Unknown,
-                    BuildDtcResponseJson(new[] { (200, (string)null) })));
+                    BuildDtcResponseJson(operationStatuses.Select(status => (status, (string)null)).ToArray())));
             });
             using DocumentClient documentClient = new DocumentClient(
                 endpoint,
@@ -1837,12 +1841,11 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     (uri, resource, operation, options, container, pk, id, stream, enrich, trace, ct) =>
                         client.ClientContext.ProcessResourceOperationStreamAsync(
                             uri, resource, operation, options, container, pk, id, stream, enrich, trace, ct));
-            List<DistributedTransactionOperation> operations = new List<DistributedTransactionOperation>
-            {
-                new DistributedTransactionOperation(
+            List<DistributedTransactionOperation> operations = operationStatuses
+                .Select((_, index) => new DistributedTransactionOperation(
                     read ? OperationType.Read : OperationType.Delete,
-                    0, DatabaseName, ContainerName, new PartitionKey("pk"), id: "item"),
-            };
+                    index, DatabaseName, ContainerName, new PartitionKey("pk"), id: $"item-{index}"))
+                .ToList();
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 operations,
                 mockContext.Object,
@@ -1856,7 +1859,9 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             using DistributedTransactionResponse response = await committer.ExecuteTransactionAsync(
                 NoOpTrace.Singleton, CancellationToken.None);
 
-            Assert.IsTrue(response.IsSuccessStatusCode);
+            Assert.AreEqual(!read || ifExists, response.IsSuccessStatusCode);
+            Assert.AreEqual(transactionStatus, response.StatusCode);
+            CollectionAssert.AreEqual(operationStatuses, response.Select(result => (int)result.StatusCode).ToArray());
             Assert.AreEqual(1, dispatches);
         }
 

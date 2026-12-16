@@ -1328,21 +1328,20 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [DataTestMethod]
-        [DataRow(true, true, 204)]
-        [DataRow(true, false, 204)]
-        [DataRow(false, true, 404)]
-        [DataRow(false, false, 404)]
-        [DataRow(true, false, 404)]
+        [DataRow(true, HttpStatusCode.OK, 204, 204)]
+        [DataRow(true, HttpStatusCode.MultiStatus, 200, 204)]
+        [DataRow(false, HttpStatusCode.NotFound, 404, 404)]
+        [DataRow(false, HttpStatusCode.NotFound, 424, 404)]
+        [DataRow(true, HttpStatusCode.NotFound, 424, 404, DisplayName = "IfExists does not convert a service 404 into a 204")]
         public async Task ExecuteTransactionAsync_IfExists_PreservesCoordinatorResults(
             bool ifExists,
-            bool allMissing,
+            HttpStatusCode transactionStatus,
+            int firstStatus,
             int missingStatus)
         {
-            int firstStatus = allMissing ? missingStatus : 200;
             string json = $@"{{""operationResponses"":[{{""index"":0,""statusCode"":{firstStatus}}},{{""index"":1,""statusCode"":{missingStatus}}}]}}";
             Mock<CosmosClientContext> contextMock = this.BuildContextSetup();
-            SetupDispatch(contextMock, (stream, ct) => Task.FromResult(new ResponseMessage(
-                missingStatus == 204 ? HttpStatusCode.OK : (HttpStatusCode)StatusCodes.MultiStatus)
+            SetupDispatch(contextMock, (stream, ct) => Task.FromResult(new ResponseMessage(transactionStatus)
             {
                 Content = new MemoryStream(Encoding.UTF8.GetBytes(json))
             }));
@@ -1354,7 +1353,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 new DistributedReadTransactionRequestOptions { IfExists = ifExists });
 
             Assert.AreEqual(missingStatus == 204, response.IsSuccessStatusCode);
-            Assert.AreEqual(missingStatus == 204 ? HttpStatusCode.OK : HttpStatusCode.NotFound, response.StatusCode);
+            Assert.AreEqual(transactionStatus, response.StatusCode);
             Assert.AreEqual((HttpStatusCode)firstStatus, response[0].StatusCode);
             Assert.AreEqual((HttpStatusCode)missingStatus, response[1].StatusCode);
             Assert.IsNull(response.GetOperationResultAtIndex<object>(1).Resource);

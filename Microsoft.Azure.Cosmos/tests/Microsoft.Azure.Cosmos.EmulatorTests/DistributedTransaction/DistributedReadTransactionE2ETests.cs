@@ -197,6 +197,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 .ExecuteTransactionAsync(new DistributedReadTransactionRequestOptions { IfExists = ifExists }, CancellationToken.None);
 
             Assert.AreEqual(ifExists, response.IsSuccessStatusCode, "Missing items should succeed only when IfExists is enabled.");
+            Assert.AreEqual(ifExists ? HttpStatusCode.OK : HttpStatusCode.NotFound, response.StatusCode);
             Assert.AreEqual(2, response.Count);
             for (int i = 0; i < response.Count; i++)
             {
@@ -221,10 +222,17 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 .ExecuteTransactionAsync(new DistributedReadTransactionRequestOptions { IfExists = ifExists }, CancellationToken.None);
 
             Assert.AreEqual(ifExists, response.IsSuccessStatusCode, "A missing item should succeed only when IfExists is enabled.");
+            Assert.AreEqual(ifExists ? HttpStatusCode.MultiStatus : HttpStatusCode.NotFound, response.StatusCode);
             Assert.AreEqual(2, response.Count);
             if (ifExists)
             {
-                Assert.AreEqual(HttpStatusCode.OK, response[0].StatusCode, "The existing item should be 200 OK at index 0.");
+                Assert.AreEqual(HttpStatusCode.OK, response[0].StatusCode);
+                Assert.AreEqual(existing.id, response.GetOperationResultAtIndex<ToDoActivity>(0).Resource?.id);
+            }
+            else
+            {
+                Assert.AreEqual(HttpStatusCode.FailedDependency, response[0].StatusCode);
+                Assert.IsNull(response[0].ResourceStream);
             }
 
             Assert.AreEqual(ifExists ? HttpStatusCode.NoContent : HttpStatusCode.NotFound, response[1].StatusCode);
