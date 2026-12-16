@@ -21,6 +21,33 @@ namespace Microsoft.Azure.Documents
         private const int RetryWaitTimeMilliseconds = 2000;
 
         [TestMethod]
+        public void GenericGoneLeaseNotFoundDocumentClientExceptionDoesNotRetry()
+        {
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> policy =
+                new GoneAndRetryWithRequestRetryPolicy<StoreResponse>(disableRetryWithPolicy: false);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Read,
+                ResourceType.Document,
+                AuthorizationTokenType.PrimaryMasterKey);
+            DocumentClientException leaseNotFoundException = new DocumentClientException(
+                "lease not found",
+                innerException: null,
+                responseHeaders: (INameValueCollection)null,
+                statusCode: System.Net.HttpStatusCode.Gone,
+                substatusCode: SubStatusCodes.LeaseNotFound);
+
+            Assert.IsTrue(policy.TryHandleResponseSynchronously(
+                request,
+                response: null,
+                leaseNotFoundException,
+                out ShouldRetryResult result));
+            Assert.IsFalse(result.ShouldRetry);
+            Assert.IsInstanceOfType(result.ExceptionToThrow, typeof(ServiceUnavailableException));
+            Assert.AreEqual(SubStatusCodes.LeaseNotFound, result.ExceptionToThrow.GetSubStatus());
+            Assert.AreSame(leaseNotFoundException, result.ExceptionToThrow.InnerException);
+        }
+
+        [TestMethod]
         public void Gone410_BackoffProgression_AndDefaultBudget()
         {
             GoneAndRetryWithRequestRetryPolicy<StoreResponse> policy = new(false);

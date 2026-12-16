@@ -1,9 +1,11 @@
-
 namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 {
     using System;
     using System.Collections.Generic;
     using System.Data;
+    using System.Diagnostics;
+    using System.Globalization;
+    using System.IO;
     using System.Linq;
     using System.Net;
     using System.Net.Http;
@@ -15,10 +17,13 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
     using Microsoft.Azure.Cosmos;
     using Microsoft.Azure.Cosmos.Diagnostics;
     using Microsoft.Azure.Cosmos.FaultInjection;
+    using Microsoft.Azure.Cosmos.Routing;
     using Microsoft.Azure.Documents;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Newtonsoft.Json;
     using static Microsoft.Azure.Cosmos.SDK.EmulatorTests.MultiRegionSetupHelpers;
+    using static Microsoft.Azure.Cosmos.SDK.EmulatorTests.TransportClientHelper;
+    using ConsistencyLevel = Microsoft.Azure.Cosmos.ConsistencyLevel;
     using CosmosSystemTextJsonSerializer = MultiRegionSetupHelpers.CosmosSystemTextJsonSerializer;
     using Database = Database;
     using PartitionKey = PartitionKey;
@@ -26,6 +31,9 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
     [TestClass]
     public class CosmosAvailabilityStrategyTests
     {
+        private const string StrongMultiRegionConnectionStringVariable = "COSMOSDB_STRONG_MULTI_REGION";
+        private const string DefaultMultiRegionConnectionStringVariable = "COSMOSDB_MULTI_REGION";
+
         private CosmosClient client;
         private Database database;
         private Container container;
@@ -63,17 +71,23 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         [TestInitialize]
         public async Task TestInitAsync()
         {
-            this.connectionString = ConfigurationManager.GetEnvironmentVariable<string>("COSMOSDB_MULTI_REGION", null);
-
+            string strongConnectionString = "blabla==";
+            this.connectionString = !string.IsNullOrWhiteSpace(strongConnectionString)
+                ? strongConnectionString
+                : ConfigurationManager.GetEnvironmentVariable<string>(
+                    DefaultMultiRegionConnectionStringVariable,
+                    null);
             JsonSerializerOptions jsonSerializerOptions = new JsonSerializerOptions()
             {
                 DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
             };
             this.cosmosSystemTextJsonSerializer = new MultiRegionSetupHelpers.CosmosSystemTextJsonSerializer(jsonSerializerOptions);
 
-            if (string.IsNullOrEmpty(this.connectionString))
+            if (string.IsNullOrWhiteSpace(this.connectionString))
             {
-                Assert.Fail("Set environment variable COSMOSDB_MULTI_REGION to run the tests");
+                Assert.Fail(
+                    $"Set {StrongMultiRegionConnectionStringVariable} to the connection string for the " +
+                    $"three-region Strong account. {DefaultMultiRegionConnectionStringVariable} remains supported as a fallback.");
             }
             this.client = new CosmosClient(
                 this.connectionString,
@@ -95,11 +109,14 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         }
 
         [TestCleanup]
-        public void TestCleanup()
+        public async Task TestCleanup()
         {
             try
             {
-                this.container.DeleteItemAsync<CosmosIntegrationTestObject>("deleteMe", new PartitionKey("MMWrite"));
+                if (this.container != null)
+                {
+                    await this.container.DeleteItemAsync<CosmosIntegrationTestObject>("deleteMe", new PartitionKey("MMWrite"));
+                }
             }
             catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
@@ -483,6 +500,158 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
                 Assert.IsFalse(traceDiagnostic.Value.Data.TryGetValue("Hedge Context", out object _));
             }
+        }
+
+        [TestMethod]
+        [TestCategory("MultiMaster")]
+        [Timeout(180000)]
+        public async Task LeaseNotFoundAcrossThreeRegionsWithoutHedgingDiagnosticsTest()
+        {
+            GlobalEndpointManager globalEndpointManager = this.client.DocumentClient.GlobalEndpointManager;
+            AccountProperties accountProperties = await globalEndpointManager.GetDatabaseAccountAsync();
+            Assert.AreEqual(
+                ConsistencyLevel.Strong,
+                accountProperties.Consistency.DefaultConsistencyLevel,
+                "This test requires the live multi-region account to use Strong consistency.");
+
+            string[] preferredRegions = globalEndpointManager
+                .GetAvailableReadEndpointsByLocation()
+                .Keys
+                .Take(3)
+                .ToArray();
+            Assert.AreEqual(
+                3,
+                preferredRegions.Length,
+                "This test requires at least three readable regions.");
+
+            FaultInjectionEndpoint endpoint = new FaultInjectionEndpointBuilder(
+                    MultiRegionSetupHelpers.dbName,
+                    MultiRegionSetupHelpers.containerName,
+                    FeedRange.FromPartitionKey(new PartitionKey("pk")))
+                .WithIncludePrimary(true)
+                .Build();
+
+            List<FaultInjectionRule> leaseNotFoundRules = preferredRegions.Select(
+                region => new FaultInjectionRuleBuilder(
+                    id: $"lease-not-found-{region}-{Guid.NewGuid():N}",
+                    condition: new FaultInjectionConditionBuilder()
+                        .WithRegion(region)
+                        .WithOperationType(FaultInjectionOperationType.ReadItem)
+                        .WithConnectionType(FaultInjectionConnectionType.Direct)
+                        .WithEndpoint(endpoint)
+                        .Build(),
+                    result: FaultInjectionResultBuilder
+                        .GetResultBuilder(FaultInjectionServerErrorType.LeaseNotFound)
+                        .Build())
+                    .IsEnabled(false)
+                    .WithDuration(TimeSpan.FromMinutes(5))
+                    .Build())
+                .ToList();
+
+            FaultInjector faultInjector = new FaultInjector(leaseNotFoundRules);
+            CosmosClientOptions clientOptions = new CosmosClientOptions
+            {
+                ConnectionMode = ConnectionMode.Direct,
+                LimitToEndpoint = false,
+                ConsistencyLevel = ConsistencyLevel.Strong,
+                ApplicationPreferredRegions = preferredRegions,
+                AvailabilityStrategy = AvailabilityStrategy.DisabledStrategy(),
+                FaultInjector = faultInjector,
+                Serializer = this.cosmosSystemTextJsonSerializer,
+            };
+
+            CosmosDiagnostics diagnostics = null;
+            CosmosException failure = null;
+            Stopwatch stopwatch;
+
+            using (CosmosClient faultInjectionClient = new CosmosClient(this.connectionString, clientOptions))
+            {
+                Console.WriteLine(
+                    $"Strong multi-region test account endpoint={faultInjectionClient.Endpoint}; " +
+                    $"preferredRegions=[{string.Join(", ", preferredRegions)}]; hedging=disabled.");
+
+                Container faultInjectionContainer = faultInjectionClient
+                    .GetDatabase(MultiRegionSetupHelpers.dbName)
+                    .GetContainer(MultiRegionSetupHelpers.containerName);
+
+                // Initialize caches and bind each disabled rule to the Direct physical addresses
+                // for the target partition in every configured region.
+                ItemResponse<CosmosIntegrationTestObject> warmupResponse =
+                    await faultInjectionContainer.ReadItemAsync<CosmosIntegrationTestObject>(
+                        "testId",
+                        new PartitionKey("pk"),
+                        new ItemRequestOptions
+                        {
+                            ConsistencyLevel = ConsistencyLevel.Strong,
+                            AvailabilityStrategy = AvailabilityStrategy.DisabledStrategy(),
+                        });
+                Assert.AreEqual(HttpStatusCode.OK, warmupResponse.StatusCode);
+
+                Assert.IsTrue(
+                    leaseNotFoundRules.All(rule => rule.GetRegionEndpoints().Count == 1),
+                    "Every regional rule must resolve exactly one logical region endpoint.");
+                Assert.IsTrue(
+                    leaseNotFoundRules.All(rule => rule.GetAddresses().Count > 0),
+                    "Every regional rule must resolve Direct physical replica addresses before faults are enabled.");
+
+                stopwatch = Stopwatch.StartNew();
+                foreach (FaultInjectionRule rule in leaseNotFoundRules)
+                {
+                    rule.Enable();
+                }
+
+                try
+                {
+                    ItemResponse<CosmosIntegrationTestObject> response =
+                        await faultInjectionContainer.ReadItemAsync<CosmosIntegrationTestObject>(
+                            "testId",
+                            new PartitionKey("pk"),
+                            new ItemRequestOptions
+                            {
+                                ConsistencyLevel = ConsistencyLevel.Strong,
+                                AvailabilityStrategy = AvailabilityStrategy.DisabledStrategy(),
+                            });
+                    diagnostics = response.Diagnostics;
+                }
+                catch (CosmosException ex)
+                {
+                    failure = ex;
+                    diagnostics = ex.Diagnostics;
+                }
+                finally
+                {
+                    foreach (FaultInjectionRule rule in leaseNotFoundRules)
+                    {
+                        rule.Disable();
+                    }
+                }
+            }
+
+            stopwatch.Stop();
+            string diagnosticsText = diagnostics?.ToString();
+            Console.WriteLine(
+                $"Strong read with 410/1022 injected in [{string.Join(", ", preferredRegions)}], " +
+                $"hedging disabled. Elapsed={stopwatch.Elapsed}. " +
+                $"Outcome={(failure == null ? "success" : $"{(int)failure.StatusCode}/{failure.SubStatusCode}")}.");
+            foreach ((string region, FaultInjectionRule rule) in preferredRegions.Zip(leaseNotFoundRules, (region, rule) => (region, rule)))
+            {
+                Console.WriteLine(
+                    $"Region={region}; LeaseNotFoundRuleHits={rule.GetHitCount()}; " +
+                    $"RegionEndpoints={rule.GetRegionEndpoints().Count}; Addresses={rule.GetAddresses().Count}");
+            }
+            Console.WriteLine(diagnosticsText);
+
+            Assert.IsNotNull(diagnostics, "The operation must expose Cosmos diagnostics.");
+            Assert.IsNotNull(failure, "A permanent 410/1022 in every configured region must not return a successful read.");
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failure.StatusCode);
+            Assert.AreEqual((int)SubStatusCodes.LeaseNotFound, failure.SubStatusCode);
+            Assert.IsFalse(diagnosticsText.Contains("\"Hedge Context\""), diagnosticsText);
+            Assert.IsFalse(diagnosticsText.Contains("\"Hedge Config\""), diagnosticsText);
+            Assert.IsTrue(diagnosticsText.Contains("(410, 1022)"), diagnosticsText);
+            Assert.IsTrue(
+                diagnosticsText.Replace(" ", string.Empty).Contains("\"IsValid\":false"),
+                "Direct 410/1022 fault responses must be represented by invalid StoreResult entries.");
+            Assert.IsTrue(leaseNotFoundRules.Any(rule => rule.GetHitCount() > 0), "At least one regional LeaseNotFound rule must be applied.");
         }
 
         [DataTestMethod]
@@ -1545,6 +1714,29 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             {
                 responseDelay.Disable();
             }
+        }
+
+        /// <summary>
+        /// Comparison-only transport wrapper retained for reproducing the synthetic 410/1022 path.
+        /// It mutates a completed successful response, so it must not be assigned to
+        /// <see cref="CosmosClientOptions.TransportClientHandlerFactory"/> for the production-faithful test.
+        /// </summary>
+        private static TransportClient CreatePostResultLeaseNotFoundTransportClient(TransportClient transport)
+        {
+            return new TransportClientWrapper(
+                transport,
+                interceptorAfterResult: (request, storeResponse) =>
+                {
+                    if (request.OperationType == OperationType.Read)
+                    {
+                        storeResponse.Status = (int)StatusCodes.Gone;
+                        storeResponse.Headers.Set(
+                            WFConstants.BackendHeaders.SubStatus,
+                            ((int)SubStatusCodes.LeaseNotFound).ToString(CultureInfo.InvariantCulture));
+                    }
+
+                    return storeResponse;
+                });
         }
 
         private static async Task HandleChangesAsync(

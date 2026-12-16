@@ -13,6 +13,9 @@ namespace Microsoft.Azure.Documents
     internal sealed class DocumentServiceRequestContext
     {
         private ReferenceCountedDisposable<StoreResult> quorumSelectedStoreResponse;
+        private Lazy<ConcurrentDictionary<string, ConcurrentDictionary<TransportAddressUri, byte>>> leaseNotFoundSecondaryReplicasByRegion =
+            new Lazy<ConcurrentDictionary<string, ConcurrentDictionary<TransportAddressUri, byte>>>(
+                () => new ConcurrentDictionary<string, ConcurrentDictionary<TransportAddressUri, byte>>(StringComparer.OrdinalIgnoreCase));
 
         public TimeoutHelper TimeoutHelper { get; set; }
 
@@ -207,6 +210,34 @@ namespace Microsoft.Azure.Documents
         }
 
         /// <summary>
+        /// Records a secondary replica that returned 410/1022 and reports whether the regional
+        /// distinct-replica count has reached the requested read quorum.
+        /// </summary>
+        public bool AddLeaseNotFoundSecondaryReplica(
+            string regionName,
+            TransportAddressUri replicaAddress,
+            int requiredReplicaCount)
+        {
+            if (replicaAddress == null)
+            {
+                throw new ArgumentNullException(nameof(replicaAddress));
+            }
+
+            if (requiredReplicaCount <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(requiredReplicaCount));
+            }
+
+            ConcurrentDictionary<TransportAddressUri, byte> replicas =
+                this.leaseNotFoundSecondaryReplicasByRegion.Value.GetOrAdd(
+                    regionName ?? string.Empty,
+                    _ => new ConcurrentDictionary<TransportAddressUri, byte>());
+
+            replicas.TryAdd(replicaAddress, 0);
+            return replicas.Count >= requiredReplicaCount;
+        }
+
+        /// <summary>
         /// Sets routing directive for <see cref="GlobalEndpointManager"/> to resolve
         /// the request to endpoint based on location index
         /// </summary>
@@ -290,6 +321,7 @@ namespace Microsoft.Azure.Documents
             requestContext.GlobalStrongWriteEndpoint = this.GlobalStrongWriteEndpoint;
             requestContext.ApplyNRegionSynchronousCommit = this.ApplyNRegionSynchronousCommit;
             requestContext.ReadConsistencyStrategy = this.ReadConsistencyStrategy;
+            requestContext.leaseNotFoundSecondaryReplicasByRegion = this.leaseNotFoundSecondaryReplicasByRegion;
 
             return requestContext;
         }

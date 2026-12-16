@@ -8,8 +8,10 @@ namespace Microsoft.Azure.Documents
     using System.Globalization;
     using System.Net;
     using System.Runtime.CompilerServices;
+    using System.Runtime.ExceptionServices;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Core.Trace;
+    using Microsoft.Azure.Documents.Routing;
 
     internal sealed class StoreReader
     {
@@ -175,10 +177,15 @@ namespace Microsoft.Azure.Documents
 
             string requestedCollectionRid = entity.RequestContext.ResolvedCollectionRid;
 
-            (IReadOnlyList<TransportAddressUri> resolveApiResults, IReadOnlyList<string> replicaHealthStatuses) = await this.addressSelector.ResolveAllTransportAddressUriAsync(
-                     entity,
-                     includePrimary,
-                     entity.RequestContext.ForceRefreshAddressCache);
+            PerProtocolPartitionAddressInformation partitionAddressInformation =
+                await this.addressSelector.ResolveAddressesAsync(
+                    entity,
+                    entity.RequestContext.ForceRefreshAddressCache);
+            IReadOnlyList<TransportAddressUri> resolveApiResults = includePrimary
+                ? partitionAddressInformation.ReplicaTransportAddressUris
+                : partitionAddressInformation.NonPrimaryReplicaTransportAddressUris;
+            IReadOnlyList<string> replicaHealthStatuses = partitionAddressInformation.ReplicaTransportAddressUrisHealthState;
+            TransportAddressUri primaryReplicaAddress = partitionAddressInformation.PrimaryReplicaTransportAddressUri;
 
             ISessionToken requestSessionToken = null;
             if (useSessionToken)
@@ -330,6 +337,22 @@ namespace Microsoft.Azure.Documents
                             readTaskValuePair.Value.startTime,
                             endTime);
 
+                        if (StoreReader.IsLeaseNotFound(storeResult))
+                        {
+                            if (targetUri.Equals(primaryReplicaAddress))
+                            {
+                                StoreReader.ThrowLeaseNotFound(storeResult);
+                            }
+
+                            if (entity.RequestContext.AddLeaseNotFoundSecondaryReplica(
+                                entity.RequestContext.RegionName,
+                                targetUri,
+                                replicaCountToRead))
+                            {
+                                StoreReader.ThrowLeaseNotFound(storeResult);
+                            }
+                        }
+
                         if (storeResult.Exception != null)
                         {
                             StoreResult.VerifyCanContinueOnException(storeResult.Exception);
@@ -416,6 +439,18 @@ namespace Microsoft.Azure.Documents
             return new ReadReplicaResult(false, storeResultList.GetValueAndDereference());
         }
 
+        private static bool IsLeaseNotFound(StoreResult storeResult)
+        {
+            return storeResult.StatusCode == StatusCodes.Gone &&
+                storeResult.SubStatusCode == SubStatusCodes.LeaseNotFound;
+        }
+
+        private static void ThrowLeaseNotFound(StoreResult storeResult)
+        {
+            DocumentClientException leaseNotFoundException = storeResult.Exception ?? new LeaseNotFoundException();
+            ExceptionDispatchInfo.Capture(leaseNotFoundException).Throw();
+        }
+
         private async Task<ReadReplicaResult> ReadPrimaryInternalAsync(
             DocumentServiceRequest entity,
             bool requiresValidLsn,
@@ -450,6 +485,11 @@ namespace Microsoft.Azure.Documents
                 endTimeUtc.Value ?? DateTime.UtcNow);
 
             entity.RequestContext.RequestChargeTracker.AddCharge(storeResult.Target.RequestCharge);
+
+            if (StoreReader.IsLeaseNotFound(storeResult.Target))
+            {
+                StoreReader.ThrowLeaseNotFound(storeResult.Target);
+            }
 
             if (storeResult.Target.Exception != null)
             {
