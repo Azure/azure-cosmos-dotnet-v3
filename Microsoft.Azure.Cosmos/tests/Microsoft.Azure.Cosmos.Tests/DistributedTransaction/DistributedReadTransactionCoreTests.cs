@@ -1169,6 +1169,197 @@ namespace Microsoft.Azure.Cosmos.Tests
             await AssertConsumedAsync(tx);
         }
 
+        [DataTestMethod]
+        [DataRow(true, "omitted", "false")]
+        [DataRow(true, "null", "false")]
+        [DataRow(true, "base", "false")]
+        [DataRow(true, "default", "false")]
+        [DataRow(true, "false", "false")]
+        [DataRow(true, "true", "true")]
+        [DataRow(false, "omitted", null)]
+        [DataRow(false, "null", null)]
+        [DataRow(false, "base", null)]
+        [DataRow(false, "false", null)]
+        [DataRow(false, "true", null)]
+        public async Task ExecuteTransactionAsync_EnvelopeOptions_StampOnlyReadHeader(
+            bool read,
+            string optionsKind,
+            string expectedHeader)
+        {
+            DistributedTransactionRequestOptions options = optionsKind switch
+            {
+                "omitted" or "null" => null,
+                "base" => new DistributedTransactionRequestOptions(),
+                "default" => new DistributedReadTransactionRequestOptions(),
+                "false" => new DistributedReadTransactionRequestOptions { IfExists = false },
+                "true" => new DistributedReadTransactionRequestOptions { IfExists = true },
+                _ => throw new ArgumentOutOfRangeException(nameof(optionsKind)),
+            };
+            Mock<CosmosClientContext> contextMock = this.BuildContextSetup();
+            int dispatches = 0;
+            SetupDispatch(contextMock, (stream, ct) =>
+            {
+                dispatches++;
+                return Task.FromResult(BuildReadSuccessResponse(1));
+            }, onRequest: request =>
+            {
+                Assert.AreEqual(expectedHeader, request.Headers["x-ms-cosmos-if-exists"]);
+                Assert.AreEqual(ResourceType.DistributedTransactionBatch, request.ResourceType);
+                Assert.AreEqual(read ? OperationType.Read : OperationType.CommitDistributedTransaction, request.OperationType);
+            });
+            Cosmos.DistributedTransaction transaction = read
+                ? new DistributedReadTransactionCore(contextMock.Object).ReadItem(BuildMockContainer(), TestPartitionKey, ItemId)
+                : new DistributedWriteTransactionCore(contextMock.Object).DeleteItem(BuildMockContainer(), TestPartitionKey, ItemId);
+
+            using DistributedTransactionResponse response = optionsKind == "omitted"
+                ? await transaction.ExecuteTransactionAsync(CancellationToken.None)
+                : await transaction.ExecuteTransactionAsync(options, CancellationToken.None);
+
+            Assert.IsTrue(response.IsSuccessStatusCode);
+            Assert.AreEqual(1, dispatches);
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => transaction.ExecuteTransactionAsync(options));
+        }
+
+        [DataTestMethod]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        public async Task ExecuteTransactionAsync_EnvelopeOptions_CapturedBeforeHelperAndPreservedAcrossRetries(
+            bool read,
+            bool ifExists)
+        {
+            TaskCompletionSource<bool> release = NewGate();
+            RequestOptions helperOptions = null;
+            Mock<CosmosClientContext> contextMock = this.BuildContextSetup(
+                async callback =>
+                {
+                    await release.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                    return await callback(NoOpTrace.Singleton);
+                },
+                onOperationHelper: options => helperOptions = options);
+            DistributedReadTransactionRequestOptions options = new DistributedReadTransactionRequestOptions
+            {
+                IfExists = ifExists,
+                IfMatchEtag = "envelope-etag",
+                AddRequestHeaders = headers => headers["x-ms-test-envelope"] = "captured",
+            };
+            DistributedTransactionItemRequestOptions itemOptions = new DistributedTransactionItemRequestOptions
+            {
+                IfMatchEtag = "item-etag",
+                SessionToken = "0:-1#100",
+            };
+            int dispatches = 0;
+            SetupDispatch(contextMock, async (stream, ct) =>
+            {
+                dispatches++;
+                using JsonDocument body = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                JsonElement operation = body.RootElement.GetProperty("operations")[0];
+                Assert.AreEqual("item-etag", operation.GetProperty("ifMatch").GetString());
+                Assert.AreEqual("0:-1#100", operation.GetProperty("sessionToken").GetString());
+                Assert.IsFalse(operation.TryGetProperty("ifExists", out _));
+                if (dispatches == 1)
+                {
+                    options.IfExists = !ifExists;
+                    return new ResponseMessage((HttpStatusCode)StatusCodes.TransactionAborted)
+                    {
+                        Content = new MemoryStream(Encoding.UTF8.GetBytes("{\"isRetriable\":true}"))
+                    };
+                }
+
+                return BuildReadSuccessResponse(1);
+            }, onRequest: request =>
+            {
+                Assert.AreEqual(read ? (ifExists ? "true" : "false") : null, request.Headers["x-ms-cosmos-if-exists"]);
+                Assert.AreEqual("envelope-etag", request.Headers[HttpConstants.HttpHeaders.IfMatch]);
+                Assert.AreEqual("captured", request.Headers["x-ms-test-envelope"]);
+                Assert.IsNull(request.Headers[HttpConstants.HttpHeaders.SessionToken], "Item session tokens belong in the operation body.");
+            }, onRequestOptions: captured => Assert.AreSame(helperOptions, captured));
+            Cosmos.DistributedTransaction transaction = read
+                ? new DistributedReadTransactionCore(contextMock.Object).ReadItem(BuildMockContainer(), TestPartitionKey, ItemId, itemOptions)
+                : new DistributedWriteTransactionCore(contextMock.Object).DeleteItem(BuildMockContainer(), TestPartitionKey, ItemId, itemOptions);
+            Task<DistributedTransactionResponse> execution = transaction.ExecuteTransactionAsync(options);
+            try
+            {
+                Assert.IsFalse(execution.IsCompleted);
+                Assert.AreNotSame(options, helperOptions);
+                Assert.IsInstanceOfType(helperOptions, typeof(DistributedReadTransactionRequestOptions));
+                options.IfExists = !ifExists;
+                options.IfMatchEtag = "changed";
+                options.AddRequestHeaders = headers => headers["x-ms-test-envelope"] = "changed";
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                using DistributedTransactionResponse response = await execution.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.IsTrue(response.IsSuccessStatusCode);
+            }
+
+            Assert.AreEqual(2, dispatches);
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task ExecuteTransactionAsync_EnvelopeOptions_PreserveCancellationAndSingleUse(bool read)
+        {
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            Mock<CosmosClientContext> contextMock = this.BuildContextSetup();
+            int dispatches = 0;
+            SetupDispatch(contextMock, (stream, ct) =>
+            {
+                dispatches++;
+                return Task.FromResult(BuildReadSuccessResponse(1));
+            });
+            Cosmos.DistributedTransaction transaction = read
+                ? new DistributedReadTransactionCore(contextMock.Object).ReadItem(BuildMockContainer(), TestPartitionKey, ItemId)
+                : new DistributedWriteTransactionCore(contextMock.Object).DeleteItem(BuildMockContainer(), TestPartitionKey, ItemId);
+            DistributedReadTransactionRequestOptions options = new DistributedReadTransactionRequestOptions { IfExists = true };
+
+            OperationCanceledException error = await Assert.ThrowsExceptionAsync<OperationCanceledException>(
+                () => transaction.ExecuteTransactionAsync(options, cancellation.Token));
+
+            Assert.AreEqual(cancellation.Token, error.CancellationToken);
+            Assert.AreEqual(0, dispatches);
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => transaction.ExecuteTransactionAsync(options));
+        }
+
+        [DataTestMethod]
+        [DataRow(true, true, 204)]
+        [DataRow(true, false, 204)]
+        [DataRow(false, true, 404)]
+        [DataRow(false, false, 404)]
+        [DataRow(true, false, 404)]
+        public async Task ExecuteTransactionAsync_IfExists_PreservesCoordinatorResults(
+            bool ifExists,
+            bool allMissing,
+            int missingStatus)
+        {
+            int firstStatus = allMissing ? missingStatus : 200;
+            string json = $@"{{""operationResponses"":[{{""index"":0,""statusCode"":{firstStatus}}},{{""index"":1,""statusCode"":{missingStatus}}}]}}";
+            Mock<CosmosClientContext> contextMock = this.BuildContextSetup();
+            SetupDispatch(contextMock, (stream, ct) => Task.FromResult(new ResponseMessage(
+                missingStatus == 204 ? HttpStatusCode.OK : (HttpStatusCode)StatusCodes.MultiStatus)
+            {
+                Content = new MemoryStream(Encoding.UTF8.GetBytes(json))
+            }));
+            DistributedReadTransaction transaction = new DistributedReadTransactionCore(contextMock.Object)
+                .ReadItem(BuildMockContainer(), TestPartitionKey, "first")
+                .ReadItem(BuildMockContainer(), TestPartitionKey, "second");
+
+            using DistributedTransactionResponse response = await transaction.ExecuteTransactionAsync(
+                new DistributedReadTransactionRequestOptions { IfExists = ifExists });
+
+            Assert.AreEqual(missingStatus == 204, response.IsSuccessStatusCode);
+            Assert.AreEqual(missingStatus == 204 ? HttpStatusCode.OK : HttpStatusCode.NotFound, response.StatusCode);
+            Assert.AreEqual((HttpStatusCode)firstStatus, response[0].StatusCode);
+            Assert.AreEqual((HttpStatusCode)missingStatus, response[1].StatusCode);
+            Assert.IsNull(response.GetOperationResultAtIndex<object>(1).Resource);
+        }
+
         private static TaskCompletionSource<bool> NewGate() => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private static async Task AssertConsumedAsync(DistributedReadTransaction tx)
@@ -1187,7 +1378,8 @@ namespace Microsoft.Azure.Cosmos.Tests
         private static void SetupDispatch(
             Mock<CosmosClientContext> contextMock,
             Func<Stream, CancellationToken, Task<ResponseMessage>> dispatch,
-            Action<RequestMessage> onRequest = null)
+            Action<RequestMessage> onRequest = null,
+            Action<RequestOptions> onRequestOptions = null)
         {
             contextMock.Setup(c => c.ProcessResourceOperationStreamAsync(
                 It.IsAny<string>(), It.IsAny<ResourceType>(), It.IsAny<OperationType>(),
@@ -1197,6 +1389,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 .Returns<string, ResourceType, OperationType, RequestOptions, ContainerInternal, CosmosPK?, string, Stream, Action<RequestMessage>, ITrace, CancellationToken>(
                     (uri, resource, operation, options, container, pk, id, stream, enrich, trace, ct) =>
                     {
+                        onRequestOptions?.Invoke(options);
                         if (onRequest != null)
                         {
                             using RequestMessage request = new RequestMessage
@@ -1205,6 +1398,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                                 OperationType = operation
                             };
                             enrich(request);
+                            options?.PopulateRequestOptions(request);
                             onRequest(request);
                         }
 
@@ -1213,7 +1407,8 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         private Mock<CosmosClientContext> BuildContextSetup(
-            Func<Func<ITrace, Task<DistributedTransactionResponse>>, Task<DistributedTransactionResponse>> operationHelper = null)
+            Func<Func<ITrace, Task<DistributedTransactionResponse>>, Task<DistributedTransactionResponse>> operationHelper = null,
+            Action<RequestOptions> onOperationHelper = null)
         {
             ContainerProperties containerProps = ContainerProperties.CreateWithResourceId("ccZ1ANCszwk=");
             containerProps.PartitionKeyPath = "/pk";
@@ -1253,7 +1448,10 @@ namespace Microsoft.Azure.Cosmos.Tests
                     It.IsAny<TraceLevel>()))
                 .Returns<string, string, string, OperationType, RequestOptions, Func<ITrace, Task<DistributedTransactionResponse>>, (string, Func<DistributedTransactionResponse, OpenTelemetryAttributes>)?, ResourceType?, TraceComponent, TraceLevel>(
                     (operationName, containerName, databaseName, operationType, requestOptions, func, oTelFunc, resourceType, comp, level) =>
-                        operationHelper != null ? operationHelper(func) : func(NoOpTrace.Singleton));
+                    {
+                        onOperationHelper?.Invoke(requestOptions);
+                        return operationHelper != null ? operationHelper(func) : func(NoOpTrace.Singleton);
+                    });
 
             return contextMock;
         }

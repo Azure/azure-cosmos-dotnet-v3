@@ -23,8 +23,8 @@ namespace Microsoft.Azure.Cosmos
         /// <see cref="DistributedTransactionOperationResult.SessionToken"/>); do not parse or construct manually.
         /// </value>
         /// <remarks>
-        /// Because a distributed transaction spans multiple partitions, each operation must supply its own session token
-        /// rather than a single commit-level token.  The token is serialized into the request body alongside the operation
+        /// When supplied, the session token applies to this operation's partition, not the entire transaction.
+        /// The token is serialized into the request body alongside the operation
         /// and used by the server to enforce read-your-own-writes consistency for that specific partition.
         /// <para>
         /// Obtain the token from a prior <see cref="DistributedTransactionOperationResult.SessionToken"/> or from
