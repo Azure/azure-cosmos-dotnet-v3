@@ -198,7 +198,7 @@ namespace Microsoft.Azure.Cosmos.Tests
             DistributedReadTransaction tx = new DistributedReadTransactionCore(contextMock.Object);
             for (int i = 0; i < 3; i++)
             {
-                DistributedTransactionRequestOptions options = i == 1 ? null : new DistributedTransactionRequestOptions
+                DistributedTransactionItemRequestOptions options = i == 1 ? null : new DistributedTransactionItemRequestOptions
                 {
                     IfMatchEtag = $"match-{i}",
                     IfNoneMatchEtag = $"nonmatch-{i}",
@@ -1121,7 +1121,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 captured = await reader.ReadToEndAsync();
                 return BuildReadSuccessResponse(2);
             });
-            DistributedTransactionRequestOptions options = new DistributedTransactionRequestOptions();
+            DistributedTransactionItemRequestOptions options = new DistributedTransactionItemRequestOptions();
             DistributedReadTransaction tx = new DistributedReadTransactionCore(contextMock.Object);
             for (int i = 0; i < 2; i++)
             {

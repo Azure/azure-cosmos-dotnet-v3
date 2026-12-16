@@ -46,6 +46,6 @@ namespace Microsoft.Azure.Cosmos
             Container container,
             PartitionKey partitionKey,
             string id,
-            DistributedTransactionRequestOptions requestOptions = null);
+            DistributedTransactionItemRequestOptions requestOptions = null);
     }
 }

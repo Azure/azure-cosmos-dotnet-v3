@@ -13,7 +13,7 @@ namespace Microsoft.Azure.Cosmos
 #else
     internal
 #endif
-    class DistributedTransactionRequestOptions : RequestOptions
+    class DistributedTransactionItemRequestOptions : RequestOptions
     {
         /// <summary>
         /// Gets or sets the session token for this individual operation.

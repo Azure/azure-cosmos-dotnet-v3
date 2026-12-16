@@ -53,7 +53,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -77,7 +77,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -106,7 +106,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -130,7 +130,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -158,7 +158,7 @@ namespace Microsoft.Azure.Cosmos
             Container container,
             PartitionKey partitionKey,
             string id,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -212,7 +212,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -241,7 +241,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -265,7 +265,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);

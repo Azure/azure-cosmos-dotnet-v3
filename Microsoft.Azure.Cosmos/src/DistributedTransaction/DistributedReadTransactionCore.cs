@@ -47,7 +47,7 @@ namespace Microsoft.Azure.Cosmos
             Container container,
             PartitionKey partitionKey,
             string id,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedReadTransactionCore.ValidateItemId(id);

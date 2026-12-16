@@ -2447,7 +2447,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         // ─── Per-operation session token tests ────────────────────────────────
 
         [TestMethod]
-        [Description("A SessionToken set on DistributedTransactionRequestOptions is propagated to the operation's SessionToken field and serialized in the request body JSON.")]
+        [Description("A SessionToken set on DistributedTransactionItemRequestOptions is propagated to the operation's SessionToken field and serialized in the request body JSON.")]
         public async Task ExecuteTransactionAsync_PerOperationSessionToken_IsSerializedInRequestBody()
         {
             const string expectedToken = "0:1#9#4=8#5=7";
@@ -2485,7 +2485,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     ContainerName,
                     new PartitionKey("pk1"),
                     id: "doc1",
-                    requestOptions: new DistributedTransactionRequestOptions { SessionToken = expectedToken })
+                    requestOptions: new DistributedTransactionItemRequestOptions { SessionToken = expectedToken })
             };
 
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(operations, mockContext.Object, OperationType.CommitDistributedTransaction);
@@ -2539,7 +2539,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         [DataRow("", DisplayName = "Empty string session token")]
         [DataRow(" ", DisplayName = "Single space session token")]
         [DataRow("   ", DisplayName = "Multi-space session token")]
-        [Description("A whitespace-only or empty SessionToken on DistributedTransactionRequestOptions must be treated as absent and must not appear in the serialized request body.")]
+        [Description("A whitespace-only or empty SessionToken on DistributedTransactionItemRequestOptions must be treated as absent and must not appear in the serialized request body.")]
         public async Task ExecuteTransactionAsync_WhitespaceOrEmptyPerOperationSessionToken_OmitsFieldFromRequestBody(string sessionToken)
         {
             byte[] capturedBody = null;
@@ -2576,7 +2576,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     ContainerName,
                     new PartitionKey("pk1"),
                     id: "doc1",
-                    requestOptions: new DistributedTransactionRequestOptions { SessionToken = sessionToken })
+                    requestOptions: new DistributedTransactionItemRequestOptions { SessionToken = sessionToken })
             };
 
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(operations, mockContext.Object, OperationType.CommitDistributedTransaction);
@@ -2625,11 +2625,11 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 new DistributedTransactionOperation(
                     OperationType.Create, 0, DatabaseName, ContainerName,
                     new PartitionKey("pk1"), id: "doc1",
-                    requestOptions: new DistributedTransactionRequestOptions { SessionToken = token1 }),
+                    requestOptions: new DistributedTransactionItemRequestOptions { SessionToken = token1 }),
                 new DistributedTransactionOperation(
                     OperationType.Create, 1, DatabaseName, "container2",
                     new PartitionKey("pk2"), id: "doc2",
-                    requestOptions: new DistributedTransactionRequestOptions { SessionToken = token2 }),
+                    requestOptions: new DistributedTransactionItemRequestOptions { SessionToken = token2 }),
             };
 
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(operations, mockContext.Object, OperationType.CommitDistributedTransaction);

@@ -5,7 +5,7 @@
 namespace Microsoft.Azure.Cosmos
 {
     /// <summary>
-    /// <see cref="DistributedTransactionRequestOptions"/> that apply to a patch operation within a
+    /// <see cref="DistributedTransactionItemRequestOptions"/> that apply to a patch operation within a
     /// <see cref="DistributedWriteTransaction"/>.
     /// </summary>
 #if PREVIEW
@@ -13,7 +13,7 @@ namespace Microsoft.Azure.Cosmos
 #else
     internal
 #endif
-    class DistributedTransactionPatchItemRequestOptions : DistributedTransactionRequestOptions
+    class DistributedTransactionPatchItemRequestOptions : DistributedTransactionItemRequestOptions
     {
         /// <summary>
         /// Gets or sets the condition to be checked before the patch operations in the Azure Cosmos DB service.

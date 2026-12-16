@@ -335,7 +335,7 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             string capturedJson = await this.CaptureReadCommitBodyAsync(tx =>
                 tx.ReadItem(BuildMockContainer(), new PartitionKey("pk"), itemId,
-                    new DistributedTransactionRequestOptions { IfNoneMatchEtag = etag }));
+                    new DistributedTransactionItemRequestOptions { IfNoneMatchEtag = etag }));
 
             using JsonDocument doc = JsonDocument.Parse(capturedJson);
             JsonElement op = doc.RootElement.GetProperty(DistributedTransactionSerializer.Operations)[0];
@@ -372,7 +372,7 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             string capturedJson = await this.CaptureReadCommitBodyAsync(tx =>
                 tx.ReadItem(BuildMockContainer(), new PartitionKey("pk"), itemId,
-                    new DistributedTransactionRequestOptions { IfMatchEtag = etag }));
+                    new DistributedTransactionItemRequestOptions { IfMatchEtag = etag }));
 
             using JsonDocument doc = JsonDocument.Parse(capturedJson);
             JsonElement op = doc.RootElement.GetProperty(DistributedTransactionSerializer.Operations)[0];
@@ -395,7 +395,7 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             string capturedJson = await this.CaptureCommitBodyAsync(tx =>
                 tx.ReplaceItem(BuildMockContainer(), new PartitionKey("pk"), itemId, new TestItem(itemId),
-                    new DistributedTransactionRequestOptions { IfMatchEtag = etag }));
+                    new DistributedTransactionItemRequestOptions { IfMatchEtag = etag }));
 
             using JsonDocument doc = JsonDocument.Parse(capturedJson);
             JsonElement op = doc.RootElement.GetProperty(DistributedTransactionSerializer.Operations)[0];
@@ -416,7 +416,7 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             string capturedJson = await this.CaptureCommitBodyAsync(tx =>
                 tx.DeleteItem(BuildMockContainer(), new PartitionKey("pk"), itemId,
-                    new DistributedTransactionRequestOptions { IfMatchEtag = etag }));
+                    new DistributedTransactionItemRequestOptions { IfMatchEtag = etag }));
 
             using JsonDocument doc = JsonDocument.Parse(capturedJson);
             JsonElement op = doc.RootElement.GetProperty(DistributedTransactionSerializer.Operations)[0];
@@ -555,7 +555,7 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             string capturedJson = await this.CaptureReadCommitBodyAsync(tx =>
                 tx.ReadItem(BuildMockContainer(), new PartitionKey("pk"), "read-both-etags",
-                    new DistributedTransactionRequestOptions
+                    new DistributedTransactionItemRequestOptions
                     {
                         IfMatchEtag = ifMatch,
                         IfNoneMatchEtag = ifNoneMatch
@@ -582,7 +582,7 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             string capturedJson = await this.CaptureCommitBodyAsync(tx =>
                 tx.ReplaceItem(BuildMockContainer(), new PartitionKey("pk"), itemId, new TestItem(itemId),
-                    new DistributedTransactionRequestOptions { IfNoneMatchEtag = etag }));
+                    new DistributedTransactionItemRequestOptions { IfNoneMatchEtag = etag }));
 
             using JsonDocument doc = JsonDocument.Parse(capturedJson);
             JsonElement op = doc.RootElement.GetProperty(DistributedTransactionSerializer.Operations)[0];
