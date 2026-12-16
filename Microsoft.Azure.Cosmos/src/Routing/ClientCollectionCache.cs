@@ -36,9 +36,8 @@ namespace Microsoft.Azure.Cosmos.Routing
             IRetryPolicyFactory retryPolicy,
             TelemetryToServiceHelper telemetryToServiceHelper,
             bool enableAsyncCacheExceptionNoSharing = true,
-            MetadataHedgingStrategy metadataHedgingStrategy = null,
-            ISecondaryIndexMetadataInvalidationTarget secondaryIndexMetadataInvalidationTarget = null)
-            : base(enableAsyncCacheExceptionNoSharing, secondaryIndexMetadataInvalidationTarget)
+            MetadataHedgingStrategy metadataHedgingStrategy = null)
+            : base(enableAsyncCacheExceptionNoSharing)
         {
             this.storeModel = storeModel ?? throw new ArgumentNullException("storeModel");
             this.tokenProvider = tokenProvider;
@@ -105,8 +104,6 @@ namespace Microsoft.Azure.Cosmos.Routing
                             clientSideRequestStatistics,
                             cancellationToken))?.ResourceId;
 
-                        this.InvalidateSecondaryIndexMetadata(oldRid);
-
                         ContainerProperties propertiesAfterRefresh = await base.ResolveByNameAsync(
                             apiVersion,
                             resourceAddress,
@@ -160,16 +157,7 @@ namespace Microsoft.Azure.Cosmos.Routing
             DocumentServiceRequest request,
             Func<Task<ContainerProperties>> resolveContainerProvider)
         {
-            if (request == null)
-            {
-                throw new ArgumentNullException(nameof(request));
-            }
-
-            string previouslyResolvedCollectionRid = request.RequestContext?.ResolvedCollectionRid;
-            if (request.ForceNameCacheRefresh)
-            {
-                this.InvalidateSecondaryIndexMetadata(previouslyResolvedCollectionRid);
-            }
+            string previouslyResolvedCollectionRid = request?.RequestContext?.ResolvedCollectionRid;
 
             try
             {
@@ -193,7 +181,7 @@ namespace Microsoft.Azure.Cosmos.Routing
                 //   resource that doesn't exist (not an "owner" resource issue).
                 if (ex.StatusCode == System.Net.HttpStatusCode.NotFound && 
                     ex.GetSubStatus() == SubStatusCodes.Unknown &&
-                    request.ResourceType != ResourceType.Collection)
+                    request?.ResourceType != ResourceType.Collection)
                 {
                     ex.Headers[WFConstants.BackendHeaders.SubStatus] = ((uint)SubStatusCodes.OwnerResourceNotFound).ToString(System.Globalization.CultureInfo.InvariantCulture);
                 }

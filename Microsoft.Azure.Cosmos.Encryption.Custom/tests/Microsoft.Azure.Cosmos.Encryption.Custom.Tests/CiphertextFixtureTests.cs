@@ -79,7 +79,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 this.dek = dek;
             }
 
-            public override Task<DataEncryptionKey> GetEncryptionKeyAsync(string dataEncryptionKeyId, string encryptionAlgorithm, CancellationToken cancellationToken = default)
+            public Task<DataEncryptionKey> GetEncryptionKeyAsync(string dataEncryptionKeyId, string encryptionAlgorithm, CancellationToken cancellationToken = default)
             {
                 Assert.AreEqual(FixtureDekId, dataEncryptionKeyId);
                 return Task.FromResult(this.dek);
@@ -103,11 +103,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             public PublicFixedKeyEncryptor(DataEncryptionKey dek)
             {
                 this.dek = dek;
-            }
-
-            public override Task<DataEncryptionKey> GetEncryptionKeyAsync(string dataEncryptionKeyId, string encryptionAlgorithm, CancellationToken cancellationToken = default)
-            {
-                throw new NotSupportedException("Direct key access is not supported.");
             }
 
             public override Task<byte[]> EncryptAsync(byte[] plainText, string dataEncryptionKeyId, string encryptionAlgorithm, CancellationToken cancellationToken = default)

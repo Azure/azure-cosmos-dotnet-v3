@@ -95,7 +95,6 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 discoveryClient.DocumentClient);
             IEnumerable<ISecondaryIndexMetadata> metadata = await provider.GetSecondaryIndexMetadataAsync(
                 sourceReadResponse.Resource,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
 

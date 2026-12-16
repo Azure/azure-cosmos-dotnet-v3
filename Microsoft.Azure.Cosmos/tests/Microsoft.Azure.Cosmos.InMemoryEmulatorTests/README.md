@@ -13,7 +13,7 @@ source_dir=/absolute/path/cosmos-emulator-source
 target_dir=/absolute/path/cosmos-emulator-target
 git init "$source_dir"
 git -C "$source_dir" fetch --depth=1 https://github.com/Azure/azure-sdk-for-rust.git \
-  13b9707cf9a73d274c6e2309321d4b0e92b52375
+  1dbbc6d1ea3cbddb9cfaeea3fc2d97f28ba1fcf6
 git -C "$source_dir" checkout --detach FETCH_HEAD
 rustup toolchain install 1.95.0 --profile minimal
 ```
@@ -33,7 +33,7 @@ cp "$source_dir/eng/templates/config.toml.template" "$CARGO_HOME/config.toml"
 cargo +1.95.0 build --locked --release -p azure_data_cosmos_emulator \
   --manifest-path "$source_dir/Cargo.toml" --target-dir "$target_dir"
 export COSMOS_IN_MEMORY_EMULATOR_PATH="$target_dir/release/azure_data_cosmos_emulator"
-export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=13b9707cf9a73d274c6e2309321d4b0e92b52375
+export COSMOS_IN_MEMORY_EMULATOR_SOURCE_REVISION=1dbbc6d1ea3cbddb9cfaeea3fc2d97f28ba1fcf6
 ```
 
 ## Run from the .NET repository root
@@ -55,6 +55,11 @@ The runner selects the shared backend for its child processes and checks
 extra, duplicate, skipped or failed cases fail the run. Keep the executable
 manifest and assertions authoritative; do not weaken them to accommodate the host.
 Results directories contain the assignments, discovery, TRX and verified summary.
+
+The pinned host must recognize feature-qualified binary negotiation tokens such as
+`CosmosBinary+Base64Strings+NumberArrays+UInt64`. The shared numeric wire tests
+require actual binary responses for their binary cases; accepting text responses
+or removing those cases would hide a negotiation regression.
 
 For host-project-only debugging:
 

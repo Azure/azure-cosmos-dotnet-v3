@@ -562,7 +562,7 @@ namespace Microsoft.Azure.Cosmos.Client.Tests
         }
 
         [TestMethod]
-        public async Task ClientRetryPolicy_NoRetry_SingleMaster_Read_NoPreferredLocationsAsync()
+        public async Task ClientRetryPolicy_Retry_SingleMaster_Read_NoPreferredLocationsAsync()
         {
             await this.ValidateConnectTimeoutTriggersClientRetryPolicyAsync(isReadRequest: true, useMultipleWriteLocations: false, usesPreferredLocations: false, shouldHaveRetried: true);
         }
@@ -574,15 +574,84 @@ namespace Microsoft.Azure.Cosmos.Client.Tests
         }
 
         [TestMethod]
-        public async Task ClientRetryPolicy_NoRetry_MultiMaster_Read_NoPreferredLocationsAsync()
+        public async Task ClientRetryPolicy_Retry_MultiMaster_Read_NoPreferredLocationsAsync()
         {
-            await this.ValidateConnectTimeoutTriggersClientRetryPolicyAsync(isReadRequest: true, useMultipleWriteLocations: true, usesPreferredLocations: false, true);
+            await this.ValidateConnectTimeoutTriggersClientRetryPolicyAsync(isReadRequest: true, useMultipleWriteLocations: true, usesPreferredLocations: false, shouldHaveRetried: true);
         }
 
         [TestMethod]
-        public async Task ClientRetryPolicy_NoRetry_MultiMaster_Write_NoPreferredLocationsAsync()
+        public async Task ClientRetryPolicy_Retry_MultiMaster_Write_NoPreferredLocationsAsync()
         {
-            await this.ValidateConnectTimeoutTriggersClientRetryPolicyAsync(isReadRequest: false, useMultipleWriteLocations: true, usesPreferredLocations: false, true);
+            await this.ValidateConnectTimeoutTriggersClientRetryPolicyAsync(isReadRequest: false, useMultipleWriteLocations: true, usesPreferredLocations: false, shouldHaveRetried: true);
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task HttpRequestException_DelayScheduleAndRetryCap(bool isReadRequest)
+        {
+            using GlobalEndpointManager endpointManager = this.Initialize(
+                useMultipleWriteLocations: false,
+                enableEndpointDiscovery: true,
+                isPreferredLocationsListEmpty: false);
+            using DocumentServiceRequest request = this.CreateRequest(isReadRequest, isMasterResourceType: false);
+            ClientRetryPolicy policy = new(
+                endpointManager,
+                this.partitionKeyRangeLocationCache,
+                new RetryOptions(),
+                enableEndpointDiscovery: true,
+                isThinClientEnabled: false);
+
+            for (int attempt = 0; attempt < 121; attempt++)
+            {
+                policy.OnBeforeSendRequest(request);
+                ShouldRetryResult result = await policy.ShouldRetryAsync(new HttpRequestException("Unreachable gateway"), CancellationToken.None);
+                Assert.IsTrue(result.ShouldRetry, $"Retry {attempt + 1} must be permitted.");
+                Assert.AreEqual(
+                    !isReadRequest && attempt == 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(1),
+                    result.BackoffTime,
+                    $"Incorrect delay for retry {attempt + 1}.");
+            }
+
+            policy.OnBeforeSendRequest(request);
+            Assert.IsFalse((await policy.ShouldRetryAsync(new HttpRequestException("Unreachable gateway"), CancellationToken.None)).ShouldRetry);
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task ResponseMessage_429_3092_RoutesMultiMasterWriteOnly(bool isMultiMasterAccount)
+        {
+            using GlobalEndpointManager endpointManager = this.Initialize(
+                useMultipleWriteLocations: isMultiMasterAccount,
+                enableEndpointDiscovery: true,
+                isPreferredLocationsListEmpty: false,
+                enforceSingleMasterSingleWriteLocation: true);
+            using DocumentServiceRequest request = this.CreateRequest(isReadRequest: false, isMasterResourceType: false);
+            Mock<GlobalPartitionEndpointManager> partitionManager = new();
+            partitionManager.Setup(m => m.TryMarkEndpointUnavailableForPartitionKeyRange(request)).Returns(true);
+            ClientRetryPolicy policy = new(
+                endpointManager,
+                partitionManager.Object,
+                new RetryOptions(),
+                enableEndpointDiscovery: true,
+                isThinClientEnabled: false);
+            policy.OnBeforeSendRequest(request);
+            Assert.AreEqual(Location1Endpoint, request.RequestContext.LocationEndpointToRoute);
+
+            using ResponseMessage response = new(HttpStatusCode.TooManyRequests);
+            response.Headers.SubStatusCode = SubStatusCodes.SystemResourceUnavailable;
+            response.Headers.Set(HttpConstants.HttpHeaders.RetryAfterInMilliseconds, "250");
+            ShouldRetryResult result = await policy.ShouldRetryAsync(response, CancellationToken.None);
+            Assert.IsTrue(result.ShouldRetry);
+            Assert.AreEqual(isMultiMasterAccount ? TimeSpan.Zero : TimeSpan.FromMilliseconds(250), result.BackoffTime);
+            policy.OnBeforeSendRequest(request);
+            Assert.AreEqual(
+                isMultiMasterAccount ? Location2Endpoint : Location1Endpoint,
+                request.RequestContext.LocationEndpointToRoute);
+            partitionManager.Verify(
+                m => m.TryMarkEndpointUnavailableForPartitionKeyRange(request),
+                isMultiMasterAccount ? Times.Once() : Times.Never());
         }
 
         /// <summary>

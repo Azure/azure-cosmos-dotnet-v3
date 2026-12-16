@@ -14,6 +14,9 @@ pr:
     - 'docs/**/*'
     - 'Microsoft.Azure.Cosmos/contracts/**/*'
 
+pool:
+  name: OneES-Linux
+
 variables:
   DebugArguments: ' --filter "TestCategory!=Flaky & TestCategory!=Quarantine & TestCategory!=Functional & TestCategory!=Ignore" --verbosity normal '
   ReleaseArguments: ' --filter "TestCategory!=Quarantine & TestCategory!=Ignore" --verbosity normal '
@@ -21,11 +24,32 @@ variables:
 
 
 jobs:
+- template: templates/build-query-routing.yml
+  parameters:
+    Mode: emulator
+    BuildConfiguration: Release
+
+- template: templates/build-query-routing.yml
+  parameters:
+    Mode: live
+    BuildConfiguration: Release
+    V1EpkOffConnectionString: $(AZURE_COSMOS_QUERY_ROUTING_V1_EPK_OFF_CONNECTION_STRING)
+    V1EpkOnConnectionString: $(AZURE_COSMOS_QUERY_ROUTING_V1_EPK_ON_CONNECTION_STRING)
+    V2EpkOffConnectionString: $(AZURE_COSMOS_QUERY_ROUTING_V2_EPK_OFF_CONNECTION_STRING)
+    V2EpkOnConnectionString: $(AZURE_COSMOS_QUERY_ROUTING_V2_EPK_ON_CONNECTION_STRING)
+
 - template: templates/build-inmemory-emulator.yml
 
 - template:  templates/build-linux-queryplaninterop.yml
   parameters:
     BuildConfiguration: Release
+    LiveConnectionString: $(COSMOSDB_MULTI_REGION)
+    LiveConnectionStringName: COSMOSDB_MULTI_REGION
+
+- template: templates/build-windows-arm64-queryplaninterop.yml
+  parameters:
+    BuildConfiguration: Release
+    PoolName: OneES-Windows-ARM64 # Must supply native Windows ARM64 agents; there is no x64 fallback.
     LiveConnectionString: $(COSMOSDB_MULTI_REGION)
     LiveConnectionStringName: COSMOSDB_MULTI_REGION
 

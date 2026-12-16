@@ -503,6 +503,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
         private static async Task<Stream> DecryptJsonArrayNewtonsoftAsync(Stream content, Encryptor encryptor, CancellationToken cancellationToken)
         {
+            using IDisposable selectionScope = CosmosDiagnosticsContext.Create(null).CreateScope(
+                CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + nameof(JsonProcessor.Newtonsoft));
             JObject contentJObj = BaseSerializer.FromStream<JObject>(content);
 
             if (contentJObj.SelectToken(Constants.DocumentsResourcePropertyName) is not JArray documents)

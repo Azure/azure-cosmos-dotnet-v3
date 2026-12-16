@@ -54,17 +54,13 @@ namespace Microsoft.Azure.Cosmos.Common
         /// for a collection, but this handles the situation if customer is using multiple API versions from different applications
         /// </summary>
         protected readonly InternalCache[] cacheByApiList;
-        private readonly ISecondaryIndexMetadataInvalidationTarget secondaryIndexMetadataInvalidationTarget;
 
         protected CollectionCache(
-            bool enableAsyncCacheExceptionNoSharing = true,
-            ISecondaryIndexMetadataInvalidationTarget secondaryIndexMetadataInvalidationTarget = null)
+            bool enableAsyncCacheExceptionNoSharing = true)
         {
             this.cacheByApiList = new InternalCache[2];
             this.cacheByApiList[0] = new InternalCache(enableAsyncCacheExceptionNoSharing); // for API version < 2018-12-31
             this.cacheByApiList[1] = new InternalCache(enableAsyncCacheExceptionNoSharing); // for API version >= 2018-12-31
-            this.secondaryIndexMetadataInvalidationTarget = secondaryIndexMetadataInvalidationTarget
-                ?? NoOpSecondaryIndexMetadataInvalidationTarget.Instance;
         }
 
         /// <summary>
@@ -209,14 +205,6 @@ namespace Microsoft.Azure.Cosmos.Common
                 string resourceFullName = PathsHelper.GetCollectionPath(resourceAddress);
 
                 cache.collectionInfoByName.TryRemoveIfCompleted(resourceFullName);
-            }
-        }
-
-        internal void InvalidateSecondaryIndexMetadata(string sourceCollectionRid)
-        {
-            if (sourceCollectionRid != null)
-            {
-                this.secondaryIndexMetadataInvalidationTarget.Invalidate(sourceCollectionRid);
             }
         }
 

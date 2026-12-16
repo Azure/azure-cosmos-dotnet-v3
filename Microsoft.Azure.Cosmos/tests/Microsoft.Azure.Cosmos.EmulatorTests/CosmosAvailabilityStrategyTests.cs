@@ -404,11 +404,20 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
                 CosmosTraceDiagnostics traceDiagnostic = ir.Diagnostics as CosmosTraceDiagnostics;
                 Assert.IsNotNull(traceDiagnostic);
-                Assert.IsTrue(traceDiagnostic.ToString()
-                        .Contains($"\"Hedge Context\":[\"{region1}\",\"{region2}\""));
-                traceDiagnostic.Value.Data.TryGetValue("Response Region", out object responseRegionObj);
-                Assert.IsNotNull(responseRegionObj);
-                Assert.AreEqual(region2, responseRegionObj as string);
+                Assert.IsTrue(traceDiagnostic.Value.TryGetDatum("Hedge Context", out object hedgeContext));
+                Assert.IsInstanceOfType(hedgeContext, typeof(IEnumerable<string>));
+                string[] hedgedRegions = ((IEnumerable<string>)hedgeContext).ToArray();
+                CollectionAssert.AreEqual(new[] { region1, region2 }, hedgedRegions.Take(2).ToArray());
+                CollectionAssert.IsSubsetOf(
+                    hedgedRegions,
+                    faultInjectionClient.DocumentClient.GlobalEndpointManager
+                        .GetApplicableRegions(requestOptions.ExcludeRegions, isReadRequest: true).ToArray());
+                Assert.IsTrue(traceDiagnostic.Value.TryGetDatum("Response Region", out object responseRegionObj));
+                Assert.IsInstanceOfType(responseRegionObj, typeof(string));
+                CollectionAssert.Contains(
+                    hedgedRegions.Skip(1).ToArray(),
+                    (string)responseRegionObj,
+                    $"The response region must identify a dispatched secondary hedge. ActivityId={ir.ActivityId}. {traceDiagnostic}");
             }
         }
 

@@ -13,6 +13,9 @@ namespace Microsoft.Azure.Cosmos.Tests
     using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
+    using Microsoft.Azure.Cosmos.Query.Core;
+    using Microsoft.Azure.Cosmos.Query.Core.QueryClient;
+    using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Moq;
@@ -20,6 +23,59 @@ namespace Microsoft.Azure.Cosmos.Tests
     [TestClass]
     public class GlobalPartitionEndpointManagerTests
     {
+        [DataTestMethod]
+        [DataRow(true, false, DisplayName = "PPAF: gateway plan without a partition key")]
+        [DataRow(true, true, DisplayName = "PPAF: gateway plan with a partition key")]
+        [DataRow(false, false, DisplayName = "PPCB only: gateway plan without a partition key")]
+        [DataRow(false, true, DisplayName = "PPCB only: gateway plan with a partition key")]
+        public async Task GatewayQueryPlanSkipsPartitionRoutingAsync(bool enablePpaf, bool hasPartitionKey)
+        {
+            SetupAccountAndCacheOperations(
+                shouldEnablePPAF: enablePpaf, out _, out string endpoint, out _, out string databaseName,
+                out string containerName, out _, out Mock<IHttpHandler> http, out _, out _);
+            Cosmos.PartitionKey? partitionKey = hasPartitionKey ? new Cosmos.PartitionKey("pk") : null;
+            string expectedPartitionKeyHeader = partitionKey?.ToJsonString();
+            string actualPartitionKeyHeader = null;
+            http.Setup(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Post &&
+                    r.Headers.Contains(HttpConstants.HttpHeaders.IsQueryPlanRequest)), It.IsAny<CancellationToken>()))
+                .Callback<HttpRequestMessage, CancellationToken>((request, _) => actualPartitionKeyHeader =
+                    request.Headers.TryGetValues(HttpConstants.HttpHeaders.PartitionKey, out IEnumerable<string> values) ? values.Single() : null)
+                .Returns(() => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"queryInfo\":{},\"queryRanges\":[]}")
+                }));
+
+            using CosmosClient client = new CosmosClient(endpoint, MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey, new CosmosClientOptions
+            {
+                ApplicationRegion = Regions.EastUS,
+                EnablePartitionLevelCircuitBreaker = true,
+                HttpClientFactory = () => new HttpClient(new HttpHandlerHelper(http.Object)),
+                AvailabilityStrategy = AvailabilityStrategy.DisabledStrategy()
+            });
+            ContainerInternal container = (ContainerInternal)client.GetContainer(databaseName, containerName);
+            CosmosQueryClientCore queryClient = new CosmosQueryClientCore(client.ClientContext, container);
+
+            // Warm the same name cache that query pipeline creation consults before asking for a plan.
+            await queryClient.GetCachedContainerQueryPropertiesAsync(container.LinkUri, null, NoOpTrace.Singleton, CancellationToken.None);
+            Assert.AreEqual(enablePpaf, client.DocumentClient.PartitionKeyRangeLocation.IsPartitionLevelAutomaticFailoverEnabled());
+            Assert.IsTrue(client.DocumentClient.PartitionKeyRangeLocation.IsPartitionLevelCircuitBreakerEnabled());
+
+            await queryClient.ExecuteQueryPlanRequestAsync(container.LinkUri, ResourceType.Document, OperationType.QueryPlan,
+                new SqlQuerySpec("SELECT * FROM c"), partitionKey,
+                "NonValueAggregate", excludeRegions: null, Guid.NewGuid(), NoOpTrace.Singleton, CancellationToken.None);
+
+            http.Verify(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Post &&
+                r.Headers.Contains(HttpConstants.HttpHeaders.IsQueryPlanRequest)), It.IsAny<CancellationToken>()), Times.Once);
+            Assert.AreEqual(expectedPartitionKeyHeader, actualPartitionKeyHeader, "The gateway plan must preserve the caller's partition key.");
+            string containerPath = $"/dbs/{databaseName}/colls/{containerName}";
+            http.Verify(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Get &&
+                r.RequestUri.AbsolutePath == containerPath), It.IsAny<CancellationToken>()), Times.Once,
+                "Only the initial cache warm-up should read the container.");
+            http.Verify(h => h.SendAsync(It.Is<HttpRequestMessage>(r => r.Method == HttpMethod.Get &&
+                r.RequestUri.AbsolutePath.EndsWith("/pkranges")), It.IsAny<CancellationToken>()), Times.Never(),
+                "A gateway plan must not fetch partition ranges for failover routing.");
+        }
+
         [TestMethod]
         [Timeout(10000)]
         public async Task TestWriteForbiddenScenarioAsync()
