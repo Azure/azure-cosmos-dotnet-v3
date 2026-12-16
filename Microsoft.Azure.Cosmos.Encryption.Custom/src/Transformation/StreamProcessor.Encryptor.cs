@@ -25,6 +25,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             CancellationToken cancellationToken)
         {
             List<string> pathsEncrypted = new (encryptionOptions.PathsToEncrypt is ICollection<string> c ? c.Count : 0);
+            int encryptionFormatVersion = EncryptedValueGuard.GetWriteFormatVersion(encryptionOptions);
+            bool authenticateTypeMarker = EncryptedValueGuard.UsesAuthenticatedTypeMarker(encryptionFormatVersion);
 
             using ArrayPoolManager arrayPoolManager = new ();
 
@@ -125,7 +127,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             }
 
             EncryptionProperties encryptionProperties = new (
-                encryptionFormatVersion: EncryptionFormatVersion.Mde,
+                encryptionFormatVersion: encryptionFormatVersion,
                 encryptionOptions.EncryptionAlgorithm,
                 encryptionOptions.DataEncryptionKeyId,
                 encryptedData: null,
@@ -388,6 +390,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                 TypeMarker typeMarker,
                 out MdeCryptoResult result)
             {
+                if (authenticateTypeMarker)
+                {
+                    (payload, payloadSize) = EncryptedValueGuard.PrependTypeMarker(typeMarker, payload, payloadSize, arrayPoolManager);
+                }
+
                 return cryptoOperationAdapter.TryEncrypt(
                     typeMarker,
                     payload,

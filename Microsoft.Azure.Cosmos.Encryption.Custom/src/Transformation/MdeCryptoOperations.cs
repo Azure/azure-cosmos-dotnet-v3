@@ -20,6 +20,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 
         internal static byte[] UnwrapCipherText(byte[] cipherTextWithTypeMarker, int length)
         {
+            if (length < 2)
+            {
+                throw new InvalidOperationException($"Invalid cipher text length: {length}.");
+            }
+
             byte[] result = new byte[length - 1];
             Buffer.BlockCopy(cipherTextWithTypeMarker, 1, result, 0, result.Length);
             return result;

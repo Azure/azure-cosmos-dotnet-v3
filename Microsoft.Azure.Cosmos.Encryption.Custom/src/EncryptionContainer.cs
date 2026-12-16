@@ -22,6 +22,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
         public Encryptor Encryptor { get; }
 
+        internal EncryptionIntegrityPolicy IntegrityPolicy { get; }
+
         public CosmosResponseFactory ResponseFactory { get; }
 
         /// <summary>
@@ -35,8 +37,20 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         {
             this.container = container ?? throw new ArgumentNullException(nameof(container));
             this.Encryptor = encryptor ?? throw new ArgumentNullException(nameof(encryptor));
+            this.IntegrityPolicy = EncryptionIntegrityPolicy.Default;
             this.ResponseFactory = this.Database.Client.ResponseFactory;
             this.CosmosSerializer = this.Database.Client.ClientOptions.Serializer;
+        }
+
+        private EncryptionContainer(
+            Container container,
+            Encryptor encryptor,
+            EncryptionIntegrityPolicy integrityPolicy,
+            JsonProcessor defaultJsonProcessor)
+            : this(container, encryptor)
+        {
+            this.IntegrityPolicy = integrityPolicy ?? throw new ArgumentNullException(nameof(integrityPolicy));
+            this.DefaultJsonProcessor = defaultJsonProcessor;
         }
 
         public override string Id => this.container.Id;
@@ -156,7 +170,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 this.Encryptor,
                 encryptionItemRequestOptions,
                 diagnosticsContext,
-                cancellationToken);
+                cancellationToken,
+                this.IntegrityPolicy);
 
             ResponseMessage responseMessage = await this.container.CreateItemStreamAsync(
                 streamPayload,
@@ -171,7 +186,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     this.Encryptor,
                     diagnosticsContext,
                     requestOptions,
-                    cancellationToken);
+                    cancellationToken,
+                    this.IntegrityPolicy);
             }
 
             return responseMessage;
@@ -227,7 +243,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     DecryptableItemCore decryptableItem = new (
                         EncryptionProcessor.BaseSerializer.FromStream<JObject>(responseMessage.Content),
                         this.Encryptor,
-                        this.CosmosSerializer);
+                        this.CosmosSerializer,
+                        this.IntegrityPolicy);
 
                     return new EncryptionItemResponse<T>(
                         responseMessage,
@@ -286,7 +303,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     this.Encryptor,
                     diagnosticsContext,
                     requestOptions,
-                    cancellationToken);
+                    cancellationToken,
+                    this.IntegrityPolicy);
             }
 
             return responseMessage;
@@ -411,7 +429,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 this.Encryptor,
                 encryptionItemRequestOptions,
                 diagnosticsContext,
-                cancellationToken);
+                cancellationToken,
+                this.IntegrityPolicy);
 
             ResponseMessage responseMessage = await this.container.ReplaceItemStreamAsync(
                 streamPayload,
@@ -427,7 +446,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     this.Encryptor,
                     diagnosticsContext,
                     requestOptions,
-                    cancellationToken);
+                    cancellationToken,
+                    this.IntegrityPolicy);
             }
 
             return responseMessage;
@@ -542,7 +562,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 this.Encryptor,
                 encryptionItemRequestOptions,
                 diagnosticsContext,
-                cancellationToken);
+                cancellationToken,
+                this.IntegrityPolicy);
 
             ResponseMessage responseMessage = await this.container.UpsertItemStreamAsync(
                 streamPayload,
@@ -557,7 +578,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     this.Encryptor,
                     diagnosticsContext,
                     requestOptions,
-                    cancellationToken);
+                    cancellationToken,
+                    this.IntegrityPolicy);
             }
 
             return responseMessage;
@@ -569,7 +591,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             return new EncryptionTransactionalBatch(
                 this.container.CreateTransactionalBatch(partitionKey),
                 this.Encryptor,
-                this.CosmosSerializer);
+                this.CosmosSerializer,
+                this.IntegrityPolicy);
         }
 
         public override Task<ContainerResponse> DeleteContainerAsync(
@@ -627,7 +650,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 this.ResponseFactory,
                 this.Encryptor,
                 this.CosmosSerializer,
-                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor));
+                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
+                this.IntegrityPolicy);
         }
 
         public override FeedIterator<T> GetItemQueryIterator<T>(
@@ -643,7 +667,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 this.ResponseFactory,
                 this.Encryptor,
                 this.CosmosSerializer,
-                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor));
+                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
+                this.IntegrityPolicy);
         }
 
         public override Task<ContainerResponse> ReadContainerAsync(
@@ -723,7 +748,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     continuationToken,
                     requestOptions),
                 this.Encryptor,
-                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor));
+                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
+                this.IntegrityPolicy);
         }
 
         public override FeedIterator GetItemQueryStreamIterator(
@@ -737,7 +763,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     continuationToken,
                     requestOptions),
                 this.Encryptor,
-                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor));
+                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
+                this.IntegrityPolicy);
         }
 
         public override Task<ThroughputResponse> ReplaceThroughputAsync(
@@ -770,7 +797,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     continuationToken,
                     requestOptions),
                 this.Encryptor,
-                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor));
+                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
+                this.IntegrityPolicy);
         }
 
         public override FeedIterator<T> GetItemQueryIterator<T>(
@@ -788,7 +816,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 this.ResponseFactory,
                 this.Encryptor,
                 this.CosmosSerializer,
-                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor));
+                requestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
+                this.IntegrityPolicy);
         }
 
         public override ChangeFeedEstimator GetChangeFeedEstimator(
@@ -809,7 +838,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     changeFeedMode,
                     changeFeedRequestOptions),
                 this.Encryptor,
-                changeFeedRequestOptions.GetJsonProcessor(this.DefaultJsonProcessor));
+                changeFeedRequestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
+                this.IntegrityPolicy);
         }
 
         public override FeedIterator<T> GetChangeFeedIterator<T>(
@@ -825,7 +855,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 this.ResponseFactory,
                 this.Encryptor,
                 this.CosmosSerializer,
-                changeFeedRequestOptions.GetJsonProcessor(this.DefaultJsonProcessor));
+                changeFeedRequestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
+                this.IntegrityPolicy);
         }
 
         public override Task<ItemResponse<T>> PatchItemAsync<T>(
@@ -923,7 +954,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                         changes,
                         this.Encryptor,
                         this.DefaultJsonProcessor,
-                        cancellationToken);
+                        cancellationToken,
+                        this.IntegrityPolicy);
 
                     // Call the original passed in delegate
                     await onChangesDelegate(context, decryptedChanges, cancellationToken);
@@ -946,7 +978,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                         changes,
                         this.Encryptor,
                         this.DefaultJsonProcessor,
-                        cancellationToken);
+                        cancellationToken,
+                        this.IntegrityPolicy);
 
                     // Call the original passed in delegate
                     await onChangesDelegate(context, decryptedChanges, tryCheckpointAsync, cancellationToken);
@@ -1015,6 +1048,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         }
 #endif
 
+        /// <summary>
+        /// Returns a new container over the same resources that applies <paramref name="integrityPolicy"/>.
+        /// </summary>
+        internal EncryptionContainer WithIntegrityPolicy(EncryptionIntegrityPolicy integrityPolicy)
+        {
+            return new EncryptionContainer(this.container, this.Encryptor, integrityPolicy, this.DefaultJsonProcessor);
+        }
+
 #if NET8_0_OR_GREATER
         /// <summary>
         /// Sets <c>JsonProcessor.Stream</c> as the default for subsequent encryption operations on this container.
@@ -1066,7 +1107,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 responseMessage.Content,
                 this.Encryptor,
                 readManyRequestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
-                cancellationToken);
+                cancellationToken,
+                this.IntegrityPolicy);
 
             return new DecryptedResponseMessage(responseMessage, decryptedContent);
         }
@@ -1085,6 +1127,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
             if (responseMessage.Content != null)
             {
+                encryptableItem.IntegrityPolicy = this.IntegrityPolicy;
                 encryptableItem.SetDecryptableItem(
                     EncryptionProcessor.BaseSerializer.FromStream<JObject>(responseMessage.Content),
                     this.Encryptor,
@@ -1104,7 +1147,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     DecryptableItemCore item = new (
                         value,
                         this.Encryptor,
-                        this.CosmosSerializer);
+                        this.CosmosSerializer,
+                        this.IntegrityPolicy);
 
                     decryptItems.Add((T)(object)item);
                 }
@@ -1120,7 +1164,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                             document,
                             this.Encryptor,
                             diagnosticsContext,
-                            cancellationToken);
+                            cancellationToken,
+                            this.IntegrityPolicy);
 
                         decryptItems.Add(decryptedDocument.ToObject<T>());
                     }

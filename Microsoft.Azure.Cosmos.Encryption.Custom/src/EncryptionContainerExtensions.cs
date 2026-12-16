@@ -5,6 +5,7 @@
 namespace Microsoft.Azure.Cosmos.Encryption.Custom
 {
     using System;
+    using System.Collections.Generic;
     using System.Linq;
     using Microsoft.Azure.Cosmos.Linq;
 
@@ -26,6 +27,61 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             return new EncryptionContainer(
                 container,
                 encryptor);
+        }
+
+        /// <summary>
+        /// Returns a container that rejects documents whose encrypted values were not written with
+        /// <see cref="EncryptionOptions.UseAuthenticatedTypeMarkers"/>, and that always writes with them.
+        /// </summary>
+        /// <param name="container">A container returned by <see cref="WithEncryptor(Container, Encryptor)"/>.</param>
+        /// <returns>A new container instance; <paramref name="container"/> itself is not modified.</returns>
+        /// <exception cref="ArgumentException">Thrown if <paramref name="container"/> was not returned by <see cref="WithEncryptor(Container, Encryptor)"/>.</exception>
+        /// <remarks>
+        /// <para>
+        /// Reads through the returned container fail for documents in encryption format 3 or written with a legacy
+        /// encryption algorithm. Enable it only after every document has been rewritten with authenticated type markers.
+        /// Every reader must use it: readers that do not can be given a format 4 document relabelled as format 3.
+        /// </para>
+        /// <para>
+        /// This setting validates values that a document lists as encrypted. It does not detect a property whose
+        /// encryption metadata was removed and replaced by a plaintext value; use
+        /// <see cref="RequireAuthenticatedTypeMarkers(Container, IEnumerable{string})"/> or check
+        /// <see cref="DecryptionInfo.PathsDecrypted"/> on the returned <see cref="DecryptionContext"/> for that.
+        /// </para>
+        /// </remarks>
+        public static Container RequireAuthenticatedTypeMarkers(this Container container)
+        {
+            return GetEncryptionContainer(container).WithIntegrityPolicy(EncryptionIntegrityPolicy.AuthenticatedTypeMarkersRequired);
+        }
+
+        /// <summary>
+        /// Returns a container that behaves like <see cref="RequireAuthenticatedTypeMarkers(Container)"/> and also rejects
+        /// documents in which a non-null value at any of <paramref name="requiredEncryptedPaths"/> is not listed as encrypted.
+        /// </summary>
+        /// <param name="container">A container returned by <see cref="WithEncryptor(Container, Encryptor)"/>.</param>
+        /// <param name="requiredEncryptedPaths">Top-level paths, for example <c>/ssn</c>, that must always be encrypted when present.</param>
+        /// <returns>A new container instance; <paramref name="container"/> itself is not modified.</returns>
+        /// <exception cref="ArgumentException">Thrown if <paramref name="container"/> was not returned by <see cref="WithEncryptor(Container, Encryptor)"/>, or a path is not a top-level path other than <c>/id</c>.</exception>
+        /// <remarks>
+        /// A document fails to read when a required property is present with a non-null value and the document has no
+        /// encryption metadata or its metadata does not list that path. Absent or null properties are accepted.
+        /// </remarks>
+        public static Container RequireAuthenticatedTypeMarkers(this Container container, IEnumerable<string> requiredEncryptedPaths)
+        {
+            EncryptionContainer encryptionContainer = GetEncryptionContainer(container);
+            return encryptionContainer.WithIntegrityPolicy(EncryptionIntegrityPolicy.Create(requiredEncryptedPaths));
+        }
+
+        private static EncryptionContainer GetEncryptionContainer(Container container)
+        {
+            if (container is not EncryptionContainer encryptionContainer)
+            {
+                throw new ArgumentException(
+                    $"{nameof(RequireAuthenticatedTypeMarkers)} is only supported with {nameof(EncryptionContainer)}.",
+                    nameof(container));
+            }
+
+            return encryptionContainer;
         }
 
 #if NET8_0_OR_GREATER
@@ -125,7 +181,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 encryptionContainer.ResponseFactory,
                 encryptionContainer.Encryptor,
                 encryptionContainer.CosmosSerializer,
-                encryptionContainer.DefaultJsonProcessor);
+                encryptionContainer.DefaultJsonProcessor,
+                encryptionContainer.IntegrityPolicy);
         }
 
         /// <summary>
@@ -164,7 +221,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             return new EncryptionFeedIterator(
                 query.ToStreamIterator(),
                 encryptionContainer.Encryptor,
-                encryptionContainer.DefaultJsonProcessor);
+                encryptionContainer.DefaultJsonProcessor,
+                encryptionContainer.IntegrityPolicy);
         }
     }
 }

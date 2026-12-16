@@ -46,6 +46,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
         {
             List<string> pathsEncrypted = new ();
             TypeMarker typeMarker;
+            int encryptionFormatVersion = EncryptedValueGuard.GetWriteFormatVersion(encryptionOptions);
+            bool authenticateTypeMarker = EncryptedValueGuard.UsesAuthenticatedTypeMarker(encryptionFormatVersion);
 
             using ArrayPoolManager arrayPoolManager = new ();
 
@@ -83,6 +85,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                     continue;
                 }
 
+                if (authenticateTypeMarker)
+                {
+                    (processedBytes, processedBytesLength) = EncryptedValueGuard.PrependTypeMarker(typeMarker, processedBytes, processedBytesLength, arrayPoolManager);
+                }
+
                 byte[] encryptedBytes = useDataEncryptionKeyDirectly
                     ? this.Encryptor.Encrypt(encryptionKey, typeMarker, processedBytes, processedBytesLength)
                     : await MdeCryptoOperations.EncryptAsync(
@@ -105,7 +112,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             }
 
             EncryptionProperties encryptionProperties = new (
-                encryptionFormatVersion: EncryptionFormatVersion.Mde,
+                encryptionFormatVersion: encryptionFormatVersion,
                 encryptionOptions.EncryptionAlgorithm,
                 encryptionOptions.DataEncryptionKeyId,
                 encryptedData: null,
@@ -121,14 +128,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Encryptor encryptor,
             EncryptionProperties encryptionProperties,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             _ = diagnosticsContext;
 
-            if (encryptionProperties.EncryptionFormatVersion != EncryptionFormatVersion.Mde)
-            {
-                throw new NotSupportedException($"Unknown encryption format version: {encryptionProperties.EncryptionFormatVersion}. Please upgrade your SDK to the latest version.");
-            }
+            integrityPolicy = EncryptionIntegrityPolicy.OrDefault(integrityPolicy);
+            integrityPolicy.ValidateAlgorithm(encryptionProperties.EncryptionAlgorithm);
+            integrityPolicy.ValidateFormatVersion(encryptionProperties.EncryptionFormatVersion);
+            integrityPolicy.ValidateRequiredPaths(document, encryptionProperties.EncryptedPaths);
 
             using ArrayPoolManager arrayPoolManager = new ();
             using ArrayPoolManager<char> charPoolManager = new ();
@@ -158,11 +166,18 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                     continue;
                 }
 
+                if (propertyValue.Type != JTokenType.String && propertyValue.Type != JTokenType.Null)
+                {
+                    throw EncryptedValueGuard.InvalidValue(path, "encrypted value is not a string");
+                }
+
                 byte[] cipherTextWithTypeMarker = propertyValue.ToObject<byte[]>();
                 if (cipherTextWithTypeMarker == null)
                 {
                     continue;
                 }
+
+                TypeMarker typeMarker = EncryptedValueGuard.GetTypeMarker(cipherTextWithTypeMarker, path);
 
                 byte[] bytes;
                 int processedBytes;
@@ -182,9 +197,12 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                     processedBytes = bytes.Length;
                 }
 
+                int offset = EncryptedValueGuard.GetPlainTextOffset(typeMarker, bytes.AsSpan(0, processedBytes), encryptionProperties.EncryptionFormatVersion, path);
+                EncryptedValueGuard.ValidateScalarLength(typeMarker, processedBytes - offset, path);
+
                 this.Serializer.DeserializeAndAddProperty(
-                    (TypeMarker)cipherTextWithTypeMarker[0],
-                    bytes.AsSpan(0, processedBytes),
+                    typeMarker,
+                    bytes.AsSpan(offset, processedBytes - offset),
                     document,
                     propertyName,
                     charPoolManager);

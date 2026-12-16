@@ -59,6 +59,22 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [TestMethod]
+        public void ValidateClientEncryptionPolicyFormatVersionRange()
+        {
+            Cosmos.ClientEncryptionIncludedPath path = new Cosmos.ClientEncryptionIncludedPath
+            {
+                Path = "/secret",
+                ClientEncryptionKeyId = "key",
+                EncryptionType = "Randomized",
+                EncryptionAlgorithm = "AEAD_AES_256_CBC_HMAC_SHA256",
+            };
+
+            Assert.AreEqual(3, new Cosmos.ClientEncryptionPolicy(new[] { path }, policyFormatVersion: 3).PolicyFormatVersion);
+            Assert.ThrowsException<System.ArgumentException>(() => new Cosmos.ClientEncryptionPolicy(new[] { path }, policyFormatVersion: 4));
+            Assert.ThrowsException<System.ArgumentException>(() => new Cosmos.ClientEncryptionPolicy(new[] { path }, policyFormatVersion: 0));
+        }
+
+        [TestMethod]
         public void DefaultIncludesShouldNotBePopulated()
         {
             ContainerProperties containerSettings = new ContainerProperties("TestContainer", "/partitionKey");

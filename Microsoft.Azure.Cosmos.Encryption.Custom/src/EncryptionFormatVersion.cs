@@ -8,5 +8,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
     {
         public const int AeAes = 2;
         public const int Mde = 3;
+
+        // MDE with the type marker also encrypted, so it is covered by the cipher text authentication tag.
+        public const int MdeAuthenticatedTypeMarker = 4;
     }
 }

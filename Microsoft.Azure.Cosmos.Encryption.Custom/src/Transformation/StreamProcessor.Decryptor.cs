@@ -34,7 +34,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Stream stream,
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             ArgumentNullException.ThrowIfNull(stream);
             ArgumentNullException.ThrowIfNull(encryptor);
@@ -59,6 +60,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                 tempOutputStream,
                 objectBuffer,
                 decryptedObjectBuffer,
+                EncryptionIntegrityPolicy.OrDefault(integrityPolicy),
                 cancellationToken).ConfigureAwait(false);
 
             OverwriteStreamInPlace(stream, tempOutputStream);
@@ -71,6 +73,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Stream tempOutputStream,
             RentArrayBufferWriter objectBuffer,
             RentArrayBufferWriter decryptedObjectBuffer,
+            EncryptionIntegrityPolicy integrityPolicy,
             CancellationToken cancellationToken)
         {
             JsonReaderState readerState = new (JsonReaderOptions);
@@ -119,6 +122,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                             decryptedObjectBuffer,
                             tempOutputStream,
                             encryptor,
+                            integrityPolicy,
                             diagnosticsContext,
                             cancellationToken).ConfigureAwait(false);
                     }
@@ -170,6 +174,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             RentArrayBufferWriter decryptedObjectBuffer,
             Stream outputStream,
             Encryptor encryptor,
+            EncryptionIntegrityPolicy integrityPolicy,
             CosmosDiagnosticsContext diagnosticsContext,
             CancellationToken cancellationToken)
         {
@@ -178,6 +183,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             EncryptionProperties encryptionProperties = this.TryExtractEncryptionProperties(objectBytes, length);
             if (encryptionProperties == null)
             {
+                integrityPolicy.ValidateUnencryptedDocument(objectBytes.AsSpan(0, length));
                 WriteBufferedObject(objectBytes, length, objectBuffer, outputStream);
                 return;
             }
@@ -190,6 +196,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                 outputStream,
                 encryptor,
                 encryptionProperties,
+                integrityPolicy,
                 diagnosticsContext,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -202,6 +209,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Stream outputStream,
             Encryptor encryptor,
             EncryptionProperties encryptionProperties,
+            EncryptionIntegrityPolicy integrityPolicy,
             CosmosDiagnosticsContext diagnosticsContext,
             CancellationToken cancellationToken)
         {
@@ -220,7 +228,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                 encryptor,
                 encryptionProperties,
                 diagnosticsContext,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                integrityPolicy).ConfigureAwait(false);
 
             WriteDecryptedPayload(decryptedObjectBuffer, outputStream);
             decryptedObjectBuffer.Clear();
@@ -314,7 +323,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Encryptor encryptor,
             EncryptionProperties properties,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             ArgumentNullException.ThrowIfNull(outputStream);
             if (!outputStream.CanSeek)
@@ -323,7 +333,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             }
 
             using RentArrayBufferWriter bufferWriter = new (PooledStreamConfiguration.Current.StreamInitialCapacity);
-            DecryptionContext context = await this.DecryptStreamAsync(inputStream, bufferWriter, encryptor, properties, diagnosticsContext, cancellationToken);
+            DecryptionContext context = await this.DecryptStreamAsync(inputStream, bufferWriter, encryptor, properties, diagnosticsContext, cancellationToken, integrityPolicy);
             await bufferWriter.CopyToAsync(outputStream, cancellationToken).ConfigureAwait(false);
             outputStream.Position = 0;
             return context;
@@ -335,7 +345,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Encryptor encryptor,
             EncryptionProperties properties,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             ArgumentNullException.ThrowIfNull(inputStream);
             ArgumentNullException.ThrowIfNull(outputBufferWriter);
@@ -343,10 +354,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             ArgumentNullException.ThrowIfNull(properties);
             _ = diagnosticsContext;
 
-            if (properties.EncryptionFormatVersion != EncryptionFormatVersion.Mde)
-            {
-                throw new NotSupportedException($"Unknown encryption format version: {properties.EncryptionFormatVersion}. Please upgrade your SDK to the latest version.");
-            }
+            integrityPolicy = EncryptionIntegrityPolicy.OrDefault(integrityPolicy);
+            integrityPolicy.ValidateAlgorithm(properties.EncryptionAlgorithm);
+            integrityPolicy.ValidateFormatVersion(properties.EncryptionFormatVersion);
+            int encryptionFormatVersion = properties.EncryptionFormatVersion;
 
             int encryptedPathCount = properties.EncryptedPaths is ICollection<string> ec ? ec.Count : properties.EncryptedPaths.Count();
             using ArrayPoolManager arrayPoolManager = new (initialRentCapacity: (encryptedPathCount * 2) + 4);
@@ -370,6 +381,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             JsonReaderState state = new (JsonReaderOptions);
 
             (byte[] nameBytes, string fullPath)[] encryptedPathsTable = BuildEncryptedPathsTable(properties.EncryptedPaths);
+            (byte[] nameBytes, string fullPath)[] unlistedRequiredPathsTable = BuildEncryptedPathsTable(integrityPolicy.GetUnlistedRequiredPaths(properties.EncryptedPaths));
+            string unlistedRequiredPath = null;
 
             int leftOver = 0;
 
@@ -397,10 +410,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                         writer,
                         ref state,
                         encryptedPathsTable,
+                        unlistedRequiredPathsTable,
                         arrayPoolManager,
+                        encryptionFormatVersion,
                         isFinalBlock,
                         ref isIgnoredBlock,
                         ref decryptPropertyName,
+                        ref unlistedRequiredPath,
                         ref pendingCryptoOperation,
                         ref pendingTypeMarker,
                         ref pendingDecryptPropertyName);
@@ -409,7 +425,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                     if (pendingCryptoOperation != null)
                     {
                         MdeCryptoResult result = await pendingCryptoOperation.ConfigureAwait(false);
-                        WriteDecryptedValue(writer, pendingTypeMarker, result.Buffer, result.Length);
+                        WriteDecryptedValue(writer, pendingTypeMarker, result.Buffer.AsSpan(0, result.Length), encryptionFormatVersion, pendingDecryptPropertyName);
                         pathsDecrypted.Add(pendingDecryptPropertyName);
                         pendingDecryptPropertyName = null;
 
@@ -477,10 +493,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Utf8JsonWriter writer,
             ref JsonReaderState state,
             (byte[] nameBytes, string fullPath)[] encryptedPathsTable,
+            (byte[] nameBytes, string fullPath)[] unlistedRequiredPathsTable,
             ArrayPoolManager arrayPoolManager,
+            int encryptionFormatVersion,
             bool isFinalBlock,
             ref bool isIgnoredBlock,
             ref string decryptPropertyName,
+            ref string unlistedRequiredPath,
             ref Task<MdeCryptoResult> pendingCryptoOperation,
             ref TypeMarker pendingTypeMarker,
             ref string pendingDecryptPropertyName)
@@ -501,6 +520,21 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                     continue;
                 }
 
+                if (unlistedRequiredPath != null && tokenType != JsonTokenType.Comment)
+                {
+                    if (tokenType != JsonTokenType.Null)
+                    {
+                        throw EncryptionIntegrityPolicy.RequiredPathNotEncrypted(unlistedRequiredPath);
+                    }
+
+                    unlistedRequiredPath = null;
+                }
+
+                if (decryptPropertyName != null && tokenType != JsonTokenType.String && tokenType != JsonTokenType.Null && tokenType != JsonTokenType.Comment)
+                {
+                    throw EncryptedValueGuard.InvalidValue(decryptPropertyName, "encrypted value is not a string");
+                }
+
                 switch (tokenType)
                 {
                     case JsonTokenType.String:
@@ -515,6 +549,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                                 cryptoOperationAdapter,
                                 writer,
                                 arrayPoolManager,
+                                encryptionFormatVersion,
+                                decryptPropertyName,
                                 out pendingCryptoOperation,
                                 out pendingTypeMarker))
                             {
@@ -569,6 +605,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                             {
                                 decryptPropertyName = matchedPath;
                             }
+                            else if (TryMatchPath(ref reader, unlistedRequiredPathsTable, out string requiredPath))
+                            {
+                                unlistedRequiredPath = requiredPath;
+                            }
                             else if (reader.ValueTextEquals(this.encryptionPropertiesNameBytes))
                             {
                                 if (!reader.TrySkip())
@@ -604,6 +644,21 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             return reader.BytesConsumed;
         }
 
+        private static bool TryMatchPath(ref Utf8JsonReader reader, (byte[] nameBytes, string fullPath)[] pathsTable, out string fullPath)
+        {
+            for (int i = 0; i < pathsTable.Length; i++)
+            {
+                if (reader.ValueTextEquals(pathsTable[i].nameBytes))
+                {
+                    fullPath = pathsTable[i].fullPath;
+                    return true;
+                }
+            }
+
+            fullPath = null;
+            return false;
+        }
+
         private static bool IsIgnoredValueComplete(JsonTokenType tokenType)
         {
             return tokenType == JsonTokenType.String ||
@@ -620,6 +675,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             MdeCryptoOperationAdapter cryptoOperationAdapter,
             Utf8JsonWriter writer,
             ArrayPoolManager arrayPoolManager,
+            int encryptionFormatVersion,
+            string path,
             out Task<MdeCryptoResult> pendingCryptoOperation,
             out TypeMarker typeMarker)
         {
@@ -634,7 +691,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                 throw new InvalidOperationException($"Base64 decoding failed: {status}");
             }
 
-            typeMarker = (TypeMarker)cipherTextWithTypeMarker[0];
+            typeMarker = EncryptedValueGuard.GetTypeMarker(cipherTextWithTypeMarker.AsSpan(0, cipherTextLength), path);
             if (!cryptoOperationAdapter.TryDecrypt(
                 cipherTextWithTypeMarker,
                 cipherTextLength,
@@ -645,17 +702,19 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                 return false;
             }
 
-            WriteDecryptedValue(writer, typeMarker, result.Buffer, result.Length);
+            WriteDecryptedValue(writer, typeMarker, result.Buffer.AsSpan(0, result.Length), encryptionFormatVersion, path);
             return true;
         }
 
         private static void WriteDecryptedValue(
             Utf8JsonWriter writer,
             TypeMarker typeMarker,
-            byte[] bytes,
-            int length)
+            ReadOnlySpan<byte> plainText,
+            int encryptionFormatVersion,
+            string path)
         {
-            ReadOnlySpan<byte> bytesToWrite = bytes.AsSpan(0, length);
+            ReadOnlySpan<byte> bytesToWrite = plainText.Slice(EncryptedValueGuard.GetPlainTextOffset(typeMarker, plainText, encryptionFormatVersion, path));
+            EncryptedValueGuard.ValidateScalarLength(typeMarker, bytesToWrite.Length, path);
             switch (typeMarker)
             {
                 case TypeMarker.String:
@@ -670,12 +729,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                 case TypeMarker.Boolean:
                     writer.WriteBooleanValue(SqlBoolSerializer.Deserialize(bytesToWrite));
                     break;
-                case TypeMarker.Null: // Produced only if ciphertext was forged or future versions choose to encrypt nulls; current encryptor skips nulls.
-                    writer.WriteNullValue();
+                case TypeMarker.Array:
+                case TypeMarker.Object:
+                    EncryptedValueGuard.ValidateJsonContainer(typeMarker, bytesToWrite, path);
+                    writer.WriteRawValue(bytesToWrite, skipInputValidation: true);
                     break;
                 default:
-                    writer.WriteRawValue(bytesToWrite, true);
-                    break;
+                    throw EncryptedValueGuard.InvalidValue(path, "unsupported type marker");
             }
         }
 

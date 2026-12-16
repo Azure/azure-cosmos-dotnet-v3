@@ -57,7 +57,7 @@ namespace Microsoft.Azure.Cosmos.Fluent
         {
             this.parent = parent;
             this.attachCallback = attachCallback;
-            this.policyFormatVersion = (policyFormatVersion > 2 || policyFormatVersion < 1) ? throw new ArgumentException($"Supported versions of client encryption policy are 1 and 2. ") : policyFormatVersion;
+            this.policyFormatVersion = (policyFormatVersion > 3 || policyFormatVersion < 1) ? throw new ArgumentException($"Supported versions of client encryption policy are 1, 2 and 3. ") : policyFormatVersion;
         }
 
         /// <summary>
