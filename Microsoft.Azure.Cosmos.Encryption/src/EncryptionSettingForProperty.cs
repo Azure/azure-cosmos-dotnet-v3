@@ -185,7 +185,8 @@ namespace Microsoft.Azure.Cosmos.Encryption
                     KeyEncryptionKey keyEncryptionKey = KeyEncryptionKey.GetOrCreate(
                         clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Name,
                         clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Value,
-                        this.encryptionContainer.EncryptionCosmosClient.EncryptionKeyStoreProviderImpl);
+                        this.encryptionContainer.EncryptionCosmosClient.EncryptionKeyStoreProviderImpl,
+                        encryptionAlgorithm: EncryptionKeyStoreProviderImpl.ParseWrapAlgorithm(clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Algorithm));
 
                     ProtectedDataEncryptionKey protectedDataEncryptionKey = ProtectedDataEncryptionKey.GetOrCreate(
                         keyId,

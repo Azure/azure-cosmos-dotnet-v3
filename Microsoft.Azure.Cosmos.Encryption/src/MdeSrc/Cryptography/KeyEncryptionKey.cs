@@ -15,14 +15,14 @@ namespace Microsoft.Data.Encryption.Cryptography
     /// </summary>
     internal class KeyEncryptionKey
     {
-        private const KeyEncryptionKeyAlgorithm encryptionAlgorithm = KeyEncryptionKeyAlgorithm.RSA_OAEP;
+        private readonly KeyEncryptionKeyAlgorithm encryptionAlgorithm;
         private readonly Lazy<byte[]> signature;
 
         /// <summary>
         /// A local cache to hold previously created <see cref="KeyEncryptionKey"/> objects for reuse.
         /// </summary>
-        private static readonly LocalCache<Tuple<string, string, EncryptionKeyStoreProvider, bool>, KeyEncryptionKey> keyEncryptionKeyCache =
-            new LocalCache<Tuple<string, string, EncryptionKeyStoreProvider, bool>, KeyEncryptionKey>();
+        private static readonly LocalCache<Tuple<string, string, EncryptionKeyStoreProvider, bool, KeyEncryptionKeyAlgorithm>, KeyEncryptionKey> keyEncryptionKeyCache =
+            new LocalCache<Tuple<string, string, EncryptionKeyStoreProvider, bool, KeyEncryptionKeyAlgorithm>, KeyEncryptionKey>();
 
         /// <summary>
         /// The name of the <see cref="KeyEncryptionKey"/>.
@@ -60,16 +60,18 @@ namespace Microsoft.Data.Encryption.Cryptography
         /// <param name="path">The path of the key in the <see cref="KeyEncryptionKey"/> store.</param>
         /// <param name="keyStoreProvider">A component that has access to the <see cref="KeyEncryptionKey"/>.</param>
         /// <param name="isEnclaveSupported">Specifies whether the <see cref="KeyEncryptionKey"/> is enclave-enabled.</param>
+        /// <param name="encryptionAlgorithm">Algorithm used for wrapping and unwrapping data keys.</param>
         /// <returns>A <see cref="KeyEncryptionKey"/> object.</returns>
-        public static KeyEncryptionKey GetOrCreate(string name, string path, EncryptionKeyStoreProvider keyStoreProvider, bool isEnclaveSupported = false)
+        public static KeyEncryptionKey GetOrCreate(string name, string path, EncryptionKeyStoreProvider keyStoreProvider, bool isEnclaveSupported = false,
+            KeyEncryptionKeyAlgorithm encryptionAlgorithm = KeyEncryptionKeyAlgorithm.RSA_OAEP)
         {
             name.ValidateNotNullOrWhitespace(nameof(name));
             path.ValidateNotNullOrWhitespace(nameof(name));
             keyStoreProvider.ValidateNotNull(nameof(keyStoreProvider));
 
             return keyEncryptionKeyCache.GetOrCreate(
-                key: Tuple.Create(name, path, keyStoreProvider, isEnclaveSupported),
-                createItem: () => new KeyEncryptionKey(name, path, keyStoreProvider, isEnclaveSupported)
+                key: Tuple.Create(name, path, keyStoreProvider, isEnclaveSupported, encryptionAlgorithm),
+                createItem: () => new KeyEncryptionKey(name, path, keyStoreProvider, isEnclaveSupported, encryptionAlgorithm)
             );
         }
 
@@ -80,7 +82,9 @@ namespace Microsoft.Data.Encryption.Cryptography
         /// <param name="path">The path of the key in the <see cref="KeyEncryptionKey"/> store.</param>
         /// <param name="keyStoreProvider">A component that has access to the <see cref="KeyEncryptionKey"/>.</param>
         /// <param name="isEnclaveSupported">Specifies whether the <see cref="KeyEncryptionKey"/> is enclave-enabled.</param>
-        public KeyEncryptionKey(string name, string path, EncryptionKeyStoreProvider keyStoreProvider, bool isEnclaveSupported = false)
+        /// <param name="encryptionAlgorithm">Algorithm used for wrapping and unwrapping data keys.</param>
+        public KeyEncryptionKey(string name, string path, EncryptionKeyStoreProvider keyStoreProvider, bool isEnclaveSupported = false,
+            KeyEncryptionKeyAlgorithm encryptionAlgorithm = KeyEncryptionKeyAlgorithm.RSA_OAEP)
         {
             name.ValidateNotNullOrWhitespace(nameof(name));
             path.ValidateNotNullOrWhitespace(nameof(name));
@@ -90,6 +94,7 @@ namespace Microsoft.Data.Encryption.Cryptography
             Path = path;
             KeyStoreProvider = keyStoreProvider;
             IsEnclaveSupported = isEnclaveSupported;
+            this.encryptionAlgorithm = encryptionAlgorithm;
             signature = new Lazy<byte[]>(() => KeyStoreProvider.Sign(encryptionKeyId: path, allowEnclaveComputations: isEnclaveSupported));
         }
 
@@ -128,13 +133,14 @@ namespace Microsoft.Data.Encryption.Cryptography
             return Name.Equals(other.Name)
                 && KeyStoreProvider.Equals(other.KeyStoreProvider)
                 && Path.Equals(other.Path)
-                && IsEnclaveSupported.Equals(other.IsEnclaveSupported);
+                && IsEnclaveSupported.Equals(other.IsEnclaveSupported)
+                && encryptionAlgorithm == other.encryptionAlgorithm;
         }
 
         /// <summary>
         /// Generates a hash code for the current object.
         /// </summary>
         /// <returns>A hash code for the current object.</returns>
-        public override int GetHashCode() => Tuple.Create(Name, KeyStoreProvider, Path, IsEnclaveSupported).GetHashCode();
+        public override int GetHashCode() => Tuple.Create(Name, KeyStoreProvider, Path, IsEnclaveSupported, encryptionAlgorithm).GetHashCode();
     }
 }

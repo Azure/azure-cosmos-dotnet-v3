@@ -40,7 +40,7 @@ namespace Microsoft.Azure.Cosmos.Encryption
         ///    type: KeyEncryptionKeyResolverName.AzureKeyVault,
         ///    name: "myKek",
         ///    value: "https://contoso.vault.azure.net/keys/myKek/78deebed173b48e48f55abf87ed4cf71",
-        ///    algorithm: Azure.Security.KeyVault.Keys.Cryptography.EncryptionAlgorithm.RsaOaep.ToString());
+        ///    algorithm: Azure.Security.KeyVault.Keys.Cryptography.KeyWrapAlgorithm.RsaOaep256.ToString());
         ///
         ///  ClientEncryptionKeyResponse response = await client.GetDatabase("databaseId").CreateClientEncryptionKeyAsync(
         ///    "myCek",
@@ -76,10 +76,7 @@ namespace Microsoft.Azure.Cosmos.Encryption
                 throw new ArgumentNullException(nameof(encryptionKeyWrapMetadata));
             }
 
-            if (encryptionKeyWrapMetadata.Algorithm != EncryptionKeyStoreProviderImpl.RsaOaepWrapAlgorithm)
-            {
-                throw new ArgumentException($"Invalid key wrap algorithm '{encryptionKeyWrapMetadata.Algorithm}' passed. Please refer to https://aka.ms/CosmosClientEncryption for more details.");
-            }
+            KeyEncryptionKeyAlgorithm wrapAlgorithm = EncryptionKeyStoreProviderImpl.ParseWrapAlgorithm(encryptionKeyWrapMetadata.Algorithm);
 
             EncryptionCosmosClient encryptionCosmosClient = database is EncryptionDatabase encryptionDatabase
                 ? encryptionDatabase.EncryptionCosmosClient
@@ -106,7 +103,8 @@ namespace Microsoft.Azure.Cosmos.Encryption
             KeyEncryptionKey keyEncryptionKey = KeyEncryptionKey.GetOrCreate(
                 encryptionKeyWrapMetadata.Name,
                 encryptionKeyWrapMetadata.Value,
-                encryptionCosmosClient.EncryptionKeyStoreProviderImpl);
+                encryptionCosmosClient.EncryptionKeyStoreProviderImpl,
+                encryptionAlgorithm: wrapAlgorithm);
 
             ProtectedDataEncryptionKey protectedDataEncryptionKey = new ProtectedDataEncryptionKey(
                 clientEncryptionKeyId,
@@ -157,7 +155,7 @@ namespace Microsoft.Azure.Cosmos.Encryption
         ///    type: KeyEncryptionKeyResolverName.AzureKeyVault,
         ///    name: "myKek",
         ///    value: "https://contoso.vault.azure.net/keys/myKek/0698c2156c1a4e1da5b6bab6f6422fd6",
-        ///    algorithm: Azure.Security.KeyVault.Keys.Cryptography.EncryptionAlgorithm.RsaOaep.ToString());
+        ///    algorithm: Azure.Security.KeyVault.Keys.Cryptography.KeyWrapAlgorithm.RsaOaep256.ToString());
         ///
         ///  ClientEncryptionKeyResponse response = await client.GetDatabase("databaseId").RewrapClientEncryptionKeyAsync(
         ///    "myCek",
@@ -186,10 +184,7 @@ namespace Microsoft.Azure.Cosmos.Encryption
                 throw new ArgumentNullException(nameof(newEncryptionKeyWrapMetadata));
             }
 
-            if (newEncryptionKeyWrapMetadata.Algorithm != EncryptionKeyStoreProviderImpl.RsaOaepWrapAlgorithm)
-            {
-                throw new ArgumentException($"Invalid key wrap algorithm '{newEncryptionKeyWrapMetadata.Algorithm}' passed. Please refer to https://aka.ms/CosmosClientEncryption for more details.");
-            }
+            KeyEncryptionKeyAlgorithm newWrapAlgorithm = EncryptionKeyStoreProviderImpl.ParseWrapAlgorithm(newEncryptionKeyWrapMetadata.Algorithm);
 
             ClientEncryptionKey clientEncryptionKey = database.GetClientEncryptionKey(clientEncryptionKeyId);
 
@@ -225,14 +220,16 @@ namespace Microsoft.Azure.Cosmos.Encryption
             KeyEncryptionKey keyEncryptionKey = KeyEncryptionKey.GetOrCreate(
                 clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Name,
                 clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Value,
-                encryptionCosmosClient.EncryptionKeyStoreProviderImpl);
+                encryptionCosmosClient.EncryptionKeyStoreProviderImpl,
+                encryptionAlgorithm: EncryptionKeyStoreProviderImpl.ParseWrapAlgorithm(clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Algorithm));
 
             byte[] unwrappedKey = keyEncryptionKey.DecryptEncryptionKey(clientEncryptionKeyProperties.WrappedDataEncryptionKey);
 
             keyEncryptionKey = KeyEncryptionKey.GetOrCreate(
                 newEncryptionKeyWrapMetadata.Name,
                 newEncryptionKeyWrapMetadata.Value,
-                encryptionCosmosClient.EncryptionKeyStoreProviderImpl);
+                encryptionCosmosClient.EncryptionKeyStoreProviderImpl,
+                encryptionAlgorithm: newWrapAlgorithm);
 
             byte[] rewrappedKey = keyEncryptionKey.EncryptEncryptionKey(unwrappedKey);
 
