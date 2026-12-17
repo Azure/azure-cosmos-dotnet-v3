@@ -116,6 +116,22 @@
         }
 
         [TestMethod]
+        public void RoutingResumeAfterMergeKeepsIndependentProgressAndFreshGaps()
+        {
+            FeedRangeEpk left = Range("20", "40");
+            FeedRangeEpk right = Range("60", "80");
+            ParallelContinuationToken leftToken = new ParallelContinuationToken("left-progress", left.Range);
+            ParallelContinuationToken rightToken = new ParallelContinuationToken("right-progress", right.Range);
+
+            RunTryGetInitializationInfo(
+                Mapping((Range(string.Empty, "20"), null)),
+                Mapping((left, leftToken)),
+                Mapping((Range("40", "60"), null), (right, rightToken), (Range("80", "FF"), null)),
+                new[] { Range(string.Empty, "FF") },
+                new IPartitionedToken[] { rightToken, leftToken });
+        }
+
+        [TestMethod]
         public void ResumeOnAMerge_LogicalPartition()
         {
             // Suppose that we read from range 2 with a logical partiton key that hashes to D

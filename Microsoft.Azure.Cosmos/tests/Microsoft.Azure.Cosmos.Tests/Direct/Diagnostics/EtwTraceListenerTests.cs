@@ -20,6 +20,8 @@ namespace Microsoft.Azure.Cosmos.Core.Trace.Tests.Unit
     [TestCategory("WindowsIntegration")]
     public class EtwTraceListenerTests
     {
+        private const int EnableProviderTimeoutMSec = 10000;
+
         private static readonly Guid EventWriteStringGuid = Guid.NewGuid();
 
         private static EtwTraceListener Listener;
@@ -128,6 +130,10 @@ namespace Microsoft.Azure.Cosmos.Core.Trace.Tests.Unit
             {
                 using (TraceEventSession session = new TraceEventSession(sessionName, traceFile))
                 {
+                    // TraceEvent defaults to EnableTraceEx2 Timeout=0, which configures the provider asynchronously.
+                    // An event written before that completes is dropped while EventWriteString still returns success.
+                    // A non-zero timeout waits for configuration to complete and throws on ERROR_TIMEOUT.
+                    session.EnableProviderTimeoutMSec = EtwTraceListenerTests.EnableProviderTimeoutMSec;
                     session.EnableProvider(EtwTraceListenerTests.EventWriteStringGuid);
 
                     trace();

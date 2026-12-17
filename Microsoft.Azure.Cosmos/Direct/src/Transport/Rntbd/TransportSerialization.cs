@@ -188,9 +188,12 @@ namespace Microsoft.Azure.Documents.Rntbd
             // NOTE: when request.Headers is a "RequestNameValueCollection", requestHeaders is a reference to request.Headers
             // and not a clone. It's important to keep this in mind when dealing with multiple threads that share the
             // same request object.
-            if (request.Headers is not RequestNameValueCollection requestHeaders)
+            INameValueCollection headers = request.Headers is DictionaryNameValueCollection dictionaryHeaders
+                ? dictionaryHeaders.Snapshot()
+                : request.Headers;
+            if (headers is not RequestNameValueCollection requestHeaders)
             {
-                requestHeaders = RequestNameValueCollection.BuildRequestNameValueCollectionWithKnownHeadersOnly(request.Headers);
+                requestHeaders = RequestNameValueCollection.BuildRequestNameValueCollectionWithKnownHeadersOnly(headers);
             }
 
             // special-case headers (ones that don't come from request.headers, or ones that are a merge of
@@ -276,7 +279,7 @@ namespace Microsoft.Azure.Documents.Rntbd
             TransportSerialization.AddAllowInternalServerlessOfferRead(requestHeaders, rntbdRequest);
             TransportSerialization.AddOfferReplaceRURedistribution(requestHeaders, rntbdRequest);
             TransportSerialization.AddIsMaterializedViewSourceSchemaReplaceBatchRequest(requestHeaders, rntbdRequest);
-            TransportSerialization.AddIsCassandraAlterTypeRequest(request, rntbdRequest);
+            TransportSerialization.AddIsCassandraAlterTypeRequest(headers, rntbdRequest);
             TransportSerialization.AddHighPriorityForcedBackup(requestHeaders, rntbdRequest);
             TransportSerialization.AddEnableConflictResolutionPolicyUpdate(requestHeaders, rntbdRequest);
             TransportSerialization.AddAllowDocumentReadsInOfflineRegion(requestHeaders, rntbdRequest);
@@ -323,7 +326,7 @@ namespace Microsoft.Azure.Documents.Rntbd
             TransportSerialization.FillTokenFromHeader(request, HttpConstants.HttpHeaders.IsClientEncrypted, requestHeaders.IsClientEncrypted, rntbdRequest.isClientEncrypted, rntbdRequest);
 
             TransportSerialization.AddReturnPreferenceIfPresent(requestHeaders, rntbdRequest);
-            TransportSerialization.AddBinaryIdIfPresent(request, rntbdRequest);
+            TransportSerialization.AddBinaryIdIfPresent(request, headers, rntbdRequest);
             TransportSerialization.FillTokenFromHeader(request, WFConstants.BackendHeaders.TimeToLiveInSeconds, requestHeaders.TimeToLiveInSeconds, rntbdRequest.timeToLiveInSeconds, rntbdRequest);
             TransportSerialization.AddEffectivePartitionKeyIfPresent(request, rntbdRequest);
             TransportSerialization.FillTokenFromHeader(request, WFConstants.BackendHeaders.BinaryPassthroughRequest, requestHeaders.BinaryPassthroughRequest, rntbdRequest.binaryPassthroughRequest, rntbdRequest);
@@ -1070,7 +1073,7 @@ namespace Microsoft.Azure.Documents.Rntbd
             }
         }
 
-        private static void AddBinaryIdIfPresent(DocumentServiceRequest request, RntbdConstants.Request rntbdRequest)
+        private static void AddBinaryIdIfPresent(DocumentServiceRequest request, INameValueCollection headers, RntbdConstants.Request rntbdRequest)
         {
             object binaryPayload;
             if (request.Properties != null && request.Properties.TryGetValue(WFConstants.BackendHeaders.BinaryId, out binaryPayload))
@@ -1092,7 +1095,7 @@ namespace Microsoft.Azure.Documents.Rntbd
 
                 rntbdRequest.binaryId.isPresent = true;
             }
-            else if (TransportSerialization.TryGetHeaderValueString(request, WFConstants.BackendHeaders.BinaryId, out string binaryId))
+            else if (TransportSerialization.TryGetHeaderValueString(headers, WFConstants.BackendHeaders.BinaryId, out string binaryId))
             {
                 rntbdRequest.binaryId.value.valueBytes = System.Convert.FromBase64String(binaryId);
                 rntbdRequest.binaryId.isPresent = true;
@@ -1139,13 +1142,13 @@ namespace Microsoft.Azure.Documents.Rntbd
             }
         }
 
-        private static bool TryGetHeaderValueString(DocumentServiceRequest request, string headerName, out string headerValue)
+        private static bool TryGetHeaderValueString(INameValueCollection headers, string headerName, out string headerValue)
         {
             headerValue = null;
 
-            if (request.Headers != null)
+            if (headers != null)
             {
-                headerValue = request.Headers.Get(headerName);
+                headerValue = headers.Get(headerName);
             }
 
             return !string.IsNullOrWhiteSpace(headerValue);
@@ -2928,12 +2931,12 @@ namespace Microsoft.Azure.Documents.Rntbd
             }
         }
 
-        private static void AddIsCassandraAlterTypeRequest(DocumentServiceRequest request, RntbdConstants.Request rntbdRequest)
+        private static void AddIsCassandraAlterTypeRequest(INameValueCollection headers, RntbdConstants.Request rntbdRequest)
         {
-            if (!string.IsNullOrEmpty(request.Headers[HttpConstants.HttpHeaders.IsCassandraAlterTypeRequest]))
+            string headerValue = headers[HttpConstants.HttpHeaders.IsCassandraAlterTypeRequest];
+            if (!string.IsNullOrEmpty(headerValue))
             {
-                rntbdRequest.isCassandraAlterTypeRequest.value.valueByte = (request.Headers[HttpConstants.HttpHeaders.IsCassandraAlterTypeRequest].
-                    Equals(bool.TrueString, StringComparison.OrdinalIgnoreCase))
+                rntbdRequest.isCassandraAlterTypeRequest.value.valueByte = headerValue.Equals(bool.TrueString, StringComparison.OrdinalIgnoreCase)
                     ? (byte)0x01
                     : (byte)0x00;
                 rntbdRequest.isCassandraAlterTypeRequest.isPresent = true;

@@ -9,9 +9,14 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
     using System.IO;
     using System.IO.Compression;
     using System.Linq;
+    using System.Reflection.Metadata;
+    using System.Reflection.PortableExecutable;
     using System.Runtime.InteropServices;
     using System.Security.Cryptography;
+    using System.Text;
+    using System.Threading;
     using System.Threading.Tasks;
+    using System.Xml.Linq;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Newtonsoft.Json.Linq;
 
@@ -25,6 +30,9 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
     public class CosmosTargetsInteropPublishTests
     {
         private const string LinuxLibraryName = "libQueryPlanInterop.so";
+        private const string WindowsArm64LibraryName = "Cosmos.QueryPlanInterop.dll";
+        private const string CommandOutputLogEnvironmentVariable = "COSMOS_TEST_DOTNET_OUTPUT_LOG";
+        private static readonly object CommandOutputLock = new object();
         private static string testProjectsRoot;
         private static string localNugetPackagePath;
         private static string packageVersion;
@@ -124,8 +132,58 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
         }
 
         [TestMethod]
+        [DataRow("ARM64", null)]
+        [DataRow("AnyCPU", null)]
+        [DataRow(null, null)]
+        [DataRow("ARM64", "win-arm64")]
+        public async Task Publish_NetFramework_CopiesArm64PlannerBesideManagedAssemblies(string platformTarget, string runtimeIdentifier)
+        {
+            string projectName = $"Framework_{platformTarget ?? "ImplicitAnyCPU"}_{runtimeIdentifier ?? "NoRid"}";
+            string publishPath = await this.CreateAndPublishTestProjectAsync(
+                projectName, runtimeIdentifier, targetFramework: "net481", platformTarget: platformTarget);
+            string buildAssembly = Directory.GetFiles(
+                Path.Combine(testProjectsRoot, projectName, "bin", "Release"),
+                "Microsoft.Azure.Cosmos.Client.dll",
+                SearchOption.AllDirectories).Single();
+
+            foreach (string outputPath in new[] { Path.GetDirectoryName(buildAssembly), publishPath })
+            {
+                string[] libraries = Directory.GetFiles(outputPath, WindowsArm64LibraryName, SearchOption.AllDirectories);
+                CollectionAssert.AreEqual(
+                    new[] { Path.Combine(outputPath, WindowsArm64LibraryName) },
+                    libraries,
+                    ".NET Framework must resolve the ARM64 planner without CoreCLR's RID-aware probing.");
+            }
+        }
+
+        [TestMethod]
+        public async Task Publish_NetFramework_WinX64WithDirectQueryPlanInterop_PreservesX64Architecture()
+        {
+            string publishPath = await this.CreateAndPublishTestProjectAsync(
+                "Framework_win-x64_DirectQueryPlanInterop",
+                "win-x64",
+                targetFramework: "net481",
+                directQueryPlanInteropReference: true);
+            string[] libraries = Directory.GetFiles(publishPath, WindowsArm64LibraryName, SearchOption.AllDirectories);
+
+            Assert.AreEqual(1, libraries.Length, "The direct QueryPlanInterop package must publish one native library.");
+            Assert.AreEqual(
+                Path.Combine(publishPath, WindowsArm64LibraryName),
+                libraries[0],
+                "The win-x64 native library must be at the .NET Framework application root.");
+            using FileStream image = File.OpenRead(libraries[0]);
+            using PEReader reader = new PEReader(image);
+            Assert.AreEqual(
+                Machine.Amd64,
+                reader.PEHeaders.CoffHeader.Machine,
+                "The SDK must not overwrite the direct package's x64 QueryPlanInterop library with ARM64.");
+        }
+
+        [TestMethod]
         [DataRow("linux-x64")]
+        [DataRow("linux-arm64")]
         [DataRow("win-x64")]
+        [DataRow("win-arm64")]
         public async Task Publish_WithSourceProjectReference_SelectsNativePayload(string runtimeIdentifier)
         {
             string publishPath = await this.CreateAndPublishTestProjectAsync(
@@ -144,7 +202,10 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
                 Assert.AreEqual(Path.Combine(publishPath, LinuxLibraryName), linuxLibraries[0]);
                 using BinaryReader reader = new BinaryReader(File.OpenRead(linuxLibraries[0]));
                 reader.BaseStream.Position = 18;
-                Assert.AreEqual((ushort)62, reader.ReadUInt16(), "Source-reference publish must include the x64 ELF library.");
+                Assert.AreEqual(
+                    runtimeIdentifier == "linux-arm64" ? (ushort)183 : (ushort)62,
+                    reader.ReadUInt16(),
+                    "Source-reference publish must include the requested architecture's ELF library.");
             }
         }
 
@@ -191,24 +252,117 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
         }
 
         [TestMethod]
+        [DoNotParallelize]
+        public async Task CommandTimeoutPreservesCapturedOutput()
+        {
+            const string projectName = "CommandTimeoutProbe";
+            string publishPath = await this.CreateAndPublishTestProjectAsync(projectName, runtimeIdentifier: null);
+            string originalLog = Environment.GetEnvironmentVariable(CommandOutputLogEnvironmentVariable);
+            string progressLog = string.IsNullOrEmpty(originalLog)
+                ? Path.Combine(testProjectsRoot, "command-output.log")
+                : originalLog;
+            if (!File.Exists(progressLog))
+            {
+                File.WriteAllText(progressLog, string.Empty);
+            }
+
+            long startOffset = new FileInfo(progressLog).Length;
+            Environment.SetEnvironmentVariable(CommandOutputLogEnvironmentVariable, progressLog);
+            try
+            {
+                Task<AssertFailedException> command = Assert.ThrowsExceptionAsync<AssertFailedException>(() =>
+                    RunDotnetCommandAsync(
+                        $"\"{Path.Combine(publishPath, projectName + ".dll")}\" --simulate-stall",
+                        timeoutMinutes: 0.25));
+                AssertFailedException exception = null;
+                try
+                {
+                    bool forwarded = false;
+                    while (!command.IsCompleted)
+                    {
+                        using FileStream stream = new FileStream(progressLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        stream.Position = startOffset;
+                        using StreamReader reader = new StreamReader(stream);
+                        string progress = await reader.ReadToEndAsync();
+                        if (progress.Contains("Timeout probe stdout") && progress.Contains("Timeout probe stderr"))
+                        {
+                            forwarded = true;
+                            break;
+                        }
+
+                        await Task.Delay(25);
+                    }
+
+                    Assert.IsTrue(forwarded, "Both child streams must be forwarded before the command exits.");
+                    Assert.IsFalse(command.IsCompleted, "Progress must be visible while the child is still running.");
+                }
+                finally
+                {
+                    exception = await command;
+                }
+
+                StringAssert.Contains(exception.Message, "Command timed out");
+                StringAssert.Contains(exception.Message, "Timeout probe stdout");
+                StringAssert.Contains(exception.Message, "Timeout probe stderr");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(CommandOutputLogEnvironmentVariable, originalLog);
+            }
+        }
+
+        [TestMethod]
+        public async Task Package_UniqueVersionPreservesAssemblyIdentity()
+        {
+            string projectPath = Path.Combine(GetRepositoryRoot(), "Microsoft.Azure.Cosmos", "src", "Microsoft.Azure.Cosmos.csproj");
+            string evaluation = await RunDotnetCommandAsync(
+                $"msbuild \"{projectPath}\" -nologo -target:GetAssemblyVersion -getProperty:AssemblyVersion");
+            Version expectedAssemblyVersion = Version.Parse(evaluation.Trim());
+            using ZipArchive package = ZipFile.OpenRead(
+                Path.Combine(localNugetPackagePath, $"Microsoft.Azure.Cosmos.{packageVersion}.nupkg"));
+            ZipArchiveEntry nuspec = package.GetEntry("Microsoft.Azure.Cosmos.nuspec");
+            Assert.IsNotNull(nuspec);
+            using (Stream stream = nuspec.Open())
+            {
+                XDocument metadata = XDocument.Load(stream);
+                Assert.AreEqual(packageVersion, metadata.Descendants().Single(element => element.Name.LocalName == "version").Value);
+            }
+
+            ZipArchiveEntry assembly = package.GetEntry("lib/netstandard2.0/Microsoft.Azure.Cosmos.Client.dll");
+            Assert.IsNotNull(assembly);
+            using MemoryStream image = new MemoryStream();
+            using (Stream stream = assembly.Open())
+            {
+                await stream.CopyToAsync(image);
+            }
+
+            image.Position = 0;
+            using PEReader reader = new PEReader(image);
+            Assert.AreEqual(
+                expectedAssemblyVersion,
+                reader.GetMetadataReader().GetAssemblyDefinition().Version,
+                "A unique test package version must not change the SDK's managed assembly identity.");
+        }
+
+        [TestMethod]
         public async Task Package_NativePayloadsMatchRestoredPackages()
         {
             string projectPath = Path.Combine(GetRepositoryRoot(), "Microsoft.Azure.Cosmos", "src", "Microsoft.Azure.Cosmos.csproj");
             string evaluation = await RunDotnetCommandAsync(
-                $"msbuild \"{projectPath}\" -nologo -p:Configuration=Release -getProperty:PkgMicrosoft_Azure_Cosmos_ServiceInterop,PkgMicrosoft_Azure_Cosmos_QueryPlanInterop_Linux");
+                $"msbuild \"{projectPath}\" -nologo -p:Configuration=Release -getProperty:PkgMicrosoft_Azure_Cosmos_ServiceInterop,PkgMicrosoft_Azure_Cosmos_QueryPlanInterop");
             JObject properties = (JObject)JObject.Parse(evaluation)["Properties"];
             string windowsPackage = (string)properties["PkgMicrosoft_Azure_Cosmos_ServiceInterop"];
-            string linuxPackage = (string)properties["PkgMicrosoft_Azure_Cosmos_QueryPlanInterop_Linux"];
+            string linuxPackage = (string)properties["PkgMicrosoft_Azure_Cosmos_QueryPlanInterop"];
             Assert.IsFalse(string.IsNullOrEmpty(windowsPackage), "The ServiceInterop package must be restored.");
             Assert.IsFalse(string.IsNullOrEmpty(linuxPackage), "The Linux query-plan package must be restored.");
 
             using ZipArchive package = ZipFile.OpenRead(
                 Path.Combine(localNugetPackagePath, $"Microsoft.Azure.Cosmos.{packageVersion}.nupkg"));
             Assert.AreEqual(
-                7,
+                8,
                 package.Entries.Count(entry => entry.FullName.StartsWith("runtimes/", StringComparison.Ordinal)
                     && entry.FullName.Contains("/native/", StringComparison.Ordinal)),
-                "The SDK must bundle exactly five Windows DLLs and two Linux query-plan libraries.");
+                "The SDK must bundle exactly five Windows x64 DLLs, one Windows ARM64 DLL and two Linux query-plan libraries.");
 
             foreach (string dll in WindowsNativeDlls)
             {
@@ -225,6 +379,11 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
                     $"runtimes/{rid}/native/{LinuxLibraryName}",
                     Path.Combine(linuxPackage, "runtimes", rid, "native", LinuxLibraryName));
             }
+
+            AssertPackageEntryMatchesFile(
+                package,
+                $"runtimes/win-arm64/native/{WindowsArm64LibraryName}",
+                Path.Combine(linuxPackage, "runtimes", "win-arm64", "native", WindowsArm64LibraryName));
         }
 
         [TestMethod]
@@ -266,17 +425,23 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
             string packOutputDir = Path.Combine(testProjectsRoot, "nuget-packages");
             Directory.CreateDirectory(packOutputDir);
 
-            // Use a unique version to avoid cache conflicts
+            // Avoid NuGet cache conflicts without changing assembly metadata and forcing a rebuild.
             packageVersion = $"99.0.0-test.{DateTime.UtcNow:yyyyMMddHHmmss}";
 
             await RunDotnetCommandAsync(
-                $"pack \"{cosmosProjectPath}\" -c Release -o \"{packOutputDir}\" /p:Version={packageVersion} /p:PackageVersion={packageVersion}",
+                $"pack \"{cosmosProjectPath}\" -c Release -o \"{packOutputDir}\" --verbosity normal /p:PackageVersion={packageVersion}",
                 timeoutMinutes: 10);
 
             localNugetPackagePath = packOutputDir;
         }
 
-        private async Task<string> CreateAndPublishTestProjectAsync(string projectName, string runtimeIdentifier, bool useProjectReference = false)
+        private async Task<string> CreateAndPublishTestProjectAsync(
+            string projectName,
+            string runtimeIdentifier,
+            bool useProjectReference = false,
+            string targetFramework = "net8.0",
+            string platformTarget = null,
+            bool directQueryPlanInteropReference = false)
         {
             string projectDir = Path.Combine(testProjectsRoot, projectName);
             Directory.CreateDirectory(projectDir);
@@ -301,10 +466,16 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
             string sourceDependencies = useProjectReference
                 ? $@"<ProjectReference Include=""{Path.Combine(GetRepositoryRoot(), "Microsoft.Azure.Cosmos", "Direct", "src", "Microsoft.Azure.Cosmos.Direct.csproj")}"" />
     <PackageReference Include=""Microsoft.HybridRow"" Version=""[$(HybridRowVersion)]"" />
-    <PackageReference Include=""Microsoft.Azure.Cosmos.QueryPlanInterop.Linux"" Version=""[$(QueryPlanInteropLinuxVersion)]"" />"
+    <PackageReference Include=""Microsoft.Azure.Cosmos.QueryPlanInterop"" Version=""[$(QueryPlanInteropVersion)]"" ExcludeAssets=""All"" GeneratePathProperty=""true"" />
+    <Content Include=""$(PkgMicrosoft_Azure_Cosmos_QueryPlanInterop)\runtimes\{runtimeIdentifier}\native\{(runtimeIdentifier.StartsWith("win", StringComparison.Ordinal) ? WindowsArm64LibraryName : LinuxLibraryName)}""
+             Condition=""'{runtimeIdentifier}' == 'linux-x64' Or '{runtimeIdentifier}' == 'linux-arm64' Or '{runtimeIdentifier}' == 'win-arm64'""
+             Link=""{(runtimeIdentifier.StartsWith("win", StringComparison.Ordinal) ? WindowsArm64LibraryName : LinuxLibraryName)}"" CopyToOutputDirectory=""PreserveNewest"" />"
                 : string.Empty;
             string sourceVersionImport = useProjectReference
                 ? $@"<Import Project=""{Path.Combine(GetRepositoryRoot(), "Directory.Build.props")}"" />"
+                : string.Empty;
+            string directQueryPlanInteropPackage = directQueryPlanInteropReference
+                ? @"<PackageReference Include=""Microsoft.Azure.Cosmos.QueryPlanInterop"" Version=""1.0.1"" />"
                 : string.Empty;
 
             // Create a simple console app project that references the SDK.
@@ -312,24 +483,109 @@ namespace Microsoft.Azure.Cosmos.Tests.MSBuild
   {sourceVersionImport}
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>{targetFramework}</TargetFramework>
+    <PlatformTarget>{platformTarget}</PlatformTarget>
+    <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
   <ItemGroup>
     {sdkReference}
     {sourceDependencies}
+    {directQueryPlanInteropPackage}
     <PackageReference Include=""Newtonsoft.Json"" Version=""13.0.3"" />
   </ItemGroup>
 </Project>");
 
             // Reflection exercises the packaged SDK's internal native planner without friend-assembly access.
             File.WriteAllText(programFile, @"
-if (System.Array.IndexOf(args, ""--verify-windows-query-planning"") >= 0)
+if (System.Array.IndexOf(args, ""--simulate-stall"") >= 0)
 {
-    System.Environment.SetEnvironmentVariable(""AZURE_COSMOS_BYPASS_QUERY_PARSING"", ""false"");
-    System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(Microsoft.Azure.Cosmos.CosmosClient).TypeHandle);
-    var providerType = typeof(Microsoft.Azure.Cosmos.CosmosClient).Assembly.GetType(
+    using (var process = System.Diagnostics.Process.GetCurrentProcess())
+    {
+        System.Console.WriteLine(""Timeout probe PID: "" + process.Id);
+    }
+    System.Console.WriteLine(""Timeout probe stdout"");
+    System.Console.Error.WriteLine(""Timeout probe stderr"");
+    System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);
+}
+if (args.Length > 1)
+{
+    throw new System.ArgumentException(""Expected a single verification mode."");
+}
+
+const string queryPlanInteropOptIn = ""AZURE_COSMOS_USE_QUERY_PLAN_INTEROP"";
+const string legacyLinuxOptIn = ""AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX"";
+System.Environment.SetEnvironmentVariable(legacyLinuxOptIn, null);
+string mode = args.Length == 0 ? string.Empty : args[0];
+string expectedAdapter;
+switch (mode)
+{
+    case """":
+        System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"");
+        return;
+    case ""--verify-windows-query-planning"":
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""true"");
+        expectedAdapter = ""WindowsX64QueryPlanInterop"";
+        break;
+    case ""--verify-linux-query-planning"":
+    case ""--verify-linux-query-planning-fallback"":
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""true"");
+        expectedAdapter = ""LinuxQueryPlanInterop"";
+        break;
+    case ""--verify-linux-legacy-query-planning"":
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, null);
+        System.Environment.SetEnvironmentVariable(legacyLinuxOptIn, ""true"");
+        expectedAdapter = ""LinuxQueryPlanInterop"";
+        break;
+    case ""--verify-windows-arm64-default"":
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, null);
+        expectedAdapter = ""WindowsX64QueryPlanInterop"";
+        break;
+    case ""--verify-windows-arm64-disabled"":
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""false"");
+        expectedAdapter = ""WindowsX64QueryPlanInterop"";
+        break;
+    case ""--verify-windows-arm64-invalid"":
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""1"");
+        expectedAdapter = ""WindowsX64QueryPlanInterop"";
+        break;
+    case ""--verify-windows-arm64-query-planning"":
+    case ""--verify-windows-arm64-fallback"":
+    case ""--verify-windows-arm64-force-bypass"":
+        System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn, ""TrUe"");
+        expectedAdapter = ""WindowsArm64QueryPlanInterop"";
+        break;
+    default:
+        throw new System.ArgumentException(""Unknown verification mode: "" + mode);
+}
+
+bool expectGateway = mode is not (""--verify-windows-query-planning""
+    or ""--verify-linux-query-planning""
+    or ""--verify-linux-legacy-query-planning""
+    or ""--verify-windows-arm64-query-planning"");
+System.Environment.SetEnvironmentVariable(""AZURE_COSMOS_BYPASS_QUERY_PARSING"",
+    mode == ""--verify-windows-arm64-force-bypass"" ? ""true"" : ""false"");
+System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(Microsoft.Azure.Cosmos.CosmosClient).TypeHandle);
+var sdkAssembly = typeof(Microsoft.Azure.Cosmos.CosmosClient).Assembly;
+var factory = sdkAssembly.GetType(""Microsoft.Azure.Cosmos.Query.Core.QueryPlan.QueryPlanInterop"", throwOnError: true)!;
+var instance = factory.GetProperty(""Instance"")!.GetValue(null)!;
+if (instance.GetType().Name != expectedAdapter)
+{
+    throw new System.InvalidOperationException(""Unexpected native adapter: "" + instance.GetType().Name);
+}
+
+var retriever = sdkAssembly.GetType(""Microsoft.Azure.Cosmos.Query.Core.QueryPlan.QueryPlanRetriever"", throwOnError: true)!;
+var bypass = retriever.GetMethod(""BypassQueryParsing"",
+    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!;
+if ((bool)bypass.Invoke(null, null)! != expectGateway)
+{
+    throw new System.InvalidOperationException(""Unexpected published native query-plan routing."");
+}
+
+if (!expectGateway)
+{
+    var providerType = sdkAssembly.GetType(
         ""Microsoft.Azure.Cosmos.Query.Core.QueryPlan.QueryPartitionProvider"", throwOnError: true)!;
     using var provider = (System.IDisposable)System.Activator.CreateInstance(
         providerType,
@@ -339,7 +595,7 @@ if (System.Array.IndexOf(args, ""--verify-windows-query-planning"") >= 0)
         ""{\""paths\"":[\""/pk\""],\""kind\"":\""Hash\"",\""version\"":2}"",
         getPlan.GetParameters()[1].ParameterType)!;
     string query = Newtonsoft.Json.JsonConvert.SerializeObject(
-        new { query = ""SELECT TOP 1 * FROM c WHERE c.pk = 'partition'"" });
+        new { query = ""SELECT TOP 1 * FROM c WHERE c.pk = 'partition-\u6771\u4eac\U0001f642'"" });
     var outcome = getPlan.Invoke(provider, new object?[]
     {
         query, partitionKey, null,
@@ -366,19 +622,39 @@ if (System.Array.IndexOf(args, ""--verify-windows-query-planning"") >= 0)
     }
 }
 
-bool expectGateway = System.Array.IndexOf(args, ""--verify-linux-query-planning-fallback"") >= 0;
-if (expectGateway || System.Array.IndexOf(args, ""--verify-linux-query-planning"") >= 0)
+if (mode.StartsWith(""--verify-windows-arm64-"", System.StringComparison.Ordinal))
 {
-    System.Environment.SetEnvironmentVariable(""AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX"", ""true"");
-    System.Environment.SetEnvironmentVariable(""AZURE_COSMOS_BYPASS_QUERY_PARSING"", ""false"");
-    System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(Microsoft.Azure.Cosmos.CosmosClient).TypeHandle);
-    var retriever = typeof(Microsoft.Azure.Cosmos.CosmosClient).Assembly.GetType(
-        ""Microsoft.Azure.Cosmos.Query.Core.QueryPlan.QueryPlanRetriever"", throwOnError: true)!;
-    var bypass = retriever.GetMethod(""BypassQueryParsing"",
-        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!;
-    if ((bool)bypass.Invoke(null, null)! != expectGateway)
+    using var process = System.Diagnostics.Process.GetCurrentProcess();
+    System.Diagnostics.ProcessModule? native = null;
+    foreach (System.Diagnostics.ProcessModule module in process.Modules)
     {
-        throw new System.InvalidOperationException(""Unexpected published Linux query-plan routing."");
+        if (System.String.Equals(module.ModuleName, ""Cosmos.QueryPlanInterop.dll"", System.StringComparison.OrdinalIgnoreCase))
+        {
+            native = module;
+        }
+    }
+    if ((native == null) != expectGateway)
+    {
+        throw new System.InvalidOperationException(""Unexpected Windows ARM64 native library load."");
+    }
+    if (native != null)
+    {
+        string expected = System.IO.Path.Combine(System.AppContext.BaseDirectory, ""Cosmos.QueryPlanInterop.dll"");
+        if (!System.IO.File.Exists(expected))
+        {
+            expected = System.IO.Path.Combine(System.AppContext.BaseDirectory, ""runtimes"", ""win-arm64"", ""native"", ""Cosmos.QueryPlanInterop.dll"");
+        }
+        if (!System.String.Equals(System.IO.Path.GetFullPath(expected), System.IO.Path.GetFullPath(native.FileName), System.StringComparison.OrdinalIgnoreCase))
+        {
+            throw new System.InvalidOperationException(""Unexpected native library path: "" + native.FileName);
+        }
+    }
+    System.Environment.SetEnvironmentVariable(queryPlanInteropOptIn,
+        expectedAdapter == ""WindowsArm64QueryPlanInterop"" ? ""false"" : ""true"");
+    if (!System.Object.ReferenceEquals(instance, factory.GetProperty(""Instance"")!.GetValue(null))
+        || (bool)bypass.Invoke(null, null)! != expectGateway)
+    {
+        throw new System.InvalidOperationException(""Native backend or routing changed after initialization."");
     }
 }
 System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"");");
@@ -386,16 +662,22 @@ System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"")
             // Publish the project
             string publishDir = Path.Combine(projectDir, "bin", "publish", runtimeIdentifier ?? "no-rid");
             string ridArgument = runtimeIdentifier != null ? $"-r {runtimeIdentifier} --self-contained false" : string.Empty;
+            // Keep RID-based native-asset selection without rebuilding the AnyCPU libraries into new RID directories.
+            string sourceArguments = useProjectReference
+                ? "--verbosity normal /p:AppendRuntimeIdentifierToOutputPath=false"
+                : string.Empty;
             await RunDotnetCommandAsync(
-                $"publish \"{projectFile}\" -c Release -o \"{publishDir}\" {ridArgument}".Trim(),
+                $"publish \"{projectFile}\" -c Release -o \"{publishDir}\" {ridArgument} {sourceArguments}".Trim(),
                 timeoutMinutes: 5);
 
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
+            if (targetFramework == "net8.0"
+                && RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
                 && (runtimeIdentifier == null
                     || (runtimeIdentifier == "linux-x64" && RuntimeInformation.ProcessArchitecture == Architecture.X64)
                     || (runtimeIdentifier == "linux-arm64" && RuntimeInformation.ProcessArchitecture == Architecture.Arm64)))
             {
                 await RunDotnetCommandAsync($"\"{Path.Combine(publishDir, projectName + ".dll")}\" --verify-linux-query-planning");
+                await RunDotnetCommandAsync($"\"{Path.Combine(publishDir, projectName + ".dll")}\" --verify-linux-legacy-query-planning");
                 string libraryPath = runtimeIdentifier != null
                     ? Path.Combine(publishDir, LinuxLibraryName)
                     : Path.Combine(
@@ -416,6 +698,32 @@ System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"")
                 }
             }
 
+            if (targetFramework == "net8.0"
+                && RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                && RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+                && (runtimeIdentifier == null || runtimeIdentifier == "win-arm64"))
+            {
+                string consumer = $"\"{Path.Combine(publishDir, projectName + ".dll")}\"";
+                foreach (string mode in new[] { "default", "disabled", "invalid", "force-bypass", "query-planning" })
+                {
+                    await RunDotnetCommandAsync($"{consumer} --verify-windows-arm64-{mode}");
+                }
+
+                string libraryPath = runtimeIdentifier == null
+                    ? Path.Combine(publishDir, "runtimes", "win-arm64", "native", WindowsArm64LibraryName)
+                    : Path.Combine(publishDir, WindowsArm64LibraryName);
+                string unavailablePath = libraryPath + ".disabled";
+                File.Move(libraryPath, unavailablePath);
+                try
+                {
+                    await RunDotnetCommandAsync($"{consumer} --verify-windows-arm64-fallback");
+                }
+                finally
+                {
+                    File.Move(unavailablePath, libraryPath);
+                }
+            }
+
             return publishDir;
         }
 
@@ -423,6 +731,9 @@ System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"")
         {
             Assert.IsTrue(Directory.Exists(publishPath), $"Publish directory does not exist: {publishPath}");
             this.AssertPublishOutputIsValid(publishPath, runtimeIdentifier);
+
+            Assert.AreEqual(0, Directory.GetFiles(publishPath, WindowsArm64LibraryName, SearchOption.AllDirectories).Length,
+                "Windows QueryPlanInterop must not be published for non-Windows runtimes.");
 
             foreach (string dll in WindowsNativeDlls)
             {
@@ -436,6 +747,23 @@ System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"")
         {
             Assert.IsTrue(Directory.Exists(publishPath), $"Publish directory does not exist: {publishPath}");
             this.AssertPublishOutputIsValid(publishPath, runtimeIdentifier);
+
+            string[] arm64Libraries = Directory.GetFiles(publishPath, WindowsArm64LibraryName, SearchOption.AllDirectories);
+            bool includesArm64 = runtimeIdentifier == "win-arm64" || runtimeIdentifier == "no RuntimeIdentifier";
+            Assert.AreEqual(includesArm64 ? 1 : 0, arm64Libraries.Length, "Do not publish QueryPlanInterop for Windows x64 or x86.");
+            if (includesArm64)
+            {
+                string expected = runtimeIdentifier == "win-arm64"
+                    ? Path.Combine(publishPath, WindowsArm64LibraryName)
+                    : Path.Combine(publishPath, "runtimes", "win-arm64", "native", WindowsArm64LibraryName);
+                Assert.AreEqual(expected, arm64Libraries[0]);
+                using BinaryReader reader = new BinaryReader(File.OpenRead(expected));
+                reader.BaseStream.Position = 0x3c;
+                uint peOffset = reader.ReadUInt32();
+                reader.BaseStream.Position = peOffset;
+                Assert.AreEqual(0x00004550U, reader.ReadUInt32(), "Expected a PE native library.");
+                Assert.AreEqual((ushort)0xaa64, reader.ReadUInt16(), "Expected native Windows ARM64, not x64 or ARM64EC.");
+            }
 
             foreach (string dll in WindowsNativeDlls)
             {
@@ -475,7 +803,7 @@ System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"")
             return currentDir;
         }
 
-        private static async Task<string> RunDotnetCommandAsync(string arguments, int timeoutMinutes = 5)
+        private static async Task<string> RunDotnetCommandAsync(string arguments, double timeoutMinutes = 5)
         {
             ProcessStartInfo processInfo = new ProcessStartInfo
             {
@@ -490,8 +818,9 @@ System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"")
             // Reused build nodes can keep redirected output pipes open after dotnet exits.
             processInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
 
+            TimeSpan timeout = TimeSpan.FromMinutes(timeoutMinutes);
             string commandLine = $"dotnet {arguments}";
-            Console.WriteLine($"Executing: {commandLine}");
+            WriteCommandOutput($"Executing (timeout {timeout.TotalMinutes} minutes): {commandLine}{Environment.NewLine}");
 
             Process process = Process.Start(processInfo);
             if (process == null)
@@ -501,18 +830,38 @@ System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"")
 
             using (process)
             {
-                Task<string> outputTask = process.StandardOutput.ReadToEndAsync();
-                Task<string> errorTask = process.StandardError.ReadToEndAsync();
+                Task<string> outputTask = CaptureCommandOutputAsync(process.StandardOutput, isError: false);
+                Task<string> errorTask = CaptureCommandOutputAsync(process.StandardError, isError: true);
 
-                bool exited = process.WaitForExit((int)TimeSpan.FromMinutes(timeoutMinutes).TotalMilliseconds);
-                if (!exited)
+                bool timedOut = false;
+                using CancellationTokenSource cancellation = new CancellationTokenSource(timeout);
+                try
                 {
-                    process.Kill();
-                    Assert.Fail($"Command timed out after {timeoutMinutes} minutes.\nCommand: {commandLine}");
+                    await process.WaitForExitAsync(cancellation.Token);
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                {
+                    timedOut = true;
+                    WriteCommandOutput($"Command timed out; terminating process tree: {commandLine}{Environment.NewLine}", isError: true);
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException) when (process.HasExited)
+                    {
+                        // The process exited while the timeout was firing.
+                    }
+
+                    await process.WaitForExitAsync();
                 }
 
                 string output = await outputTask;
                 string error = await errorTask;
+
+                if (timedOut)
+                {
+                    Assert.Fail($"Command timed out after {timeout.TotalMinutes} minutes.\nCommand: {commandLine}\nOutput: {output}\nError: {error}");
+                }
 
                 if (process.ExitCode != 0)
                 {
@@ -520,8 +869,40 @@ System.Console.WriteLine(""Test app for verifying Cosmos SDK package behavior"")
                 }
 
                 Assert.IsTrue(string.IsNullOrEmpty(error), $"Command had unexpected error output.\nCommand: {commandLine}\nError: {error}");
-                Console.WriteLine($"Command succeeded: {commandLine}");
+                WriteCommandOutput($"Command succeeded: {commandLine}{Environment.NewLine}");
                 return output;
+            }
+        }
+
+        private static async Task<string> CaptureCommandOutputAsync(StreamReader reader, bool isError)
+        {
+            StringBuilder captured = new StringBuilder();
+            char[] buffer = new char[4096];
+            int count;
+            while ((count = await reader.ReadAsync(buffer, 0, buffer.Length)) > 0)
+            {
+                string text = new string(buffer, 0, count);
+                captured.Append(text);
+                WriteCommandOutput(text, isError);
+            }
+
+            return captured.ToString();
+        }
+
+        private static void WriteCommandOutput(string text, bool isError = false)
+        {
+            lock (CommandOutputLock)
+            {
+                TextWriter console = isError ? Console.Error : Console.Out;
+                console.Write(text);
+                console.Flush();
+
+                // MSTest buffers Console output; CI tails this optional log independently.
+                string logPath = Environment.GetEnvironmentVariable(CommandOutputLogEnvironmentVariable);
+                if (!string.IsNullOrEmpty(logPath))
+                {
+                    File.AppendAllText(logPath, text);
+                }
             }
         }
     }

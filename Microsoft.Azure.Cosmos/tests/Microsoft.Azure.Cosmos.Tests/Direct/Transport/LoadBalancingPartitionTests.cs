@@ -19,6 +19,46 @@ namespace Microsoft.Azure.Cosmos.Test
     [TestClass]
     public class LoadBalancingPartitionTests
     {
+        [TestMethod]
+        public async Task RequestAsync_WhenChannelBecomesUnhealthy_ReplacesChannel()
+        {
+            Uri address = new Uri("rntbd://localhost:14000");
+            bool healthy = true;
+            Mock<IChannel> first = new();
+            Mock<IChannel> replacement = new();
+            first.SetupGet(x => x.Healthy).Returns(() => healthy);
+            replacement.SetupGet(x => x.Healthy).Returns(true);
+            StoreResponse firstResponse = new StoreResponse { Status = 200 };
+            StoreResponse replacementResponse = new StoreResponse { Status = 201 };
+            first.Setup(x => x.RequestAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<TransportAddressUri>(),
+                It.IsAny<ResourceOperation>(), It.IsAny<Guid>(), It.IsAny<TransportRequestStats>()))
+                .ReturnsAsync(firstResponse);
+            replacement.Setup(x => x.RequestAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<TransportAddressUri>(),
+                It.IsAny<ResourceOperation>(), It.IsAny<Guid>(), It.IsAny<TransportRequestStats>()))
+                .ReturnsAsync(replacementResponse);
+            int created = 0;
+            using LoadBalancingPartition partition = new(
+                address, this.BuildChannelProperties(maximumChannels: 1), true,
+                (_, _, _, _, _, _, _) => ++created == 1 ? first.Object : replacement.Object);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Read, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+
+            Assert.AreSame(firstResponse, await partition.RequestAsync(
+                request, new TransportAddressUri(address), ResourceOperation.ReadDocument,
+                Guid.NewGuid(), new TransportRequestStats()));
+            healthy = false;
+            Assert.AreSame(replacementResponse, await partition.RequestAsync(
+                request, new TransportAddressUri(address), ResourceOperation.ReadDocument,
+                Guid.NewGuid(), new TransportRequestStats()));
+
+            Assert.AreEqual(2, created);
+            first.Verify(x => x.Close(), Times.Once);
+            first.Verify(x => x.RequestAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<TransportAddressUri>(),
+                It.IsAny<ResourceOperation>(), It.IsAny<Guid>(), It.IsAny<TransportRequestStats>()), Times.Once);
+            replacement.Verify(x => x.RequestAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<TransportAddressUri>(),
+                It.IsAny<ResourceOperation>(), It.IsAny<Guid>(), It.IsAny<TransportRequestStats>()), Times.Once);
+        }
+
         /// <summary>
         /// Test to validate that, when the provided channel override delegate returns a null value, the OpenChannelAsync() throws
         /// an argument null exception.

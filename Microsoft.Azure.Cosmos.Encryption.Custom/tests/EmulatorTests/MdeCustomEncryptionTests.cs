@@ -3006,12 +3006,6 @@ cancellationToken) =>
                 this.ThrowIfFail(dataEncryptionKeyId);
                 return await this.encryptor.EncryptAsync(plainText, dataEncryptionKeyId, encryptionAlgorithm, cancellationToken);
             }
-
-            public override async Task<DataEncryptionKey> GetEncryptionKeyAsync(string dataEncryptionKeyId, string encryptionAlgorithm, CancellationToken cancellationToken = default)
-            {
-                this.ThrowIfFail(dataEncryptionKeyId);
-                return await this.encryptor.GetEncryptionKeyAsync(dataEncryptionKeyId, encryptionAlgorithm, cancellationToken);
-            }
         }
 
 

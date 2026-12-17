@@ -6,6 +6,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 {
     using System;
     using System.Diagnostics;
+#if !NET8_0_OR_GREATER
+    using System.Runtime.CompilerServices;
+#endif
     using System.Security.Cryptography;
     using System.Text;
 
@@ -71,6 +74,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// <param name="buffer2Index">index in second buffer</param>
         /// <param name="lengthToCompare">length to compare</param>
         /// <returns>returns true if both the arrays have the same byte values else returns false</returns>
+#if !NET8_0_OR_GREATER
+        // Prevent inlining from bypassing the fallback's optimization guard.
+        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+#endif
         internal static bool CompareBytes(byte[] buffer1, byte[] buffer2, int buffer2Index, int lengthToCompare)
         {
             if (buffer1 == null || buffer2 == null)
@@ -78,22 +85,27 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 return false;
             }
 
-            Debug.Assert(buffer1.Length >= lengthToCompare, "invalid lengthToCompare");
-            Debug.Assert(buffer2Index > -1 && buffer2Index < buffer2.Length, "invalid index");
-            if ((buffer2.Length - buffer2Index) < lengthToCompare)
+            if (lengthToCompare < 0 || lengthToCompare > buffer1.Length ||
+                buffer2Index < 0 || buffer2Index > buffer2.Length ||
+                lengthToCompare > buffer2.Length - buffer2Index)
             {
                 return false;
             }
 
-            for (int index = 0; index < buffer1.Length && index < lengthToCompare; ++index)
+#if NET8_0_OR_GREATER
+            return CryptographicOperations.FixedTimeEquals(
+                buffer1.AsSpan(0, lengthToCompare),
+                buffer2.AsSpan(buffer2Index, lengthToCompare));
+#else
+            // Compare every authentication-tag byte without a data-dependent early exit.
+            int accumulatedDifference = 0;
+            for (int index = 0; index < lengthToCompare; ++index)
             {
-                if (buffer1[index] != buffer2[buffer2Index + index])
-                {
-                    return false;
-                }
+                accumulatedDifference |= buffer1[index] ^ buffer2[buffer2Index + index];
             }
 
-            return true;
+            return accumulatedDifference == 0;
+#endif
         }
 
         /// <summary>

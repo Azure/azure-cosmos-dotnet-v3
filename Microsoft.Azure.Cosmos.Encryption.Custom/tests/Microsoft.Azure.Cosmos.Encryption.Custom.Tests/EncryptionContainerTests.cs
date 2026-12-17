@@ -45,6 +45,76 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [DataTestMethod]
+        [DataRow("Create", HttpStatusCode.Created)]
+        [DataRow("Replace", HttpStatusCode.OK)]
+        [DataRow("Upsert", HttpStatusCode.OK)]
+        public async Task EncryptableItem_WriteWithoutResponseContent_PreservesSuccessfulResponse(
+            string operation,
+            HttpStatusCode statusCode)
+        {
+            using ResponseMessage innerResponse = new (statusCode);
+            using EncryptableItemStream item = CreateEncryptableStreamItem();
+
+            ItemResponse<EncryptableItemStream> response = await this.WriteEncryptableItemAsync(
+                operation, item, innerResponse);
+
+            Assert.AreEqual(statusCode, response.StatusCode);
+            Assert.AreSame(item, response.Resource);
+            Assert.AreSame(innerResponse.Headers, response.Headers);
+            Assert.ThrowsException<InvalidOperationException>(() => _ = item.DecryptableItem);
+        }
+
+        [DataTestMethod]
+        [DataRow("Create", HttpStatusCode.Conflict, false)]
+        [DataRow("Create", HttpStatusCode.Conflict, true)]
+        [DataRow("Replace", HttpStatusCode.NotFound, false)]
+        [DataRow("Replace", HttpStatusCode.NotFound, true)]
+        [DataRow("Upsert", HttpStatusCode.TooManyRequests, false)]
+        [DataRow("Upsert", HttpStatusCode.TooManyRequests, true)]
+        public async Task EncryptableItem_WriteWithBodylessError_PreservesServiceError(
+            string operation,
+            HttpStatusCode statusCode,
+            bool enableContentResponseOnWrite)
+        {
+            using ResponseMessage innerResponse = new (statusCode);
+            innerResponse.Headers.Add("x-ms-activity-id", "typed-write-error");
+            innerResponse.Headers.Add("x-ms-substatus", "1000");
+            innerResponse.Headers.Add("x-ms-request-charge", "1.25");
+            innerResponse.Headers.Add("x-ms-retry-after-ms", "1500");
+            using EncryptableItemStream item = CreateEncryptableStreamItem();
+
+            CosmosException exception = await Assert.ThrowsExceptionAsync<CosmosException>(() =>
+                this.WriteEncryptableItemAsync(operation, item, innerResponse, enableContentResponseOnWrite));
+
+            Assert.AreEqual(statusCode, exception.StatusCode);
+            Assert.AreEqual("typed-write-error", exception.ActivityId);
+            Assert.AreEqual(1000, exception.SubStatusCode);
+            Assert.AreEqual(1.25, exception.RequestCharge);
+            Assert.AreEqual(TimeSpan.FromMilliseconds(1500), exception.RetryAfter);
+            Assert.IsNotNull(exception.Diagnostics);
+            Assert.ThrowsException<ObjectDisposedException>(() => innerResponse.Content = null);
+            Assert.ThrowsException<InvalidOperationException>(() => _ = item.DecryptableItem);
+        }
+
+        [DataTestMethod]
+        [DataRow("Create")]
+        [DataRow("Replace")]
+        [DataRow("Upsert")]
+        public async Task EncryptableItem_WriteWithBodylessError_PreservesExistingCosmosException(string operation)
+        {
+            using ResponseMessage innerResponse = new (HttpStatusCode.TooManyRequests, errorMessage: "synthetic throttling");
+            CosmosException expected = Assert.ThrowsException<CosmosException>(() => innerResponse.EnsureSuccessStatusCode());
+            using EncryptableItemStream item = CreateEncryptableStreamItem();
+
+            CosmosException exception = await Assert.ThrowsExceptionAsync<CosmosException>(() =>
+                this.WriteEncryptableItemAsync(operation, item, innerResponse));
+
+            Assert.AreSame(expected, exception);
+            StringAssert.Contains(exception.Message, "synthetic throttling");
+            Assert.ThrowsException<ObjectDisposedException>(() => innerResponse.Content = null);
+        }
+
+        [DataTestMethod]
         [DynamicData(nameof(GetSupportedJsonProcessorsData), DynamicDataSourceType.Method)]
         public async Task GetItemQueryStreamIterator_ReturnsEncryptionFeedIteratorAsync(string jsonProcessor)
         {
@@ -445,6 +515,49 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 "With UseStreamingJsonProcessingByDefault and null requestOptions, change feed iterator should use Stream processor.");
         }
 #endif
+
+        private static EncryptableItemStream CreateEncryptableStreamItem() =>
+            new (new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"doc1\",\"pk\":\"pk1\"}")));
+
+        private Task<ItemResponse<EncryptableItemStream>> WriteEncryptableItemAsync(
+            string operation,
+            EncryptableItemStream item,
+            ResponseMessage response,
+            bool enableContentResponseOnWrite = false)
+        {
+            PartitionKey partitionKey = new ("pk1");
+            EncryptionItemRequestOptions options = new ()
+            {
+                EnableContentResponseOnWrite = enableContentResponseOnWrite,
+                EncryptionOptions = new EncryptionOptions
+                {
+                    DataEncryptionKeyId = "key",
+                    EncryptionAlgorithm = CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized,
+                    PathsToEncrypt = Array.Empty<string>(),
+                },
+            };
+
+            switch (operation)
+            {
+                case "Create":
+                    this.innerContainerMock
+                        .Setup(c => c.CreateItemStreamAsync(It.IsAny<Stream>(), partitionKey, options, It.IsAny<CancellationToken>()))
+                        .ReturnsAsync(response);
+                    return this.encryptionContainer.CreateItemAsync(item, partitionKey, options);
+                case "Replace":
+                    this.innerContainerMock
+                        .Setup(c => c.ReplaceItemStreamAsync(It.IsAny<Stream>(), "doc1", partitionKey, options, It.IsAny<CancellationToken>()))
+                        .ReturnsAsync(response);
+                    return this.encryptionContainer.ReplaceItemAsync(item, "doc1", partitionKey, options);
+                case "Upsert":
+                    this.innerContainerMock
+                        .Setup(c => c.UpsertItemStreamAsync(It.IsAny<Stream>(), partitionKey, options, It.IsAny<CancellationToken>()))
+                        .ReturnsAsync(response);
+                    return this.encryptionContainer.UpsertItemAsync(item, partitionKey, options);
+                default:
+                    throw new AssertFailedException($"Unknown operation: {operation}");
+            }
+        }
 
         private static EncryptionContainer CreateEncryptionContainer(
             out Mock<Container> innerContainerMock,

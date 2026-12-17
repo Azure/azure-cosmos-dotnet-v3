@@ -15,6 +15,10 @@ Microsoft.Azure.Cosmos/src/Spatial @neildsh @adityasa @sboshra @kirankumarkolli 
 Microsoft.Azure.Cosmos/tests @khdang @sboshra @adityasa @neildsh @kirankumarkolli @FabianMeiswinkel @kushagraThapar @jeet1995 @kundadebdatta @xinlian12 @Azure/azure-cosmos-sdk
 Microsoft.Azure.Cosmos.Samples @khdang @sboshra @adityasa @neildsh @kirankumarkolli @FabianMeiswinkel @kushagraThapar @jeet1995 @kundadebdatta @xinlian12 @Azure/azure-cosmos-sdk
 
+# Encryption contributors can approve changes to either encryption package.
+/Microsoft.Azure.Cosmos.Encryption/ @juraj-blazek @adamnova @MartinSarkany @Azure/azure-cosmos-sdk
+/Microsoft.Azure.Cosmos.Encryption.Custom/ @juraj-blazek @adamnova @MartinSarkany @Azure/azure-cosmos-sdk
+
 # Order is important; the last matching pattern takes the most precedence
 Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.Tests/Contracts @kirankumarkolli @FabianMeiswinkel @kushagraThapar @jeet1995 @kundadebdatta @xinlian12 @Azure/azure-cosmos-sdk
 Microsoft.Azure.Cosmos/tests/Microsoft.Azure.Cosmos.EmulatorTests/Contracts @kirankumarkolli @FabianMeiswinkel @kushagraThapar @jeet1995 @kundadebdatta @xinlian12 @Azure/azure-cosmos-sdk
