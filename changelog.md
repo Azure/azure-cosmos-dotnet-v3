@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Bugs Fixed
 
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
+- Feed Range: Parsing an empty cross-feed range state JSON array now returns a format error instead of throwing an argument exception; see [PR 6325](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6325).
 
 #### Other Changes
 
