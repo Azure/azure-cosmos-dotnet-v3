@@ -239,6 +239,7 @@ namespace Microsoft.Azure.Documents
             this.LocationIndexToRoute = null;
             this.LocationEndpointToRoute = null;
             this.UsePreferredLocations = null;
+            this.RegionName = null;
         }
 
         public bool? UsePreferredLocations { get; private set; }

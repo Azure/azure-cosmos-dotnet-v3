@@ -88,6 +88,10 @@ namespace Microsoft.Azure.Cosmos
                 {
                     request.RequestContext.RegionName = regionName;
                 }
+                else
+                {
+                    request.RequestContext.RegionName = null;
+                }
 
                 // The PartitionKeyRange is resolved up-front when either per partition automatic
                 // failover / circuit breaker needs it to pin the override location, or a subclass
