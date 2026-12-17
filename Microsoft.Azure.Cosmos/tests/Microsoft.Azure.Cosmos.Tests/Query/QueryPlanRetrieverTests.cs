@@ -31,6 +31,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
     using Newtonsoft.Json.Linq;
 
     [TestClass]
+    [DoNotParallelize]
     public class QueryPlanRetrieverTests
     {
         private static readonly IDictionary<string, object> DefaultQueryEngineConfiguration =
@@ -68,20 +69,27 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             Version = PartitionKeyDefinitionVersion.V2
         };
 
-        private string originalUseQueryInterop;
+        private string originalLinuxQueryPlanInterop;
+        private string originalQueryPlanInterop;
 
         [TestInitialize]
         public void TestInitialize()
         {
             // Local query planning is opt-in on Linux; other platforms ignore this variable.
-            this.originalUseQueryInterop = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryInterop);
-            Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, "true");
+            this.originalLinuxQueryPlanInterop = Environment.GetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop);
+            this.originalQueryPlanInterop = Environment.GetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop);
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, null);
+            }
+            Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, "true");
         }
 
         [TestCleanup]
         public void TestCleanup()
         {
-            Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryInterop, this.originalUseQueryInterop);
+            Environment.SetEnvironmentVariable(ConfigurationManager.UseLinuxQueryPlanInterop, this.originalLinuxQueryPlanInterop);
+            Environment.SetEnvironmentVariable(ConfigurationManager.UseQueryPlanInterop, this.originalQueryPlanInterop);
         }
 
         [TestMethod]

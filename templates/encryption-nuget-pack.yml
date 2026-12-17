@@ -60,6 +60,12 @@ jobs:
       inputs:
         BuildDropPath: '$(Build.ArtifactStagingDirectory)/bin/AnyCPU/$(BuildConfiguration)/Microsoft.Azure.Cosmos.Encryption'
 
+  - task: PublishBuildArtifacts@1
+    displayName: 'Publish Artifacts: Microsoft.Azure.Cosmos.Encryption'
+    inputs:
+      artifactName: Microsoft.Azure.Cosmos.Encryption
+
+  - ${{ if eq(parameters.ReleasePackage, true) }}:
     - ${{ if ne(parameters.BlobVersion, '') }}:
       - task: AzureFileCopy@6
         displayName: 'Copy Artifacts to Azure SDK Release blob storage'
@@ -72,8 +78,3 @@ jobs:
           ContainerName: 'drops'
           BlobPrefix: 'cosmosdb/csharp/encryption/$(BlobVersion)'
           CleanTargetBeforeCopy: ${{ parameters.CleanupFolder }}
-
-  - task: PublishBuildArtifacts@1
-    displayName: 'Publish Artifacts: Microsoft.Azure.Cosmos.Encryption'
-    inputs:
-      artifactName: Microsoft.Azure.Cosmos.Encryption
