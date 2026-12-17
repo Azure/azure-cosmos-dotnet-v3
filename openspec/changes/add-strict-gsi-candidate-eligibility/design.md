@@ -17,6 +17,7 @@ The service metadata used by this provider does not expose a configurable synchr
 **Non-Goals:**
 
 - Source-query predicate extraction or query-shape routing decisions.
+- `IN` predicate eligibility; the V1 contract permits direct `=` predicates only.
 - GSI lookup execution, ranking, continuation tokens, or fallback.
 - Backend metadata or ServiceInterop changes.
 - Cache ownership, expiration, or metadata refresh changes.
@@ -35,6 +36,8 @@ The service metadata used by this provider does not expose a configurable synchr
 5. **Keep the first RID occurrence.** A `HashSet<string>` in discovery skips later duplicate references before resolution, preserving deterministic source-reference order without sorting or additional data structures.
 
 6. **Treat discovered candidates as Eventual.** The normalized metadata continues to use the provider's existing Eventual contract. Candidates not marked `Online` are rejected.
+
+7. **Keep query eligibility equality-only.** This PR does not implement query-shape extraction, but the V1 contract it prepares for permits direct `=` predicates only. `IN` support is deferred.
 
 ## Risks / Trade-offs
 

@@ -15,3 +15,4 @@
 
 - [x] 3.1 Apply the changelog classifier and document this internal disabled-by-default change in the PR template.
 - [x] 3.2 Run focused unit tests, formatting checks, and diff review.
+- [x] 3.3 Clarify that V1 query eligibility supports direct `=` predicates only and defers `IN`.

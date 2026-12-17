@@ -10,6 +10,7 @@ V1 global secondary index lookup routing needs a small, deterministic SDK-side g
 - Deduplicate eligible candidates by RID, enforce the existing candidate bound, and preserve deterministic selection and rejection behavior.
 - Add focused unit tests for the accepted shape and representative rejection cases.
 - Keep query analysis, lookup execution, continuation tokens, backend metadata changes, ServiceInterop changes, and metadata refresh behavior out of scope.
+- Limit the V1 query-eligibility contract to direct `=` predicates; `IN` predicate support is deferred.
 
 ## Capabilities
 
