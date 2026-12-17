@@ -567,7 +567,8 @@ Sequence of steps:
                     useSessionToken: false,
                     readMode: ReadMode.Strong,
                     checkMinLSN: false,
-                    forceReadAll: false);
+                    forceReadAll: false,
+                    leaseNotFoundThreshold: 0);
 
                 if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
                 {
@@ -688,7 +689,8 @@ Sequence of steps:
                     useSessionToken: false,
                     readMode: ReadMode.Strong,
                     checkMinLSN: false,
-                    forceReadAll: false);
+                    forceReadAll: false,
+                    leaseNotFoundThreshold: 0);
                 barrierRequestStopWatch.Stop();
 
                 // Pivot to primary-only if any 410/1022 seen

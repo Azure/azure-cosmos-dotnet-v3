@@ -13,6 +13,8 @@ namespace Microsoft.Azure.Documents
 
     internal sealed class StoreReader
     {
+        private const int ReadAnyLeaseNotFoundThreshold = 2;
+
         private readonly TransportClient transportClient;
         private readonly AddressSelector addressSelector;
         private readonly IAddressEnumerator addressEnumerator;
@@ -53,6 +55,7 @@ namespace Microsoft.Azure.Documents
         /// <param name="readMode"> Read mode </param>
         /// <param name="checkMinLSN"> set minimum required session lsn </param>
         /// <param name="forceReadAll"> reads from all available replicas to gather result from readsToRead number of replicas </param>
+        /// <param name="leaseNotFoundThreshold">Override the secondary failure threshold for barrier probes. Zero leaves lease handling to the writer.</param>
         /// <returns> ReadReplicaResult which indicates the LSN and whether Quorum was Met / Not Met etc </returns>
         public async Task<IList<ReferenceCountedDisposable<StoreResult>>> ReadMultipleReplicaAsync(
             DocumentServiceRequest entity,
@@ -62,15 +65,18 @@ namespace Microsoft.Azure.Documents
             bool useSessionToken,
             ReadMode readMode,
             bool checkMinLSN = false,
-            bool forceReadAll = false)
+            bool forceReadAll = false,
+            int? leaseNotFoundThreshold = null)
         {
             entity.RequestContext.TimeoutHelper.ThrowGoneIfElapsed();
+
+            int threshold = leaseNotFoundThreshold ?? (readMode == ReadMode.Any ? ReadAnyLeaseNotFoundThreshold : replicaCountToRead);
 
             string originalSessionToken = entity.Headers[HttpConstants.HttpHeaders.SessionToken];
             try
             {
                 using ReadReplicaResult readQuorumResult = await this.ReadMultipleReplicasInternalAsync(
-                    entity, includePrimary, replicaCountToRead, requiresValidLsn, useSessionToken, readMode, checkMinLSN, forceReadAll);
+                    entity, includePrimary, replicaCountToRead, requiresValidLsn, useSessionToken, readMode, threshold, checkMinLSN, forceReadAll);
                 if (entity.RequestContext.PerformLocalRefreshOnGoneException &&
                     readQuorumResult.RetryWithForceRefresh &&
                     !entity.RequestContext.ForceRefreshAddressCache)
@@ -85,6 +91,7 @@ namespace Microsoft.Azure.Documents
                         requiresValidLsn: requiresValidLsn,
                         useSessionToken: useSessionToken,
                         readMode: readMode,
+                        leaseNotFoundThreshold: threshold,
                         checkMinLSN: false,
                         forceReadAll: forceReadAll);
                     return readQuorumResultSecondCall.StoreResultList.GetValueAndDereference();
@@ -156,6 +163,7 @@ namespace Microsoft.Azure.Documents
         /// <param name="requiresValidLsn"> flag to indicate whether a valid lsn is required to consider a response as valid </param>
         /// <param name="useSessionToken"> flag to indicate whether to use session token </param>
         /// <param name="readMode"> Read mode </param>
+        /// <param name="leaseNotFoundThreshold">Secondary lease failures needed to stop this read, or zero for write barriers.</param>
         /// <param name="checkMinLSN"> set minimum required session lsn </param>
         /// <param name="forceReadAll"> will read from all available replicas to put together result from readsToRead number of replicas </param>
         /// <returns> ReadReplicaResult which indicates the LSN and whether Quorum was Met / Not Met etc </returns>
@@ -165,6 +173,7 @@ namespace Microsoft.Azure.Documents
             bool requiresValidLsn,
             bool useSessionToken,
             ReadMode readMode,
+            int leaseNotFoundThreshold,
             bool checkMinLSN = false,
             bool forceReadAll = false)
         {
@@ -175,7 +184,7 @@ namespace Microsoft.Azure.Documents
 
             string requestedCollectionRid = entity.RequestContext.ResolvedCollectionRid;
 
-            (IReadOnlyList<TransportAddressUri> resolveApiResults, IReadOnlyList<string> replicaHealthStatuses) = await this.addressSelector.ResolveAllTransportAddressUriAsync(
+            (IReadOnlyList<TransportAddressUri> resolveApiResults, IReadOnlyList<string> replicaHealthStatuses, TransportAddressUri primaryUri) = await this.addressSelector.ResolveAllTransportAddressUriAsync(
                      entity,
                      includePrimary,
                      entity.RequestContext.ForceRefreshAddressCache);
@@ -205,6 +214,7 @@ namespace Microsoft.Azure.Documents
             }
 
             int replicasToRead = replicaCountToRead;
+            int secondaryLeaseFailures = 0;
 
             string clientVersion = entity.Headers[HttpConstants.HttpHeaders.Version];
             bool enforceSessionCheck = !string.IsNullOrEmpty(clientVersion) && VersionUtility.IsLaterThan(clientVersion, HttpConstants.VersionDates.v2016_05_30);
@@ -273,6 +283,7 @@ namespace Microsoft.Azure.Documents
                     }
                 }
 
+                GoneException leaseFailure = null;
                 foreach (KeyValuePair<Task<(StoreResponse response, DateTime endTime)>, (TransportAddressUri uri, DateTime startTime)> readTaskValuePair in readStoreTasks)
                 {
                     Task<(StoreResponse response, DateTime endTime)> readTask = readTaskValuePair.Key;
@@ -335,6 +346,32 @@ namespace Microsoft.Azure.Documents
                             StoreResult.VerifyCanContinueOnException(storeResult.Exception);
                         }
 
+                        // Refresh the cache for future requests even if this read short-circuits below.
+                        if (storeResult.StatusCode == StatusCodes.Gone && storeResult.SubStatusCode != SubStatusCodes.NameCacheIsStale)
+                        {
+                            hasGoneException = true;
+                            this.StartBackgroundAddressRefreshOnce(entity);
+                        }
+
+                        if (leaseNotFoundThreshold > 0 && BarrierRequestHelper.IsGoneLeaseNotFound(storeResult))
+                        {
+                            // Count across batches: ReadAny contacts one replica at a time. A primary failure is decisive.
+                            if (targetUri.Equals(primaryUri) || ++secondaryLeaseFailures >= leaseNotFoundThreshold)
+                            {
+                                leaseFailure ??= new GoneException(storeResult.Exception, storeResult.SubStatusCode);
+                                continue;
+                            }
+
+                            // Full barrier probes can return a secondary lease response to QuorumReader for its
+                            // primary-only check. Otherwise 410/1022 cannot satisfy a read, even without LSN validation.
+                            if (!forceReadAll)
+                            {
+                                exceptionToThrow = storeResult.Exception;
+                                subStatusCodeForException = storeResult.SubStatusCode;
+                                continue;
+                            }
+                        }
+
                         // Valid results including exceptionless failures with required valid LSN
                         if (storeResult.IsValid
                             && (!entity.IsValidStatusCodeForExceptionlessRetry((int)storeResult.StatusCode, storeResult.SubStatusCode) || !requiresValidLsn || storeResult.LSN > 0))
@@ -356,16 +393,14 @@ namespace Microsoft.Azure.Documents
                                 sessionNotFoundStoreResult = disposableStoreResult.TryAddReference();
                             }
                         }
-
-                        hasGoneException |= storeResult.StatusCode == StatusCodes.Gone && storeResult.SubStatusCode != SubStatusCodes.NameCacheIsStale;
                     }
+                }
 
-                    // Perform address refresh in the background as soon as we hit a GoneException
-                    if (hasGoneException && !entity.RequestContext.PerformedBackgroundAddressRefresh)
-                    {
-                        this.addressSelector.StartBackgroundAddressRefresh(entity);
-                        entity.RequestContext.PerformedBackgroundAddressRefresh = true;
-                    }
+                // Finish recording and disposing this batch, but do not retry locally.
+                if (leaseFailure != null)
+                {
+                    sessionNotFoundStoreResult?.Dispose();
+                    throw leaseFailure;
                 }
 
                 if (storeResultList.Count >= replicaCountToRead)
@@ -416,6 +451,15 @@ namespace Microsoft.Azure.Documents
             return new ReadReplicaResult(false, storeResultList.GetValueAndDereference());
         }
 
+        private void StartBackgroundAddressRefreshOnce(DocumentServiceRequest entity)
+        {
+            if (!entity.RequestContext.PerformedBackgroundAddressRefresh)
+            {
+                this.addressSelector.StartBackgroundAddressRefresh(entity);
+                entity.RequestContext.PerformedBackgroundAddressRefresh = true;
+            }
+        }
+
         private async Task<ReadReplicaResult> ReadPrimaryInternalAsync(
             DocumentServiceRequest entity,
             bool requiresValidLsn,
@@ -458,11 +502,17 @@ namespace Microsoft.Azure.Documents
 
             if (storeResult.Target.StatusCode == StatusCodes.Gone && storeResult.Target.SubStatusCode != SubStatusCodes.NameCacheIsStale)
             {
-                if (isRetryAfterRefresh ||
+                bool leaseNotFound = storeResult.Target.SubStatusCode == SubStatusCodes.LeaseNotFound;
+                if (leaseNotFound && !entity.RequestContext.ForceRefreshAddressCache)
+                {
+                    this.StartBackgroundAddressRefreshOnce(entity);
+                }
+
+                if (leaseNotFound ||
+                    isRetryAfterRefresh ||
                     !entity.RequestContext.PerformLocalRefreshOnGoneException ||
                     entity.RequestContext.ForceRefreshAddressCache)
                 {
-                    // We can throw the exception if we have already performed an address refresh or if PerformLocalRefreshOnGoneException is false
                     throw new GoneException(RMResources.Gone, storeResult.Target.SubStatusCode);
                 }
 

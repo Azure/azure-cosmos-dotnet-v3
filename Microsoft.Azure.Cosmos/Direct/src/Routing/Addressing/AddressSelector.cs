@@ -30,17 +30,18 @@ namespace Microsoft.Azure.Documents
         /// <param name="request">An instance of <see cref="DocumentServiceRequest"/> containing the request payload.</param>
         /// <param name="includePrimary">A boolean flag indicating if the primary replica needed to be included while resolving the addresses.</param>
         /// <param name="forceRefresh">A boolean flag indicating if force refresh was requested.</param>
-        /// <returns></returns>
-        public async Task<(IReadOnlyList<TransportAddressUri>, IReadOnlyList<string>)> ResolveAllTransportAddressUriAsync(
+        /// <returns>The selected addresses, health statuses and primary (if included) from the same resolution.</returns>
+        public async Task<(IReadOnlyList<TransportAddressUri>, IReadOnlyList<string>, TransportAddressUri)> ResolveAllTransportAddressUriAsync(
             DocumentServiceRequest request,
             bool includePrimary,
             bool forceRefresh)
         {
             PerProtocolPartitionAddressInformation partitionPerProtocolAddress = await this.ResolveAddressesAsync(request, forceRefresh);
 
-            return includePrimary
-                ? (partitionPerProtocolAddress.ReplicaTransportAddressUris, partitionPerProtocolAddress.ReplicaTransportAddressUrisHealthState)
-                : (partitionPerProtocolAddress.NonPrimaryReplicaTransportAddressUris, partitionPerProtocolAddress.ReplicaTransportAddressUrisHealthState);
+            return (
+                includePrimary ? partitionPerProtocolAddress.ReplicaTransportAddressUris : partitionPerProtocolAddress.NonPrimaryReplicaTransportAddressUris,
+                partitionPerProtocolAddress.ReplicaTransportAddressUrisHealthState,
+                includePrimary ? partitionPerProtocolAddress.PrimaryReplicaTransportAddressUri : null);
         }
 
         public async Task<TransportAddressUri> ResolvePrimaryTransportAddressUriAsync(
