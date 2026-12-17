@@ -508,41 +508,54 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
             CoalesceDuplicateRids(queryResults);
 
-            if (scoreCombinationKind == ScoreCombinationKind.CombinedScore)
+            switch (scoreCombinationKind)
             {
-                TryCatch tryComputeScores = ComputeCombinedScores(componentRankingInfos, queryResults);
-                if (tryComputeScores.Failed)
-                {
-                    return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryComputeScores.Exception);
-                }
-            }
-            else
-            {
-                TryCatch<IReadOnlyList<List<ScoreTuple>>> tryGetComponentScores = BuildComponentScoreLists(queryResults, queryPipelineStages.Count);
-                if (tryGetComponentScores.Failed)
-                {
-                    return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryGetComponentScores.Exception);
-                }
+                case ScoreCombinationKind.CombinedScore:
+                    {
+                        TryCatch tryComputeScores = ComputeCombinedScores(componentRankingInfos, queryResults);
+                        if (tryComputeScores.Failed)
+                        {
+                            return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryComputeScores.Exception);
+                        }
 
-                IReadOnlyList<List<ScoreTuple>> componentScores = tryGetComponentScores.Result;
+                        break;
+                    }
 
-                Debug.Assert(
-                    componentRankingInfos.Count == componentScores.Count,
-                    "The number of component ranking infos should match the number of score components.");
+                case ScoreCombinationKind.Rrf:
+                    {
+                        TryCatch<IReadOnlyList<List<ScoreTuple>>> tryGetComponentScores = BuildComponentScoreLists(queryResults, queryPipelineStages.Count);
+                        if (tryGetComponentScores.Failed)
+                        {
+                            return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(tryGetComponentScores.Exception);
+                        }
 
-                for (int index = 0; index < componentScores.Count; ++index)
-                {
-                    ComponentRankingInfo component = componentRankingInfos[index];
-                    componentScores[index].Sort(component.SortOrder == SortOrder.Ascending
-                        ? ScoreTupleComparer.Ascending
-                        : ScoreTupleComparer.Descending);
-                }
+                        IReadOnlyList<List<ScoreTuple>> componentScores = tryGetComponentScores.Result;
 
-                int[,] ranks = ComputeRanks(componentScores);
+                        Debug.Assert(
+                            componentRankingInfos.Count == componentScores.Count,
+                            "The number of component ranking infos should match the number of score components.");
 
-                ComputeRrfScores(ranks, componentRankingInfos, queryResults);
+                        for (int index = 0; index < componentScores.Count; ++index)
+                        {
+                            ComponentRankingInfo component = componentRankingInfos[index];
+                            componentScores[index].Sort(component.SortOrder == SortOrder.Ascending
+                                ? ScoreTupleComparer.Ascending
+                                : ScoreTupleComparer.Descending);
+                        }
 
-                HybridSearchDebugTraceHelpers.TraceQueryResultsWithRanks(queryResults, ranks);
+                        int[,] ranks = ComputeRanks(componentScores);
+
+                        ComputeRrfScores(ranks, componentRankingInfos, queryResults);
+
+                        HybridSearchDebugTraceHelpers.TraceQueryResultsWithRanks(queryResults, ranks);
+                        break;
+                    }
+
+                default:
+                    string message = $"Unsupported score combination kind: {scoreCombinationKind}.";
+                    Debug.Fail(message);
+                    return TryCatch<(IReadOnlyList<HybridSearchQueryResult>, QueryPage)>.FromException(
+                        new InternalServerErrorException(message));
             }
 
             queryResults.Sort((x, y) =>
