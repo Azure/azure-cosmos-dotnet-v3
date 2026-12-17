@@ -17,6 +17,7 @@ how to add to or troubleshoot them, and the conventions to follow.
 > **Quick links:** [Pipeline catalog](#pipeline-catalog) · [PR validation](#pr-validation-azure-pipelinesyml)
 > · [Templates](#reusable-templates) · [Test categories](#test-categories--filtering)
 > · [Live AAD tests](#live-account-aad-tests-multiregionaad) · [Adding to pipelines](#extending-the-pipelines)
+> · [Query-routing tests](#query-routing-tests)
 > · [Troubleshooting](#troubleshooting--diagnostics)
 
 ---
@@ -75,6 +76,7 @@ The gate every PR to `main` / `releases/*` must pass. It excludes doc-only chang
 | [`build-preview.yml`](../templates/build-preview.yml) | The PREVIEW-flag build + core and Encryption/Custom companion preview unit tests + encryption/benchmark surface-area parity. |
 | [`build-benchmark.yml`](../templates/build-benchmark.yml) | The [benchmark tool](../Microsoft.Azure.Cosmos.Samples/Tools/Benchmark) builds (GA + preview). |
 | [`build-thinclient.yml`](../templates/build-thinclient.yml) | Thin-client protocol emulator tests. |
+| [`build-query-routing.yml`](../templates/build-query-routing.yml) | Dedicated emulator and read-only live query-routing jobs in PR CI; live credentials are restricted to non-fork runs. |
 | [`build-linux-queryplaninterop.yml`](../templates/build-linux-queryplaninterop.yml) | Linux native query-plan ABI, routing and baseline tests, plus native-library loading in supported runtime images. |
 | [`build-test-aad.yml`](../templates/build-test-aad.yml) | **Live-account AAD (Entra ID) tests** — see [that section](#live-account-aad-tests-multiregionaad). Self-skips until its service connection is set. |
 
@@ -292,6 +294,9 @@ categories is how you predict *where* a test runs.
 | `MultiMaster` | `build-test.yml` MultiMaster job, live `COSMOSDB_MULTIMASTER` account. |
 | `MultiRegionAad` | `build-test-aad.yml`, live AAD account (see below). |
 | `ThinClient` | `build-thinclient.yml`. |
+| `QueryRoutingEmulator` | Dedicated `build-query-routing.yml` job in the PR pipeline; excluded from both general emulator buckets. |
+| `QueryRoutingLive` | Dedicated `dotnet-v3-ci` live job on non-fork PRs and manual runs; excluded from both general emulator buckets. |
+| `QueryRoutingCalibration` | Manual calibration only; excluded from live CI qualification. |
 | `ClientTelemetryEmulator` / `Query` / `ReadFeed` / `Batch` / `ChangeFeed` | Emulator **bucket 1**. |
 | `ClientTelemetryRelease` | Official release `TelemetryToService` job only. |
 | `LongRunning` | Excluded from the fast buckets. |
@@ -307,6 +312,81 @@ etc. are kept out).
 See [CONTRIBUTING → Tests](../CONTRIBUTING.md#tests) for the unit vs emulator project split.
 
 ---
+
+## Query-routing tests
+
+[`build-query-routing.yml`](../templates/build-query-routing.yml) builds the existing
+`net6.0` emulator-test project with the standard .NET 6 runtime / .NET 8 SDK setup,
+then runs tests directly through `DotNetCoreCLI@2`. Native test publishing supplies
+the Azure DevOps Tests tab with per-case results and TRX attachments, while the
+detailed console logger exposes test output in the job log, including failures.
+[`Verify-QueryRoutingTestResults.ps1`](../tools/Verify-QueryRoutingTestResults.ps1)
+only checks the generated results; it does not execute tests or capture console output.
+
+- **PR emulator job:** reuses `emulator-setup.yml`, requires eight passing cases, and needs
+  only the existing `EMULATORMSIURL` pipeline variable. No query-routing credentials are mapped
+  into this job. Tests use isolated loopback fixtures and exercise Direct/Gateway V1 through
+  Routing/Compute Gateway endpoints.
+- **PR/manual live job:** `dotnet-v3-ci` runs live qualification for same-repository PRs
+  and manual builds, not fork PRs. It runs serially, never provisions or mutates fixtures,
+  does not install the emulator, and does not retry failed RU assertions. The existing
+  `/azp run dotnet-v3-ci` PR-comment command can rerun CI subject to its normal trigger and
+  permission rules; it does not bypass the non-fork safeguard.
+- **Result gate:** the native task clears old TRX files from its job's temporary directory,
+  publishes the current TRX even when tests fail, and fails on a nonzero test-command exit.
+  The separate verifier requires one TRX and the exact case matrix. Live CI selects 37 cases (calibration is
+  separate): currently 34 pass and three named HPK rows are disabled for the known
+  service issue in backend EPK-bound handling. Only those exact identities with that exact service-issue reason
+  may be inconclusive. Failed cases, missing/duplicate cases, unexpected skips, and stale or
+  missing TRX files fail the job. Re-enabled rows may pass; remove the skip allowlist when the
+  service fix is deployed.
+
+### Prepare the live lane
+
+Populate these **secret ADO variables** in `dotnet-v3-ci` (definition 63), or in its
+authorized secret variable group. Each is mapped to the same-named environment variable only
+on the live test step:
+
+| Secret ADO variable | Prepared account role |
+| --- | --- |
+| `AZURE_COSMOS_QUERY_ROUTING_V1_EPK_OFF_CONNECTION_STRING` | Gateway V1, EPK index disabled |
+| `AZURE_COSMOS_QUERY_ROUTING_V1_EPK_ON_CONNECTION_STRING` | Gateway V1, EPK index enabled |
+| `AZURE_COSMOS_QUERY_ROUTING_V2_EPK_OFF_CONNECTION_STRING` | Gateway V2-capable, EPK index disabled |
+| `AZURE_COSMOS_QUERY_ROUTING_V2_EPK_ON_CONNECTION_STRING` | Gateway V2-capable, EPK index enabled |
+
+Use the existing Key Vault-to-ADO secret binding and authorize its variable group for this
+pipeline. The upstream vault and secret IDs are managed outside the repository; no new vault
+or service connection is required by this job. Keep values secret and out of YAML, command
+arguments, logs, and checked-in settings. Populate all four before enabling/queuing the job:
+missing or unresolved variables are hard failures, not a green skipped lane.
+
+The read-only connection strings must access the existing `TestDB/HashV1`, `HashV2`, and `HPK`
+fixtures with 200,000 total / 100,000 `abc` documents, completed indexing, and the calibrated
+partition/index/topology fingerprints. Use read-only keys where available; do not seed, scale,
+split, merge, or change indexing during qualification. The agent needs Windows x64, account
+HTTPS/HTTP2 proxy connectivity, and Direct-mode replica connectivity. No emulator configuration
+or `EMULATORMSIURL` is needed for the live job.
+
+### Local reproduction
+
+The native task sets strict opt-in through its step environment. Locally, set the same
+variables and select either the emulator filter below or the live filter
+`TestCategory=QueryRoutingLive&TestCategory!=QueryRoutingCalibration`. Use a fresh results
+directory for each run. Existing local emulator endpoint overrides remain local.
+
+```powershell
+dotnet build Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.EmulatorTests\Microsoft.Azure.Cosmos.EmulatorTests.csproj --configuration Release --framework net6.0 /p:OS=Windows --verbosity minimal
+$env:AZURE_COSMOS_QUERY_ROUTING_TEST_MODE = 'emulator' # or live
+$env:AZURE_COSMOS_QUERY_ROUTING_REQUIRED = 'true'
+$results = Join-Path $env:TEMP ([Guid]::NewGuid().ToString('N'))
+dotnet test Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.EmulatorTests\Microsoft.Azure.Cosmos.EmulatorTests.csproj --no-build --no-restore --framework net6.0 --configuration Release /p:OS=Windows --filter 'TestCategory=QueryRoutingEmulator' --logger trx --results-directory $results --logger 'console;verbosity=detailed' --verbosity normal -- RunConfiguration.MaxCpuCount=1 MSTest.Parallelize.Workers=1
+.\tools\Verify-QueryRoutingTestResults.ps1 -Mode emulator -ResultsDirectory $results
+```
+
+Set the four connection-string variables in the local process before the live command. The
+results directory contains the TRX; CI's native test task publishes it even on failure.
+RU calibration is deliberately not automatic: use `TestCategory=QueryRoutingCalibration`
+only when explicitly recalibrating the prepared fixture.
 
 ## Live-account AAD tests (`MultiRegionAad`)
 
@@ -467,6 +547,8 @@ variant (`build-test-msdata.yml`) in sync if the change should apply there too.
 connection string as a template parameter, surface it as an env var, and gate the job with a
 `condition` so it self-skips when unconfigured (as `build-test-aad.yml` does with
 `AadServiceConnection`).
+Required qualification lanes such as query routing instead fail closed on missing secrets
+or prerequisites; do not silently skip their active case matrix.
 
 **Add a whole new pipeline** — create `azure-pipelines-<name>.yml` in the repo root, compose the
 existing `templates/`, then create the ADO pipeline definition pointing at it. Reuse `OneES`,

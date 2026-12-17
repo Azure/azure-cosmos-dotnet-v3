@@ -135,6 +135,62 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.IsNull(ctxDec);
             Assert.AreEqual(0, result.Position);
         }
+
+        [DataTestMethod]
+        [DataRow(nameof(JsonProcessor.Stream))]
+        [DataRow(nameof(JsonProcessor.Newtonsoft))]
+        public async Task DeserializeAndDecryptResponse_ReportsProcessorUsedForPage(string processorName)
+        {
+            JsonProcessor processor = Enum.Parse<JsonProcessor>(processorName);
+            TestDoc expected = TestDoc.Create();
+            using MemoryStream encryptedItem = new();
+            await EncryptionProcessor.EncryptAsync(
+                expected.ToStream(),
+                encryptedItem,
+                mockEncryptor.Object,
+                CreateMdeOptions(),
+                JsonProcessor.Stream,
+                CosmosDiagnosticsContext.Create(null),
+                CancellationToken.None);
+            encryptedItem.Position = 0;
+            using StreamReader reader = new(encryptedItem);
+            string itemJson = reader.ReadToEnd();
+            using MemoryStream feed = new(System.Text.Encoding.UTF8.GetBytes($"{{\"Documents\":[{itemJson}],\"_count\":1}}"));
+
+            using Activity operation = new Activity("TestFeedDecryption").SetIdFormat(ActivityIdFormat.W3C).Start();
+            List<string> attempts = new();
+            using ActivityListener listener = new()
+            {
+                ShouldListenTo = source => source.Name == "Microsoft.Azure.Cosmos.Encryption.Custom",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = activity =>
+                {
+                    if (activity.TraceId == operation.TraceId && activity.ParentSpanId == operation.SpanId
+                        && activity.DisplayName.StartsWith(CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix, StringComparison.Ordinal))
+                    {
+                        lock (attempts)
+                        {
+                            attempts.Add(activity.DisplayName);
+                        }
+                    }
+                },
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            using Stream decrypted = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
+                feed,
+                mockEncryptor.Object,
+                processor,
+                CancellationToken.None);
+            JObject page = EncryptionProcessor.BaseSerializer.FromStream<JObject>(decrypted);
+            Assert.AreEqual(expected.SensitiveStr, (string)page["Documents"]?[0]?[nameof(TestDoc.SensitiveStr)]);
+            lock (attempts)
+            {
+                CollectionAssert.AreEqual(
+                    new[] { CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + processor },
+                    attempts);
+            }
+        }
 #endif
 
 #if NET8_0_OR_GREATER

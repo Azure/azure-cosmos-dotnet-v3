@@ -29,7 +29,7 @@
 
   <ItemGroup Condition=" '$(ProjectRef)' != 'True' ">
     <PackageReference Include="Microsoft.HybridRow" Version="[$(HybridRowVersion)]" PrivateAssets="All" />
-    <PackageReference Include="Microsoft.Azure.Cosmos.QueryPlanInterop.Linux" Version="[$(QueryPlanInteropLinuxVersion)]" PrivateAssets="All" />
+    <PackageReference Include="Microsoft.Azure.Cosmos.QueryPlanInterop" Version="[$(QueryPlanInteropVersion)]" PrivateAssets="All" />
   </ItemGroup>
 
   <ItemGroup>
@@ -407,9 +407,6 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Update="BaselineTest\TestBaseline\LinqTranslationBaselineTests.TestSpecialMethods.xml">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Update="BaselineTest\TestBaseline\LinqTranslationBaselineTests.TestStringCompareStatic.xml">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Update="Query\AggregateQueryTests.AggregateMixedTypes_baseline.xml">
