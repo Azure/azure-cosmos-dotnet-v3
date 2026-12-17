@@ -37,7 +37,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         private static readonly string EligibleRid = ResourceId.NewDocumentCollectionId(42, 135).DocumentCollectionId.ToString();
 
         [TestMethod]
-        public async Task ProviderPreservesReferenceOrderAndDuplicates()
+        public async Task ProviderPreservesReferenceOrderAndDeduplicatesByRid()
         {
             ContainerProperties source = CreateSource();
             source.MaterializedViews = new List<MaterializedViewProperties>
@@ -60,31 +60,31 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             };
 
             Dictionary<string, ContainerProperties> collections = new Dictionary<string, ContainerProperties>
-                {
-                    [GsiARid] = CreateMaterializedView(
+            {
+                [GsiARid] = CreateMaterializedView(
                         GsiARid,
-                        "SELECT c.id AS _id, c.region AS region FROM c",
+                        "SELECT c.tenantId, c.region FROM c",
                         "/region"),
-                    [GsiBRid] = CreateMaterializedView(
+                [GsiBRid] = CreateMaterializedView(
                         GsiBRid,
-                        "SELECT c['id'] AS _id, c['category'] AS category FROM c",
+                        "SELECT c['tenantId'], c['category'] FROM c",
                         "/category"),
-                };
+            };
 
             using ProviderTestContext context = new ProviderTestContext(collections);
 
             IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(2, context.ResolveCount);
-            Assert.AreEqual(3, metadata.Count());
+            Assert.AreEqual(2, metadata.Count());
             CollectionAssert.AreEqual(
-                new[] { GsiBRid, GsiARid, GsiARid },
+                new[] { GsiBRid, GsiARid },
                 metadata.Select(candidate => candidate.Rid).ToArray());
             ISecondaryIndexMetadata gsiA = metadata.ElementAt(1);
             ISecondaryIndexMetadata gsiB = metadata.Single(candidate => candidate.Rid == GsiBRid);
             Assert.AreEqual(GsiARid, gsiA.Id);
             Assert.AreEqual(SourceRid, gsiA.SourceCollectionRid);
-            Assert.AreEqual(new PropertyPath(new[] { "id" }), gsiA.IncludedProperties["_id"]);
+            Assert.AreEqual(new PropertyPath(new[] { "tenantId" }), gsiA.IncludedProperties["tenantId"]);
             Assert.AreEqual(new PropertyPath(new[] { "region" }), gsiA.IncludedProperties["region"]);
             Assert.AreEqual(ConsistencyLevel.Eventual, gsiA.ConsistencyLevel);
             Assert.AreEqual(new PropertyPath(new[] { "category" }), gsiB.IncludedProperties["category"]);
@@ -162,9 +162,9 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             unrelated.MaterializedViewDefinition.SourceContainerId = "differentSource";
 
             Dictionary<string, ContainerProperties> collections = new Dictionary<string, ContainerProperties>
-                {
-                    [OtherRid] = unrelated,
-                };
+            {
+                [OtherRid] = unrelated,
+            };
             using ProviderTestContext context = new ProviderTestContext(collections);
 
             IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
@@ -198,24 +198,24 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             ContainerProperties filtered = CreateMaterializedView(
                 FilteredRid,
-                "SELECT c.id, c.region FROM c WHERE c.enabled = true",
+                "SELECT c.tenantId, c.region FROM c WHERE c.enabled = true",
                 "/region");
             ContainerProperties otherType = CreateMaterializedView(
                 OtherTypeRid,
-                "SELECT c.id, c.region FROM c",
+                "SELECT c.tenantId, c.region FROM c",
                 "/region");
             otherType.MaterializedViewDefinition.ContainerType = "MaterializedView";
             ContainerProperties eligible = CreateMaterializedView(
                 EligibleRid,
-                "SELECT c.id, c.region FROM c",
+                "SELECT c.tenantId, c.region FROM c",
                 "/region");
 
             Dictionary<string, ContainerProperties> collections = new Dictionary<string, ContainerProperties>
-                {
-                    [FilteredRid] = filtered,
-                    [OtherTypeRid] = otherType,
-                    [EligibleRid] = eligible,
-                };
+            {
+                [FilteredRid] = filtered,
+                [OtherTypeRid] = otherType,
+                [EligibleRid] = eligible,
+            };
             using ProviderTestContext context = new ProviderTestContext(collections);
 
             IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
@@ -232,26 +232,10 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         {
             this.ExecuteTestSuite(new[]
             {
-                new Input("Aliased property", "SELECT c.id AS _id FROM c"),
-                new Input("Bracket property", "SELECT c['category'] FROM c"),
-                new Input("Aliased nested dot path", "SELECT c.address.zip AS postalCode FROM c"),
-                new Input("Aliased nested bracket path", "SELECT c['address']['zip'] AS postalCode FROM c"),
-                new Input("Mixed dot and bracket path", "SELECT c.address['zip'] FROM c"),
-                new Input("Explicit ROOT alias", "SELECT item.id FROM ROOT item"),
-                new Input("Explicit collection alias", "SELECT item.id FROM c AS item"),
-                new Input("Empty property name", "SELECT c[''] AS empty FROM c"),
-                new Input("Empty segment in nested path", "SELECT c[''].zip FROM c"),
-                new Input("Literal dot in property name", "SELECT c['a.b'] FROM c"),
-                new Input("Literal space in property name", "SELECT c['a b'] FROM c"),
-                new Input("Literal quote in property name", "SELECT c['a\"b'] FROM c"),
-                new Input("Multiple property paths", "SELECT c.id AS _id, c.region, c.address.zip AS postalCode FROM c"),
-                new Input("Equivalent dot and bracket paths", "SELECT c.address.zip, c['address']['zip'] FROM c"),
-                new Input("Same source path with different aliases", "SELECT c.address.zip AS postalCode, c.address.zip AS ZIP FROM c"),
-                new Input("Case-sensitive projected names", "SELECT c.id, c.otherId AS ID FROM c"),
-                new Input("Literal slash and tilde in property names", "SELECT c[\"a/b\"], c[\"a~1b\"] FROM c"),
-                new Input("Literal slash versus nested path", "SELECT c[\"a/b\"], c.a.b FROM c"),
-                new Input("Literal star in property name", "SELECT c['*'] FROM c"),
-                new Input("Unfiltered materialized view", "SELECT c.id FROM c"),
+                new Input("Top-level properties", "SELECT c.tenantId, c.region FROM c", "/region"),
+                new Input("Bracket properties", "SELECT c['tenantId'], c['category'] FROM c", "/category"),
+                new Input("Nested secondary source path", "SELECT c.tenantId, c.address.zip FROM c", "/zip"),
+                new Input("Escaped secondary property", "SELECT c.tenantId, c['a/b'] FROM c", "/\"a/b\""),
             });
         }
 
@@ -264,6 +248,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 new Input("Invalid query", "not a query"),
                 new Input("SELECT VALUE", "SELECT VALUE c.id FROM c"),
                 new Input("Root object projection", "SELECT c FROM c"),
+                new Input("Aliased projection", "SELECT c.tenantId, c.region AS secondary FROM c"),
                 new Input("Arithmetic expression", "SELECT c.value + 1 AS value FROM c"),
                 new Input("System function", "SELECT UPPER(c.name) AS name FROM c"),
                 new Input("User-defined function", "SELECT udf.normalize(c.name) AS name FROM c"),
@@ -278,6 +263,16 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 new Input("Conflicting leaf names in reverse order", "SELECT c.shipping.zip, c.billing.zip FROM c"),
                 new Input("Conflicting alias", "SELECT c.id, c.name AS id FROM c"),
                 new Input("Conflicting alias in reverse order", "SELECT c.name AS id, c.id FROM c"),
+                new Input("Missing source partition key", "SELECT c.id, c.region FROM c", "/region"),
+                new Input("Partial source partition key", "SELECT c.tenant, c.region FROM c", "/region"),
+                new Input("Candidate partition key mismatch", "SELECT c.tenantId, c.region FROM c", "/category"),
+                new Input("Extra projection", "SELECT c.tenantId, c.region, c.id FROM c", "/region"),
+                new Input("Duplicate projection", "SELECT c.tenantId, c.region, c.region FROM c", "/region"),
+                new Input("DISTINCT projection", "SELECT DISTINCT c.tenantId, c.region FROM c", "/region"),
+                new Input("TOP projection", "SELECT TOP 1 c.tenantId, c.region FROM c", "/region"),
+                new Input("ORDER BY projection", "SELECT c.tenantId, c.region FROM c ORDER BY c.region", "/region"),
+                new Input("GROUP BY projection", "SELECT c.tenantId, c.region FROM c GROUP BY c.tenantId, c.region", "/region"),
+                new Input("OFFSET LIMIT projection", "SELECT c.tenantId, c.region FROM c OFFSET 0 LIMIT 1", "/region"),
 
                 // Wildcard projections are unsupported regardless of alias or partition-key shape.
                 new Input("Wildcard with ROOT alias", "SELECT * FROM ROOT item"),
@@ -294,6 +289,127 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         }
 
         [TestMethod]
+        public async Task ProviderAcceptsNestedSourcePartitionKey()
+        {
+            IEnumerable<ISecondaryIndexMetadata> metadata = await GetMetadataAsync(
+                "SELECT c.tenant.id, c.region FROM c",
+                candidatePartitionKeyPath: "/region",
+                sourcePartitionKeyPath: "/tenant/id");
+
+            ISecondaryIndexMetadata candidate = metadata.Single();
+            Assert.AreEqual(new PropertyPath(new[] { "tenant", "id" }), candidate.IncludedProperties["id"]);
+            Assert.AreEqual(new PropertyPath(new[] { "region" }), candidate.IncludedProperties["region"]);
+        }
+
+        [TestMethod]
+        public async Task ProviderRejectsPartialSourcePartitionKey()
+        {
+            IEnumerable<ISecondaryIndexMetadata> metadata = await GetMetadataAsync(
+                "SELECT c.tenant, c.region FROM c",
+                candidatePartitionKeyPath: "/region",
+                sourcePartitionKeyPath: "/tenant/id");
+
+            Assert.AreEqual(0, metadata.Count());
+        }
+
+        [TestMethod]
+        public async Task ProviderAcceptsMoreSpecificIncludedIndexPath()
+        {
+            ContainerProperties source = CreateSource();
+            ContainerProperties candidate = CreateMaterializedView(
+                EligibleRid,
+                "SELECT c.tenantId, c.region FROM c",
+                "/region");
+            candidate.IndexingPolicy.IncludedPaths.Clear();
+            candidate.IndexingPolicy.IncludedPaths.Add(new IncludedPath { Path = "/region/?" });
+            candidate.IndexingPolicy.ExcludedPaths.Add(new ExcludedPath { Path = "/region/*" });
+
+            using ProviderTestContext context = new ProviderTestContext(
+                new Dictionary<string, ContainerProperties> { [EligibleRid] = candidate });
+            source.MaterializedViews = new List<MaterializedViewProperties>
+            {
+                new MaterializedViewProperties { ResourceId = EligibleRid },
+            };
+
+            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(
+                source,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+
+            Assert.AreEqual(1, metadata.Count());
+        }
+
+        [TestMethod]
+        public async Task ProviderRejectsIneligibleCandidateSettings()
+        {
+            (string Description, Action<ContainerProperties> MutateSource, Action<ContainerProperties> MutateCandidate)[] cases =
+            {
+                ("Missing status", null, candidate => candidate.MaterializedViewDefinition.Status = null),
+                ("Offline status", null, candidate => candidate.MaterializedViewDefinition.Status = "Building"),
+                ("Hierarchical source partition key", MakeHierarchical, null),
+                ("Hierarchical candidate partition key", null, MakeHierarchical),
+                ("Nested candidate partition key", null, candidate =>
+                    candidate.PartitionKey = new ContainerProperties(candidate.Id, "/address/region").PartitionKey),
+                ("Manual indexing", null, candidate => candidate.IndexingPolicy.Automatic = false),
+                ("Lazy indexing", null, candidate => candidate.IndexingPolicy.IndexingMode = IndexingMode.Lazy),
+                ("Candidate path excluded", null, candidate => candidate.IndexingPolicy.ExcludedPaths.Add(new ExcludedPath { Path = "/region/?" })),
+                ("Ambiguous include and exclude", null, candidate =>
+                {
+                    candidate.IndexingPolicy.IncludedPaths.Clear();
+                    candidate.IndexingPolicy.IncludedPaths.Add(new IncludedPath { Path = "/region/?" });
+                    candidate.IndexingPolicy.ExcludedPaths.Add(new ExcludedPath { Path = "/region/?" });
+                }),
+                ("Composite index only", null, candidate =>
+                {
+                    candidate.IndexingPolicy.IncludedPaths.Clear();
+                    candidate.IndexingPolicy.CompositeIndexes.Add(new System.Collections.ObjectModel.Collection<CompositePath>
+                    {
+                        new CompositePath { Path = "/region" },
+                    });
+                }),
+                ("Spatial index only", null, candidate =>
+                {
+                    candidate.IndexingPolicy.IncludedPaths.Clear();
+                    candidate.IndexingPolicy.SpatialIndexes.Add(new SpatialPath { Path = "/region" });
+                }),
+                ("Vector index only", null, candidate =>
+                {
+                    candidate.IndexingPolicy.IncludedPaths.Clear();
+                    candidate.IndexingPolicy.VectorIndexes.Add(new VectorIndexPath { Path = "/region" });
+                }),
+                ("Full-text index only", null, candidate =>
+                {
+                    candidate.IndexingPolicy.IncludedPaths.Clear();
+                    candidate.IndexingPolicy.FullTextIndexes.Add(new FullTextIndexPath { Path = "/region" });
+                }),
+            };
+
+            foreach ((string description, Action<ContainerProperties> mutateSource, Action<ContainerProperties> mutateCandidate) in cases)
+            {
+                ContainerProperties source = CreateSource();
+                source.MaterializedViews = new List<MaterializedViewProperties>
+                {
+                    new MaterializedViewProperties { ResourceId = EligibleRid },
+                };
+                ContainerProperties candidate = CreateMaterializedView(
+                    EligibleRid,
+                    "SELECT c.tenantId, c.region FROM c",
+                    "/region");
+                mutateSource?.Invoke(source);
+                mutateCandidate?.Invoke(candidate);
+
+                using ProviderTestContext context = new ProviderTestContext(
+                    new Dictionary<string, ContainerProperties> { [EligibleRid] = candidate });
+                IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(
+                    source,
+                    NoOpTrace.Singleton,
+                    CancellationToken.None);
+
+                Assert.AreEqual(0, metadata.Count(), description);
+            }
+        }
+
+        [TestMethod]
         public async Task TryGetIncludedPropertiesThrowsForNullDefinition()
         {
             ArgumentNullException exception = await Assert.ThrowsExceptionAsync<ArgumentNullException>(() => GetMetadataAsync(null));
@@ -306,9 +422,12 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             return new Output(GetMetadataAsync(input.Query, input.PartitionKeyPath).GetAwaiter().GetResult());
         }
 
-        private static async Task<IEnumerable<ISecondaryIndexMetadata>> GetMetadataAsync(string query, string partitionKeyPath = "/tenantId")
+        private static async Task<IEnumerable<ISecondaryIndexMetadata>> GetMetadataAsync(
+            string query,
+            string candidatePartitionKeyPath = "/region",
+            string sourcePartitionKeyPath = "/tenantId")
         {
-            ContainerProperties source = CreateSource(partitionKeyPath);
+            ContainerProperties source = CreateSource(sourcePartitionKeyPath);
             source.MaterializedViews = new List<MaterializedViewProperties>
             {
                 new MaterializedViewProperties
@@ -320,7 +439,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             Dictionary<string, ContainerProperties> collections = new Dictionary<string, ContainerProperties>
             {
-                [EligibleRid] = CreateMaterializedView(EligibleRid, query, partitionKeyPath),
+                [EligibleRid] = CreateMaterializedView(EligibleRid, query, candidatePartitionKeyPath),
             };
 
             using ProviderTestContext context = new ProviderTestContext(collections);
@@ -344,15 +463,22 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             candidate.Id = rid;
             candidate.PartitionKey = new ContainerProperties(rid, partitionKeyPath).PartitionKey;
             candidate.MaterializedViewDefinition = new MaterializedViewDefinition
-                {
-                    SourceContainerId = "source",
-                    SourceContainerResourceId = SourceRid,
-                    Definition = query,
-                    ContainerType = GlobalSecondaryIndexContainerType,
-                };
+            {
+                SourceContainerId = "source",
+                SourceContainerResourceId = SourceRid,
+                Definition = query,
+                ContainerType = GlobalSecondaryIndexContainerType,
+                Status = "Online",
+            };
 
             candidate.IndexingPolicy.IncludedPaths.Add(new IncludedPath { Path = "/*" });
             return candidate;
+        }
+
+        private static void MakeHierarchical(ContainerProperties container)
+        {
+            container.PartitionKey.Kind = Microsoft.Azure.Documents.PartitionKind.MultiHash;
+            container.PartitionKey.Paths.Add("/other");
         }
 
         public sealed class Input : BaselineTestInput

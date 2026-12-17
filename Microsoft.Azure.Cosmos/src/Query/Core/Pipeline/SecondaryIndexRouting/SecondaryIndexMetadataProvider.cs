@@ -13,6 +13,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
     using Microsoft.Azure.Cosmos.SqlObjects;
     using Microsoft.Azure.Cosmos.Tracing;
     using HttpConstants = Microsoft.Azure.Documents.HttpConstants;
+    using PartitionKeyDefinition = Microsoft.Azure.Documents.PartitionKeyDefinition;
     using TraceLevel = Microsoft.Azure.Cosmos.Tracing.TraceLevel;
 
     /// <summary>
@@ -50,8 +51,14 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             IReadOnlyList<MaterializedViewProperties> mvReferences = source.MaterializedViews;
 
             List<ISecondaryIndexMetadata> secondaryIndexesMetadata = new ();
+            HashSet<string> discoveredRids = new (StringComparer.Ordinal);
             foreach (MaterializedViewProperties mvReference in mvReferences)
             {
+                if (!discoveredRids.Add(mvReference.ResourceId))
+                {
+                    continue;
+                }
+
                 ContainerProperties candidate = await collectionCache.ResolveByRidAsync(
                     HttpConstants.Versions.CurrentVersion,
                     mvReference.ResourceId,
@@ -82,8 +89,8 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
                 && string.Equals(definition.SourceContainerResourceId, source.ResourceId, StringComparison.Ordinal)
                 && string.Equals(definition.SourceContainerId, source.Id, StringComparison.Ordinal);
         }
-       
-        // Query parsing logic is temporary and not exhaustive. This is intended to cover MVP scenarios, which intentionally limits possible defintion queries.
+
+        // Definition parsing is temporary and intentionally limited to the exact MVP projection shape.
         private static bool TryGetIncludedProperties(
             string definition,
             out IReadOnlyDictionary<string, PropertyPath> includedProperties)
@@ -96,49 +103,42 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
 
             if (!SqlQueryParser.TryParse(definition, out SqlQuery query)
                 || query.WhereClause != null
+                || query.GroupByClause != null
+                || query.OrderByClause != null
+                || query.OffsetLimitClause != null
+                || query.SelectClause.HasDistinct
+                || query.SelectClause.TopSpec != null
                 || !TryGetRootCollectionIdentifier(query.FromClause, out string rootCollectionIdentifier))
             {
                 return false;
             }
 
-            Dictionary<string, PropertyPath> projections = new (StringComparer.Ordinal);
-            switch (query.SelectClause.SelectSpec)
-            {
-                case SqlSelectListSpec selectList:
-                    foreach (SqlSelectItem item in selectList.Items)
-                    {
-                        if (!TryGetSourcePathSegments(
-                            item.Expression,
-                            rootCollectionIdentifier,
-                            out IReadOnlyList<string> sourcePathSegments))
-                        {
-                            return false;
-                        }
-
-                        PropertyPath sourcePath = new PropertyPath(sourcePathSegments);
-                        string projectedProperty = item.Alias?.Value ?? sourcePathSegments[sourcePathSegments.Count - 1];
-                        if (projectedProperty == null)
-                        {
-                            return false;
-                        }
-
-                        if (projections.TryGetValue(projectedProperty, out PropertyPath existingPath) && !existingPath.Equals(sourcePath))
-                        {
-                            return false;
-                        }
-
-                        projections[projectedProperty] = sourcePath;
-                    }
-
-                    break;
-
-                default:
-                    return false;
-            }
-
-            if (projections.Count == 0)
+            if (query.SelectClause.SelectSpec is not SqlSelectListSpec selectList
+                || selectList.Items.Length != 2)
             {
                 return false;
+            }
+
+            Dictionary<string, PropertyPath> projections = new (StringComparer.Ordinal);
+            foreach (SqlSelectItem item in selectList.Items)
+            {
+                if (item.Alias != null
+                    || !TryGetSourcePathSegments(
+                        item.Expression,
+                        rootCollectionIdentifier,
+                        out IReadOnlyList<string> sourcePathSegments))
+                {
+                    return false;
+                }
+
+                PropertyPath sourcePath = new PropertyPath(sourcePathSegments);
+                string projectedProperty = sourcePathSegments[sourcePathSegments.Count - 1];
+                if (projections.ContainsKey(projectedProperty))
+                {
+                    return false;
+                }
+
+                projections.Add(projectedProperty, sourcePath);
             }
 
             includedProperties = projections;
@@ -154,6 +154,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             if (!IsMaterializedViewForSource(candidate, source)
                 || candidate.Id == null
                 || candidate.ResourceId == null
+                || source.PartitionKey == null
                 || candidate.PartitionKey == null
                 || candidate.IndexingPolicy == null)
             {
@@ -161,7 +162,12 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             }
 
             MaterializedViewDefinition definition = candidate.MaterializedViewDefinition;
-            if (!TryGetIncludedProperties(definition.Definition, out IReadOnlyDictionary<string, PropertyPath> includedProperties))
+            if (!string.Equals(definition.Status, "Online", StringComparison.OrdinalIgnoreCase)
+                || !TryGetPartitionKeyPath(source.PartitionKey, requireFlattenedPath: false, out PropertyPath sourcePartitionKeyPath, out _)
+                || !TryGetPartitionKeyPath(candidate.PartitionKey, requireFlattenedPath: true, out _, out string candidatePartitionKeyProperty)
+                || !IsScalarPathIndexed(candidate.IndexingPolicy, candidate.PartitionKey.Paths[0])
+                || !TryGetIncludedProperties(definition.Definition, out IReadOnlyDictionary<string, PropertyPath> includedProperties)
+                || !HasRequiredProjections(includedProperties, sourcePartitionKeyPath, candidatePartitionKeyProperty))
             {
                 return false;
             }
@@ -175,6 +181,148 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
                 includedProperties,
                 ConsistencyLevel.Eventual); // MV secondaryIndexesMetadata does not expose consistency level. Current MV-backed indexes are Eventual.
             return true;
+        }
+
+        private static bool HasRequiredProjections(
+            IReadOnlyDictionary<string, PropertyPath> includedProperties,
+            PropertyPath sourcePartitionKeyPath,
+            string candidatePartitionKeyProperty)
+        {
+            string sourcePartitionKeyProjection = null;
+            foreach (KeyValuePair<string, PropertyPath> projection in includedProperties)
+            {
+                if (projection.Value.Equals(sourcePartitionKeyPath))
+                {
+                    if (sourcePartitionKeyProjection != null)
+                    {
+                        return false;
+                    }
+
+                    sourcePartitionKeyProjection = projection.Key;
+                }
+            }
+
+            return sourcePartitionKeyProjection != null
+                && !string.Equals(sourcePartitionKeyProjection, candidatePartitionKeyProperty, StringComparison.Ordinal)
+                && includedProperties.ContainsKey(candidatePartitionKeyProperty);
+        }
+
+        private static bool IsScalarPathIndexed(
+            IndexingPolicy indexingPolicy,
+            string partitionKeyPath)
+        {
+            if (!indexingPolicy.Automatic
+                || indexingPolicy.IndexingMode != IndexingMode.Consistent
+                || !TryGetPathParts(partitionKeyPath, out IReadOnlyList<string> partitionKeyPathParts))
+            {
+                return false;
+            }
+
+            List<string> scalarPathParts = new List<string>(partitionKeyPathParts)
+            {
+                "?",
+            };
+
+            int includedSpecificity = -1;
+            foreach (IncludedPath includedPath in indexingPolicy.IncludedPaths)
+            {
+                if (TryGetPathParts(includedPath.Path, out IReadOnlyList<string> indexPathParts)
+                    && TryGetMatchingPathSpecificity(indexPathParts, scalarPathParts, out int specificity))
+                {
+                    includedSpecificity = Math.Max(includedSpecificity, specificity);
+                }
+            }
+
+            int excludedSpecificity = -1;
+            foreach (ExcludedPath excludedPath in indexingPolicy.ExcludedPaths)
+            {
+                if (TryGetPathParts(excludedPath.Path, out IReadOnlyList<string> indexPathParts)
+                    && TryGetMatchingPathSpecificity(indexPathParts, scalarPathParts, out int specificity))
+                {
+                    excludedSpecificity = Math.Max(excludedSpecificity, specificity);
+                }
+            }
+
+            return includedSpecificity >= 0 && includedSpecificity > excludedSpecificity;
+        }
+
+        private static bool TryGetMatchingPathSpecificity(
+            IReadOnlyList<string> indexPathParts,
+            IReadOnlyList<string> scalarPathParts,
+            out int specificity)
+        {
+            specificity = 0;
+            for (int index = 0; index < indexPathParts.Count; index++)
+            {
+                string indexPathPart = indexPathParts[index];
+                bool isLastIndexPart = index == indexPathParts.Count - 1;
+                if (string.Equals(indexPathPart, "*", StringComparison.Ordinal))
+                {
+                    return isLastIndexPart;
+                }
+
+                if (string.Equals(indexPathPart, "?", StringComparison.Ordinal))
+                {
+                    specificity++;
+                    return isLastIndexPart
+                        && index == scalarPathParts.Count - 1
+                        && string.Equals(scalarPathParts[index], "?", StringComparison.Ordinal);
+                }
+
+                if (index >= scalarPathParts.Count
+                    || !string.Equals(indexPathPart, scalarPathParts[index], StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                specificity++;
+            }
+
+            return indexPathParts.Count == scalarPathParts.Count;
+        }
+
+        private static bool TryGetPartitionKeyPath(
+            PartitionKeyDefinition partitionKey,
+            bool requireFlattenedPath,
+            out PropertyPath propertyPath,
+            out string flattenedProperty)
+        {
+            propertyPath = null;
+            flattenedProperty = null;
+            if (partitionKey.Kind != Microsoft.Azure.Documents.PartitionKind.Hash
+                || partitionKey.Paths == null
+                || partitionKey.Paths.Count != 1
+                || !TryGetPathParts(partitionKey.Paths[0], out IReadOnlyList<string> pathParts)
+                || pathParts.Count == 0
+                || (requireFlattenedPath && pathParts.Count != 1))
+            {
+                return false;
+            }
+
+            propertyPath = new PropertyPath(pathParts);
+            flattenedProperty = pathParts[pathParts.Count - 1];
+            return true;
+        }
+
+        private static bool TryGetPathParts(
+            string path,
+            out IReadOnlyList<string> pathParts)
+        {
+            pathParts = null;
+            if (path == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                pathParts = PathParser.GetPathParts(path);
+                return true;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
         }
 
         private static bool TryGetRootCollectionIdentifier(

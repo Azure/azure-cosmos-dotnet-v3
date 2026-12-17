@@ -41,6 +41,16 @@
   </Result>
   <Result>
     <Input>
+      <Description>Aliased projection</Description>
+      <Query>SELECT c.tenantId, c.region AS secondary FROM c</Query>
+      <PartitionKeyPath>/tenantId</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
       <Description>Arithmetic expression</Description>
       <Query>SELECT c.value + 1 AS value FROM c</Query>
       <PartitionKeyPath>/tenantId</PartitionKeyPath>
@@ -174,6 +184,106 @@
       <Description>Conflicting alias in reverse order</Description>
       <Query>SELECT c.name AS id, c.id FROM c</Query>
       <PartitionKeyPath>/tenantId</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>Missing source partition key</Description>
+      <Query>SELECT c.id, c.region FROM c</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>Partial source partition key</Description>
+      <Query>SELECT c.tenant, c.region FROM c</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>Candidate partition key mismatch</Description>
+      <Query>SELECT c.tenantId, c.region FROM c</Query>
+      <PartitionKeyPath>/category</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>Extra projection</Description>
+      <Query>SELECT c.tenantId, c.region, c.id FROM c</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>Duplicate projection</Description>
+      <Query>SELECT c.tenantId, c.region, c.region FROM c</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>DISTINCT projection</Description>
+      <Query>SELECT DISTINCT c.tenantId, c.region FROM c</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>TOP projection</Description>
+      <Query>SELECT TOP 1 c.tenantId, c.region FROM c</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>ORDER BY projection</Description>
+      <Query>SELECT c.tenantId, c.region FROM c ORDER BY c.region</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>GROUP BY projection</Description>
+      <Query>SELECT c.tenantId, c.region FROM c GROUP BY c.tenantId, c.region</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>OFFSET LIMIT projection</Description>
+      <Query>SELECT c.tenantId, c.region FROM c OFFSET 0 LIMIT 1</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
     </Input>
     <Output>
       <Candidates />

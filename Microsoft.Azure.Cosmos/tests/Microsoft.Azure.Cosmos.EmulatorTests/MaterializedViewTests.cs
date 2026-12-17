@@ -42,7 +42,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
         [DataTestMethod]
         [DataRow("SELECT * FROM c", 0)]
-        [DataRow("SELECT c.pk FROM c", 1)]
+        [DataRow("SELECT c.pk, c.region FROM c", 1)]
         public async Task ReadContainerPropertiesIncludesMaterializedViewMetadata(string query, int expectedCandidateCount)
         {
             string sourceContainerId = $"source-{Guid.NewGuid()}";
@@ -60,7 +60,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
             ContainerProperties materializedViewProperties = new ContainerProperties(
                 materializedViewContainerId,
-                "/pk")
+                "/region")
             {
                 MaterializedViewDefinition = new MaterializedViewDefinition
                 {
@@ -106,10 +106,11 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
             Assert.AreEqual(materializedViewCreateResponse.Resource.ResourceId, metadata.ElementAt(0).Rid);
             Assert.AreEqual(sourceCreateResponse.Resource.ResourceId, metadata.ElementAt(0).SourceCollectionRid);
-            Assert.AreEqual("/pk", metadata.ElementAt(0).PartitionKey.Paths[0]);
-            Assert.AreEqual(1, metadata.ElementAt(0).IncludedProperties.Count);
+            Assert.AreEqual("/region", metadata.ElementAt(0).PartitionKey.Paths[0]);
+            Assert.AreEqual(2, metadata.ElementAt(0).IncludedProperties.Count);
             PropertyPath partitionKeyPath = new PropertyPath(new[] { "pk" });
             Assert.AreEqual(partitionKeyPath, metadata.ElementAt(0).IncludedProperties["pk"]);
+            Assert.AreEqual(new PropertyPath(new[] { "region" }), metadata.ElementAt(0).IncludedProperties["region"]);
             Assert.AreEqual(ConsistencyLevel.Eventual, metadata.ElementAt(0).ConsistencyLevel);
         }
     }
