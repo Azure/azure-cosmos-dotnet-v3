@@ -145,7 +145,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
         [TestMethod]
         [DynamicData(nameof(JsonProcessors), DynamicDataSourceType.Method)]
-        public async Task DataEncryptionKeyWithoutBuffer_UsesExactPublicArrays(int jsonProcessorValue)
+        public async Task Preview07DataEncryptionKey_UsesExactPublicArrays(int jsonProcessorValue)
         {
             JsonProcessor jsonProcessor = (JsonProcessor)jsonProcessorValue;
             ArrayKeyAccessorEncryptor encryptor = new ();
@@ -1237,36 +1237,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 this.DecryptCalls++;
                 return TestCommon.DecryptData(cipherText);
             }
-
-            public override int EncryptData(
-                byte[] plainText,
-                int plainTextOffset,
-                int plainTextLength,
-                byte[] output,
-                int outputOffset)
-            {
-                throw new AssertFailedException("The optional buffer capability is not implemented.");
-            }
-
-            public override int GetEncryptByteCount(int plainTextLength)
-            {
-                throw new AssertFailedException("The optional buffer capability is not implemented.");
-            }
-
-            public override int DecryptData(
-                byte[] cipherText,
-                int cipherTextOffset,
-                int cipherTextLength,
-                byte[] output,
-                int outputOffset)
-            {
-                throw new AssertFailedException("The optional buffer capability is not implemented.");
-            }
-
-            public override int GetDecryptByteCount(int cipherTextLength)
-            {
-                throw new AssertFailedException("The optional buffer capability is not implemented.");
-            }
         }
 
         private sealed class OverpredictingBufferKey : DataEncryptionKey, IDataEncryptionKeyBuffer
@@ -1302,7 +1272,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 throw new AssertFailedException("The buffer capability should be preferred.");
             }
 
-            public override int EncryptData(
+            public int EncryptData(
                 byte[] plainText,
                 int plainTextOffset,
                 int plainTextLength,
@@ -1314,7 +1284,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 return plainTextLength;
             }
 
-            public override int GetEncryptByteCount(int plainTextLength)
+            public int GetEncryptByteCount(int plainTextLength)
             {
                 if (this.negativeEncryptPrediction)
                 {
@@ -1329,7 +1299,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 return plainTextLength + 8;
             }
 
-            public override int DecryptData(
+            public int DecryptData(
                 byte[] cipherText,
                 int cipherTextOffset,
                 int cipherTextLength,
@@ -1340,7 +1310,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 return cipherTextLength;
             }
 
-            public override int GetDecryptByteCount(int cipherTextLength)
+            public int GetDecryptByteCount(int cipherTextLength)
             {
                 if (this.negativeDecryptPrediction)
                 {
