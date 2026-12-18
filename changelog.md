@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- [6240](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6240) Distributed Transactions (preview): Returns an HTTP 500 deserialization failure instead of accepting a successful coordinator response when an operation result omits its required status code.
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
 
 #### Other Changes

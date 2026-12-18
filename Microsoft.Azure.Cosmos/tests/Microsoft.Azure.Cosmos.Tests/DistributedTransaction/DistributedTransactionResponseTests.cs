@@ -27,6 +27,58 @@ namespace Microsoft.Azure.Cosmos.Tests
         // Null or malformed content
 
         [DataTestMethod]
+        [DataRow(@"{""operationResponses"":[{""index"":0}]}", HttpStatusCode.InternalServerError, DisplayName = "Missing status with matching count and index")]
+        [DataRow(@"{""operationResponses"":[{""index"":0,""resourceBody"":{""id"":""doc0""}}]}", HttpStatusCode.InternalServerError, DisplayName = "Missing status with resource body")]
+        [DataRow(@"{""operationResponses"":[{""index"":0,""statusCode"":""200"",""resourceBody"":{""id"":""doc0""}}]}", HttpStatusCode.InternalServerError, DisplayName = "Wrong-type status with resource body")]
+        [DataRow(@"{""operationResponses"":[{""index"":0,""statusCode"":200,""resourceBody"":{""id"":""doc0""}}]}", HttpStatusCode.OK, DisplayName = "Valid status with resource body")]
+        public async Task FromResponseMessage_OperationStatus_RequiresIntegerStatusCode(
+            string json,
+            HttpStatusCode expectedStatusCode)
+        {
+            DistributedTransactionServerRequest serverRequest = await BuildServerRequestAsync(operationCount: 1);
+            using ResponseMessage responseMessage = BuildResponseMessage(HttpStatusCode.OK, json);
+            Stream contentStream = responseMessage.Content;
+
+            using DistributedTransactionResponse response = await DistributedTransactionResponse.FromResponseMessageAsync(
+                responseMessage,
+                serverRequest,
+                MockCosmosUtil.Serializer,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+
+            Assert.AreEqual(expectedStatusCode, response.StatusCode);
+            Assert.AreEqual(expectedStatusCode == HttpStatusCode.OK, response.IsSuccessStatusCode);
+            Assert.AreEqual(1, response.Count);
+            Assert.AreEqual(0, response[0].Index);
+            Assert.AreEqual(expectedStatusCode, response[0].StatusCode);
+
+            Stream resourceStream = response[0].ResourceStream;
+            if (expectedStatusCode == HttpStatusCode.OK)
+            {
+                Assert.IsNull(response.ErrorMessage);
+                Assert.IsTrue(response[0].HasIndex);
+                Assert.IsNotNull(resourceStream);
+                Assert.IsTrue(resourceStream.CanRead);
+            }
+            else
+            {
+                Assert.AreEqual(ClientResources.ServerResponseDeserializationFailure, response.ErrorMessage);
+                Assert.IsFalse(response[0].HasIndex, "Only a synthesized failure result may be returned.");
+                Assert.IsFalse(response[0].IsSuccessStatusCode);
+                Assert.IsNull(resourceStream, "An invalid operation must not retain a resource stream.");
+            }
+
+            response.Dispose();
+            if (resourceStream != null)
+            {
+                Assert.IsFalse(resourceStream.CanRead);
+            }
+
+            responseMessage.Dispose();
+            Assert.IsFalse(contentStream.CanRead);
+        }
+
+        [DataTestMethod]
         [DataRow(false, DisplayName = "Null content")]
         [DataRow(true, DisplayName = "Empty content")]
         [Description("A bodyless 304 response synthesizes one result per read with the corresponding zero-based request index, without treating the index as wire-provided.")]

@@ -181,10 +181,12 @@ namespace Microsoft.Azure.Cosmos
                 result.HasIndex = true;
             }
 
-            if (TryGetInt32Property(json, DistributedTransactionSerializer.StatusCode, out int statusCode))
+            if (!TryGetInt32Property(json, DistributedTransactionSerializer.StatusCode, out int statusCode))
             {
-                result.StatusCode = (HttpStatusCode)statusCode;
+                throw new JsonException($"Required property '{DistributedTransactionSerializer.StatusCode}' is missing.");
             }
+
+            result.StatusCode = (HttpStatusCode)statusCode;
 
             if (TryGetUInt32Property(json, DistributedTransactionSerializer.SubStatusCode, out uint subStatus))
             {
