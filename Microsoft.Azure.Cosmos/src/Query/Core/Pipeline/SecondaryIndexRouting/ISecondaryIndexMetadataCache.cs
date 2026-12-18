@@ -17,13 +17,12 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
         /// <summary>
         /// Gets secondary index metadata cached by the source resource identifier or discovers it using
         /// the supplied source container properties when no cached snapshot exists, the source container's
-        /// referenced GSI list changes, the three-minute snapshot lifetime expires, or a refresh is requested.
+        /// referenced GSI list changes, or the three-minute snapshot lifetime expires.
         /// Expiration is evaluated lazily when the snapshot is read.
         /// </summary>
         /// <returns>The cached or newly discovered secondary index metadata.</returns>
         Task<IEnumerable<ISecondaryIndexMetadata>> GetSecondaryIndexMetadataAsync(
             ContainerProperties source,
-            bool forceRefresh,
             ITrace trace,
             CancellationToken cancellationToken);
 

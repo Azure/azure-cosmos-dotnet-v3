@@ -37,13 +37,11 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(
                 source,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
             clock.Advance(SecondaryIndexMetadataCache.SnapshotTimeToLive - TimeSpan.FromTicks(1));
             IEnumerable<ISecondaryIndexMetadata> second = await cache.GetSecondaryIndexMetadataAsync(
                 CreateSource(),
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
 
@@ -67,13 +65,11 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(
                 CreateSource(),
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
             clock.Advance(SecondaryIndexMetadataCache.SnapshotTimeToLive);
             IEnumerable<ISecondaryIndexMetadata> refreshed = await cache.GetSecondaryIndexMetadataAsync(
                 CreateSource(),
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
 
@@ -100,12 +96,10 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(
                 initialSource,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
             IEnumerable<ISecondaryIndexMetadata> refreshed = await cache.GetSecondaryIndexMetadataAsync(
                 updatedSource,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
 
@@ -140,20 +134,17 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             Task<IEnumerable<ISecondaryIndexMetadata>> initialDiscovery = cache.GetSecondaryIndexMetadataAsync(
                 initialSource,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
             await initialDiscoveryStarted.Task;
             IEnumerable<ISecondaryIndexMetadata> updated = await cache.GetSecondaryIndexMetadataAsync(
                 updatedSource,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
             releaseInitialDiscovery.SetResult(true);
             await initialDiscovery;
             IEnumerable<ISecondaryIndexMetadata> cached = await cache.GetSecondaryIndexMetadataAsync(
                 updatedSource,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
 
@@ -187,17 +178,15 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             IEnumerable<ISecondaryIndexMetadata> initial = await cache.GetSecondaryIndexMetadataAsync(
                 CreateSource(),
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
             clock.Advance(SecondaryIndexMetadataCache.SnapshotTimeToLive);
 
             CosmosException exception =
                 await Assert.ThrowsExceptionAsync<CosmosException>(() =>
-                    cache.GetSecondaryIndexMetadataAsync(CreateSource(), forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None));
+                    cache.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, CancellationToken.None));
             IEnumerable<ISecondaryIndexMetadata> recovered = await cache.GetSecondaryIndexMetadataAsync(
                 CreateSource(),
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
 
@@ -228,11 +217,10 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider, utcNowProvider: clock.GetUtcNow);
             ContainerProperties source = CreateSource();
 
-            await cache.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
+            await cache.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
             clock.Advance(SecondaryIndexMetadataCache.SnapshotTimeToLive);
             Task<IEnumerable<ISecondaryIndexMetadata>> failedRefresh = cache.GetSecondaryIndexMetadataAsync(
                 source,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
             await refreshStarted.Task;
@@ -240,14 +228,12 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             cache.Invalidate(source.ResourceId);
             IEnumerable<ISecondaryIndexMetadata> replacement = await cache.GetSecondaryIndexMetadataAsync(
                 source,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
             releaseRefresh.SetResult(true);
             await Assert.ThrowsExceptionAsync<InvalidOperationException>(async () => await failedRefresh);
             IEnumerable<ISecondaryIndexMetadata> cached = await cache.GetSecondaryIndexMetadataAsync(
                 source,
-                forceRefresh: false,
                 NoOpTrace.Singleton,
                 CancellationToken.None);
 
@@ -257,7 +243,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         }
 
         [TestMethod]
-        public async Task ForceRefreshAndInvalidationReplaceWholeSnapshot()
+        public async Task InvalidationReplacesWholeSnapshot()
         {
             ContainerProperties source = CreateSource();
             ContainerProperties updatedSource = CreateSource();
@@ -269,23 +255,19 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             });
             SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
 
-            IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
-            IEnumerable<ISecondaryIndexMetadata> cached = await cache.GetSecondaryIndexMetadataAsync(updatedSource, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
-            IEnumerable<ISecondaryIndexMetadata> refreshed = await cache.GetSecondaryIndexMetadataAsync(updatedSource, forceRefresh: true, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> cached = await cache.GetSecondaryIndexMetadataAsync(updatedSource, NoOpTrace.Singleton, CancellationToken.None);
 
             cache.Invalidate(source.ResourceId);
-            IEnumerable<ISecondaryIndexMetadata> repopulated = await cache.GetSecondaryIndexMetadataAsync(updatedSource, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> repopulated = await cache.GetSecondaryIndexMetadataAsync(updatedSource, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreSame(first, cached);
-            Assert.AreNotSame(first, refreshed);
-            Assert.AreNotSame(refreshed, repopulated);
-            Assert.AreEqual(3, provider.CallCount);
+            Assert.AreNotSame(first, repopulated);
+            Assert.AreEqual(2, provider.CallCount);
             Assert.AreEqual("gsi0", first.ElementAt(0).Rid);
-            Assert.AreEqual("gsi1", refreshed.ElementAt(0).Rid);
-            Assert.AreEqual("gsi2", repopulated.ElementAt(0).Rid);
+            Assert.AreEqual("gsi1", repopulated.ElementAt(0).Rid);
             Assert.AreSame(source, discoveredSources[0]);
             Assert.AreSame(updatedSource, discoveredSources[1]);
-            Assert.AreSame(updatedSource, discoveredSources[2]);
         }
 
         [TestMethod]
@@ -322,8 +304,8 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(new[] { CreateMetadata($"gsi{providerCallSequence++}") }));
             SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
 
-            IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(CreateSource(), forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
-            IEnumerable<ISecondaryIndexMetadata> second = await cache.GetSecondaryIndexMetadataAsync(CreateSource("otherSourceRid"), forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> second = await cache.GetSecondaryIndexMetadataAsync(CreateSource("otherSourceRid"), NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(2, provider.CallCount);
             Assert.AreNotSame(first, second);
@@ -339,7 +321,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
 
             ArgumentNullException exception = await Assert.ThrowsExceptionAsync<ArgumentNullException>(() =>
-                cache.GetSecondaryIndexMetadataAsync(null, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None));
+                cache.GetSecondaryIndexMetadataAsync(null, NoOpTrace.Singleton, CancellationToken.None));
 
             Assert.AreEqual("source", exception.ParamName);
             Assert.AreEqual(0, provider.CallCount);
@@ -353,7 +335,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
 
             ArgumentException exception = await Assert.ThrowsExceptionAsync<ArgumentException>(() =>
-                cache.GetSecondaryIndexMetadataAsync(new ContainerProperties("source", "/pk"), forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None));
+                cache.GetSecondaryIndexMetadataAsync(new ContainerProperties("source", "/pk"), NoOpTrace.Singleton, CancellationToken.None));
 
             Assert.AreEqual("source", exception.ParamName);
             Assert.AreEqual(0, provider.CallCount);
@@ -374,8 +356,8 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
 
             await Assert.ThrowsExceptionAsync<InvalidOperationException>(() =>
-                cache.GetSecondaryIndexMetadataAsync(CreateSource(), forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None));
-            IEnumerable<ISecondaryIndexMetadata> result = await cache.GetSecondaryIndexMetadataAsync(CreateSource(), forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
+                cache.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, CancellationToken.None));
+            IEnumerable<ISecondaryIndexMetadata> result = await cache.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(2, provider.CallCount);
             Assert.AreEqual(0, result.Count());
@@ -396,7 +378,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             await Assert.ThrowsExceptionAsync<OperationCanceledException>(() =>
                 cache.GetSecondaryIndexMetadataAsync(
                     CreateSource(),
-                    forceRefresh: false,
                     NoOpTrace.Singleton,
                     cancellationToken: cancellationSource.Token));
             Assert.AreEqual(0, provider.CallCount);

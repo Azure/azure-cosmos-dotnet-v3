@@ -90,7 +90,6 @@ namespace Microsoft.Azure.Cosmos
                 globalSecondaryIndexes =
                     await this.clientContext.SecondaryIndexMetadataCache.GetSecondaryIndexMetadataAsync(
                         containerProperties,
-                        forceRefresh: false,
                         trace,
                         cancellationToken: cancellationToken);
             }

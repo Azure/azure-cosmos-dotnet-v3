@@ -30,7 +30,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
 
         public async Task<IEnumerable<ISecondaryIndexMetadata>> GetSecondaryIndexMetadataAsync(
             ContainerProperties source,
-            bool forceRefresh,
             ITrace trace,
             CancellationToken cancellationToken)
         {
@@ -48,7 +47,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             cancellationToken.ThrowIfCancellationRequested();
 
             if (this.entries.TryGetValue(sourceCollectionRid, out CacheEntry currentEntry)
-                && !forceRefresh
                 && !currentEntry.IsExpired(this.utcNowProvider())
                 && string.Equals(
                     currentEntry.MembershipFingerprint,
@@ -63,7 +61,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             {
                 metadata = await this.provider.GetSecondaryIndexMetadataAsync(
                     source,
-                    forceRefresh: forceRefresh || currentEntry != null,
+                    forceRefresh: currentEntry != null,
                     trace,
                     cancellationToken);
             }
