@@ -377,6 +377,114 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [TestMethod]
+        public async Task InvokeAsync_WithAsyncBodyStream_AwaitsPrepareRequestMessageAsyncWithoutBlocking()
+        {
+            HttpResponseMessage successResponse = new HttpResponseMessage(HttpStatusCode.Created)
+            {
+                Content = new ByteArrayContent(Convert.FromBase64String(base64MockResponse))
+            };
+
+            HttpRequestMessage capturedRequest = null;
+            Mock<CosmosHttpClient> mockCosmosHttpClient = new Mock<CosmosHttpClient>();
+            mockCosmosHttpClient.Setup(client => client.SendHttpAsync(
+                It.IsAny<Func<ValueTask<HttpRequestMessage>>>(),
+                It.IsAny<ResourceType>(),
+                It.IsAny<HttpTimeoutPolicy>(),
+                It.IsAny<IClientSideRequestStatistics>(),
+                It.IsAny<CancellationToken>(),
+                It.IsAny<DocumentServiceRequest>()))
+                .Returns<Func<ValueTask<HttpRequestMessage>>, ResourceType, HttpTimeoutPolicy, IClientSideRequestStatistics, CancellationToken, DocumentServiceRequest>(
+                    async (requestFactory, _, _, _, _, _) =>
+                    {
+                        capturedRequest = await requestFactory();
+                        return successResponse;
+                    });
+
+            Cosmos.UserAgentContainer userAgentContainer = new Microsoft.Azure.Cosmos.UserAgentContainer(0, "TestFeature", "TestRegion", "TestSuffix");
+
+            ThinClientStoreClient thinClientStoreClient = new ThinClientStoreClient(
+                httpClient: mockCosmosHttpClient.Object,
+                eventSource: null,
+                userAgentContainer: userAgentContainer,
+                serializerSettings: null,
+                globalPartitionEndpointManager: GlobalPartitionEndpointManagerNoOp.Instance);
+
+            using AsyncYieldingReadOnlyStream asyncBody = new AsyncYieldingReadOnlyStream(System.Text.Encoding.UTF8.GetBytes("{\"id\":\"1\"}"));
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                operationType: OperationType.Create,
+                resourceType: ResourceType.Document,
+                resourceId: "docId",
+                body: asyncBody,
+                authorizationTokenType: AuthorizationTokenType.PrimaryMasterKey);
+            request.Headers[HttpConstants.HttpHeaders.PartitionKey] = "[\"myPartitionKey\"]";
+
+            Mock<ISessionContainer> sessionContainerMock = new Mock<ISessionContainer>();
+            Mock<IStoreModel> storeModelMock = new Mock<IStoreModel>();
+            Mock<ICosmosAuthorizationTokenProvider> tokenProviderMock = new Mock<ICosmosAuthorizationTokenProvider>();
+            Mock<IRetryPolicyFactory> retryPolicyFactoryMock = new Mock<IRetryPolicyFactory>();
+            Mock<ClientCollectionCache> clientCollectionCacheMock = new Mock<ClientCollectionCache>(
+                sessionContainerMock.Object,
+                storeModelMock.Object,
+                tokenProviderMock.Object,
+                retryPolicyFactoryMock.Object,
+                null,
+                true,
+                null)
+            {
+                CallBase = true
+            };
+
+            clientCollectionCacheMock
+                .Setup(c => c.ResolveCollectionAsync(
+                    It.IsAny<DocumentServiceRequest>(),
+                    It.IsAny<CancellationToken>(),
+                    It.IsAny<ITrace>()))
+                .ReturnsAsync(this.GetMockContainerProperties());
+
+            // Run under a single-threaded SynchronizationContext so calling .Result on an incomplete
+            // ValueTask<HttpRequestMessage> in PrepareRequestForProxyAsync deterministically deadlocks.
+            TaskCompletionSource<bool> done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            System.Threading.Thread worker = new System.Threading.Thread(() =>
+            {
+                SingleThreadSynchronizationContext syncCtx = new SingleThreadSynchronizationContext();
+                SynchronizationContext.SetSynchronizationContext(syncCtx);
+                try
+                {
+                    Task invokeTask = thinClientStoreClient.InvokeAsync(
+                        request,
+                        ResourceType.Document,
+                        new Uri("https://mock.cosmos.com/dbs/mockdb/colls/mockcoll/docs"),
+                        this.thinClientEndpoint,
+                        "mockaccount",
+                        clientCollectionCacheMock.Object,
+                        default);
+                    _ = invokeTask.ContinueWith(_ => syncCtx.Complete(), TaskScheduler.Default);
+                    syncCtx.RunOnCurrentThread();
+                    invokeTask.GetAwaiter().GetResult();
+                    done.TrySetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    done.TrySetException(ex);
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(null);
+                }
+            })
+            {
+                IsBackground = true,
+            };
+            worker.Start();
+
+            Task completed = await Task.WhenAny(done.Task, Task.Delay(TimeSpan.FromSeconds(2)));
+            Assert.AreSame(done.Task, completed, "PrepareRequestForProxyAsync deadlocked calling .Result on an incomplete ValueTask.");
+            await done.Task;
+
+            Assert.IsNotNull(capturedRequest);
+            Assert.AreEqual(new Version(2, 0), capturedRequest.Version);
+        }
+        [TestMethod]
         public void Constructor_ShouldThrowArgumentNullException_WhenUserAgentContainerIsNull()
         {
             // Arrange
@@ -412,6 +520,65 @@ namespace Microsoft.Azure.Cosmos.Tests
                 ?.SetValue(containerProperties, "-Jlvm9pqHGk=");
 
             return containerProperties;
+        }
+
+        private sealed class AsyncYieldingReadOnlyStream : Stream
+        {
+            private readonly byte[] data;
+            private int position;
+
+            public AsyncYieldingReadOnlyStream(byte[] data)
+            {
+                this.data = data;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => this.data.Length;
+            public override long Position { get => this.position; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int toCopy = Math.Min(count, this.data.Length - this.position);
+                Array.Copy(this.data, this.position, buffer, offset, toCopy);
+                this.position += toCopy;
+                return toCopy;
+            }
+
+            public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                await Task.Yield();
+                return this.Read(buffer, offset, count);
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+
+        private sealed class SingleThreadSynchronizationContext : SynchronizationContext
+        {
+            private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object State)> queue =
+                new System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback, object)>();
+
+            public override void Post(SendOrPostCallback d, object state)
+            {
+                if (!this.queue.IsAddingCompleted)
+                {
+                    this.queue.Add((d, state));
+                }
+            }
+
+            public void Complete() => this.queue.CompleteAdding();
+
+            public void RunOnCurrentThread()
+            {
+                foreach ((SendOrPostCallback cb, object state) in this.queue.GetConsumingEnumerable())
+                {
+                    cb(state);
+                }
+            }
         }
     }
 }
