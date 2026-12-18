@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- [6275](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6275) Change feed: Sets `HasMoreResults` to false when iterator initialization returns a malformed-continuation-token error, preventing repeated reads of the same terminal failure.
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
 
 #### Other Changes

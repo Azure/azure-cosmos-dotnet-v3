@@ -256,14 +256,14 @@ namespace Microsoft.Azure.Cosmos.ChangeFeed
             TryCatch<CrossPartitionChangeFeedAsyncEnumerator> monadicEnumerator = await this.lazyMonadicEnumerator.GetValueAsync(trace, cancellationToken);
             if (monadicEnumerator.Failed)
             {
+                // Initialization issue, there are no enumerators to invoke.
+                this.hasMoreResults = false;
                 Exception createException = monadicEnumerator.Exception;
                 if (!ExceptionToCosmosException.TryCreateFromException(
                     createException, 
                     trace,
                     out CosmosException cosmosException))
                 {
-                    // Initialization issue, there are no enumerators to invoke
-                    this.hasMoreResults = false;
                     throw createException;
                 }
 
