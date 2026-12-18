@@ -322,6 +322,7 @@ namespace Microsoft.Azure.Documents
 
             // Put the failing replica first, with a spare secondary available to satisfy the read.
             AddressInformation[] addresses = CreateAddressInformation(3);
+            Mock<IAddressResolver> resolver = this.GetMockAddressCache(addresses);
             Uri failedUri = new Uri(addresses[failedPrimary ? 0 : 1].PhysicalUri);
             Mock<IAddressEnumerator> enumerator = new Mock<IAddressEnumerator>();
             enumerator.Setup(e => e.GetTransportAddresses(It.IsAny<IReadOnlyList<TransportAddressUri>>(),
@@ -334,7 +335,7 @@ namespace Microsoft.Azure.Documents
             transport.Setup(t => t.InvokeResourceOperationAsync(It.Is<TransportAddressUri>(a => a.Uri == failedUri), request))
                 .ThrowsAsync(new LeaseNotFoundException());
             StoreReader reader = new StoreReader(transport.Object,
-                new AddressSelector(this.GetMockAddressCache(addresses).Object, Protocol.Tcp),
+                new AddressSelector(resolver.Object, Protocol.Tcp),
                 enumerator.Object, new NullSessionContainer(), enableReplicaValidation: false);
 
             int required = quorumRead ? 2 : 1;
@@ -361,6 +362,10 @@ namespace Microsoft.Azure.Documents
 
                 transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Exactly(required + 1));
             }
+
+            // Even a single secondary Gone must refresh the cache when another replica satisfies the read.
+            Assert.IsTrue(request.RequestContext.PerformedBackgroundAddressRefresh);
+            resolver.Verify(r => r.ResolveAsync(It.Is<DocumentServiceRequest>(clone => clone != request), true, It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [TestMethod]
