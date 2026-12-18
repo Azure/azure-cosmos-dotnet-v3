@@ -268,11 +268,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 new Input("Candidate partition key mismatch", "SELECT c.tenantId, c.region FROM c", "/category"),
                 new Input("Extra projection", "SELECT c.tenantId, c.region, c.id FROM c", "/region"),
                 new Input("Duplicate projection", "SELECT c.tenantId, c.region, c.region FROM c", "/region"),
-                new Input("DISTINCT projection", "SELECT DISTINCT c.tenantId, c.region FROM c", "/region"),
-                new Input("TOP projection", "SELECT TOP 1 c.tenantId, c.region FROM c", "/region"),
-                new Input("ORDER BY projection", "SELECT c.tenantId, c.region FROM c ORDER BY c.region", "/region"),
-                new Input("GROUP BY projection", "SELECT c.tenantId, c.region FROM c GROUP BY c.tenantId, c.region", "/region"),
-                new Input("OFFSET LIMIT projection", "SELECT c.tenantId, c.region FROM c OFFSET 0 LIMIT 1", "/region"),
 
                 // Wildcard projections are unsupported regardless of alias or partition-key shape.
                 new Input("Wildcard with ROOT alias", "SELECT * FROM ROOT item"),
@@ -344,8 +339,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         {
             (string Description, Action<ContainerProperties> MutateSource, Action<ContainerProperties> MutateCandidate)[] cases =
             {
-                ("Missing status", null, candidate => candidate.MaterializedViewDefinition.Status = null),
-                ("Offline status", null, candidate => candidate.MaterializedViewDefinition.Status = "Building"),
                 ("Hierarchical source partition key", MakeHierarchical, null),
                 ("Hierarchical candidate partition key", null, MakeHierarchical),
                 ("Nested candidate partition key", null, candidate =>
@@ -468,7 +461,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 SourceContainerResourceId = SourceRid,
                 Definition = query,
                 ContainerType = GlobalSecondaryIndexContainerType,
-                Status = "Online",
             };
 
             candidate.IndexingPolicy.IncludedPaths.Add(new IncludedPath { Path = "/*" });

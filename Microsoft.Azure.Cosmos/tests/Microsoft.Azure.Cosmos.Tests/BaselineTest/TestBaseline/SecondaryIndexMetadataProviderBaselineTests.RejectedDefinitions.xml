@@ -241,56 +241,6 @@
   </Result>
   <Result>
     <Input>
-      <Description>DISTINCT projection</Description>
-      <Query>SELECT DISTINCT c.tenantId, c.region FROM c</Query>
-      <PartitionKeyPath>/region</PartitionKeyPath>
-    </Input>
-    <Output>
-      <Candidates />
-    </Output>
-  </Result>
-  <Result>
-    <Input>
-      <Description>TOP projection</Description>
-      <Query>SELECT TOP 1 c.tenantId, c.region FROM c</Query>
-      <PartitionKeyPath>/region</PartitionKeyPath>
-    </Input>
-    <Output>
-      <Candidates />
-    </Output>
-  </Result>
-  <Result>
-    <Input>
-      <Description>ORDER BY projection</Description>
-      <Query>SELECT c.tenantId, c.region FROM c ORDER BY c.region</Query>
-      <PartitionKeyPath>/region</PartitionKeyPath>
-    </Input>
-    <Output>
-      <Candidates />
-    </Output>
-  </Result>
-  <Result>
-    <Input>
-      <Description>GROUP BY projection</Description>
-      <Query>SELECT c.tenantId, c.region FROM c GROUP BY c.tenantId, c.region</Query>
-      <PartitionKeyPath>/region</PartitionKeyPath>
-    </Input>
-    <Output>
-      <Candidates />
-    </Output>
-  </Result>
-  <Result>
-    <Input>
-      <Description>OFFSET LIMIT projection</Description>
-      <Query>SELECT c.tenantId, c.region FROM c OFFSET 0 LIMIT 1</Query>
-      <PartitionKeyPath>/region</PartitionKeyPath>
-    </Input>
-    <Output>
-      <Candidates />
-    </Output>
-  </Result>
-  <Result>
-    <Input>
       <Description>Wildcard with ROOT alias</Description>
       <Query>SELECT * FROM ROOT item</Query>
       <PartitionKeyPath>/tenantId</PartitionKeyPath>

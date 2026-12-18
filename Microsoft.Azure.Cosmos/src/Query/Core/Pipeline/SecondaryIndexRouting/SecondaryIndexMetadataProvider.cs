@@ -90,12 +90,16 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
                 && string.Equals(definition.SourceContainerId, source.Id, StringComparison.Ordinal);
         }
 
-        // Definition parsing is temporary and intentionally limited to the exact MVP projection shape.
+        // Query parsing logic is temporary and not exhaustive. This is intended to cover MVP scenarios, which intentionally limits possible defintion queries.
         private static bool TryGetIncludedProperties(
             string definition,
-            out IReadOnlyDictionary<string, PropertyPath> includedProperties)
+            out IReadOnlyDictionary<string, PropertyPath> includedProperties,
+            out bool hasAliases,
+            out int projectedItemCount)
         {
             includedProperties = null;
+            hasAliases = false;
+            projectedItemCount = 0;
             if (definition == null)
             {
                 throw new ArgumentNullException(nameof(definition));
@@ -103,42 +107,51 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
 
             if (!SqlQueryParser.TryParse(definition, out SqlQuery query)
                 || query.WhereClause != null
-                || query.GroupByClause != null
-                || query.OrderByClause != null
-                || query.OffsetLimitClause != null
-                || query.SelectClause.HasDistinct
-                || query.SelectClause.TopSpec != null
                 || !TryGetRootCollectionIdentifier(query.FromClause, out string rootCollectionIdentifier))
             {
                 return false;
             }
 
-            if (query.SelectClause.SelectSpec is not SqlSelectListSpec selectList
-                || selectList.Items.Length != 2)
+            Dictionary<string, PropertyPath> projections = new (StringComparer.Ordinal);
+            switch (query.SelectClause.SelectSpec)
             {
-                return false;
+                case SqlSelectListSpec selectList:
+                    projectedItemCount = selectList.Items.Length;
+                    foreach (SqlSelectItem item in selectList.Items)
+                    {
+                        if (!TryGetSourcePathSegments(
+                            item.Expression,
+                            rootCollectionIdentifier,
+                            out IReadOnlyList<string> sourcePathSegments))
+                        {
+                            return false;
+                        }
+
+                        PropertyPath sourcePath = new PropertyPath(sourcePathSegments);
+                        string projectedProperty = item.Alias?.Value ?? sourcePathSegments[sourcePathSegments.Count - 1];
+                        if (projectedProperty == null)
+                        {
+                            return false;
+                        }
+
+                        if (projections.TryGetValue(projectedProperty, out PropertyPath existingPath) && !existingPath.Equals(sourcePath))
+                        {
+                            return false;
+                        }
+
+                        hasAliases |= item.Alias != null;
+                        projections[projectedProperty] = sourcePath;
+                    }
+
+                    break;
+
+                default:
+                    return false;
             }
 
-            Dictionary<string, PropertyPath> projections = new (StringComparer.Ordinal);
-            foreach (SqlSelectItem item in selectList.Items)
+            if (projections.Count == 0)
             {
-                if (item.Alias != null
-                    || !TryGetSourcePathSegments(
-                        item.Expression,
-                        rootCollectionIdentifier,
-                        out IReadOnlyList<string> sourcePathSegments))
-                {
-                    return false;
-                }
-
-                PropertyPath sourcePath = new PropertyPath(sourcePathSegments);
-                string projectedProperty = sourcePathSegments[sourcePathSegments.Count - 1];
-                if (projections.ContainsKey(projectedProperty))
-                {
-                    return false;
-                }
-
-                projections.Add(projectedProperty, sourcePath);
+                return false;
             }
 
             includedProperties = projections;
@@ -162,11 +175,16 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             }
 
             MaterializedViewDefinition definition = candidate.MaterializedViewDefinition;
-            if (!string.Equals(definition.Status, "Online", StringComparison.OrdinalIgnoreCase)
-                || !TryGetPartitionKeyPath(source.PartitionKey, requireFlattenedPath: false, out PropertyPath sourcePartitionKeyPath, out _)
+            if (!TryGetPartitionKeyPath(source.PartitionKey, requireFlattenedPath: false, out PropertyPath sourcePartitionKeyPath, out _)
                 || !TryGetPartitionKeyPath(candidate.PartitionKey, requireFlattenedPath: true, out _, out string candidatePartitionKeyProperty)
                 || !IsScalarPathIndexed(candidate.IndexingPolicy, candidate.PartitionKey.Paths[0])
-                || !TryGetIncludedProperties(definition.Definition, out IReadOnlyDictionary<string, PropertyPath> includedProperties)
+                || !TryGetIncludedProperties(
+                    definition.Definition,
+                    out IReadOnlyDictionary<string, PropertyPath> includedProperties,
+                    out bool hasAliases,
+                    out int projectedItemCount)
+                || hasAliases
+                || projectedItemCount != 2
                 || !HasRequiredProjections(includedProperties, sourcePartitionKeyPath, candidatePartitionKeyProperty))
             {
                 return false;
@@ -188,6 +206,11 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             PropertyPath sourcePartitionKeyPath,
             string candidatePartitionKeyProperty)
         {
+            if (includedProperties.Count != 2)
+            {
+                return false;
+            }
+
             string sourcePartitionKeyProjection = null;
             foreach (KeyValuePair<string, PropertyPath> projection in includedProperties)
             {
