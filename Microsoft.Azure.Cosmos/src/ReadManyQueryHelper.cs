@@ -85,75 +85,100 @@ namespace Microsoft.Azure.Cosmos
         {
             SemaphoreSlim semaphore = new SemaphoreSlim(this.maxConcurrency, this.maxConcurrency);
             List<Task<List<ResponseMessage>>> tasks = new List<Task<List<ResponseMessage>>>();
+            bool disposeDeferred = false;
 
-            foreach (KeyValuePair<PartitionKeyRange, List<(string, PartitionKey)>> entry in partitionKeyRangeItemMap)
+            try
             {
-                // Per-partition optimization: when a physical partition has exactly one
-                // requested (id, partitionKey) tuple, issue a point read instead of a query.
-                // A point read on a small (<32 KB) document is ~1 RU, while any query pays
-                // a fixed cover charge (~2.82 RU). Matches the existing Java and Python
-                // SDK behavior. IfMatchEtag / IfNoneMatchEtag are intentionally stripped
-                // by ConvertToItemRequestOptions, so this branch is safe to take regardless
-                // of whether the caller set them -- the wire-level behavior matches the
-                // query path's existing silent-ignore.
-                if (entry.Value.Count == 1)
+                foreach (KeyValuePair<PartitionKeyRange, List<(string, PartitionKey)>> entry in partitionKeyRangeItemMap)
                 {
-                    await semaphore.WaitAsync();
-
-                    ITrace childTrace = trace.StartChild("Point read for a partitionkeyrange", TraceComponent.Query, TraceLevel.Info);
-                    (string itemId, PartitionKey itemPartitionKey) = entry.Value[0];
-                    tasks.Add(Task.Run(async () =>
+                    // Per-partition optimization: when a physical partition has exactly one
+                    // requested (id, partitionKey) tuple, issue a point read instead of a query.
+                    // A point read on a small (<32 KB) document is ~1 RU, while any query pays
+                    // a fixed cover charge (~2.82 RU). Matches the existing Java and Python
+                    // SDK behavior. IfMatchEtag / IfNoneMatchEtag are intentionally stripped
+                    // by ConvertToItemRequestOptions, so this branch is safe to take regardless
+                    // of whether the caller set them -- the wire-level behavior matches the
+                    // query path's existing silent-ignore.
+                    if (entry.Value.Count == 1)
                     {
-                        try
-                        {
-                            return await this.GeneratePointReadResponseForPartitionAsync(itemId,
-                                                                                         itemPartitionKey,
-                                                                                         readManyRequestOptions,
-                                                                                         childTrace,
-                                                                                         cancellationToken);
-                        }
-                        finally
-                        {
-                            semaphore.Release();
-                            childTrace.Dispose();
-                        }
-                    }));
+                        await semaphore.WaitAsync(cancellationToken);
 
-                    continue;
+                        ITrace childTrace = trace.StartChild("Point read for a partitionkeyrange", TraceComponent.Query, TraceLevel.Info);
+                        (string itemId, PartitionKey itemPartitionKey) = entry.Value[0];
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            try
+                            {
+                                return await this.GeneratePointReadResponseForPartitionAsync(itemId,
+                                                                                             itemPartitionKey,
+                                                                                             readManyRequestOptions,
+                                                                                             childTrace,
+                                                                                             cancellationToken);
+                            }
+                            finally
+                            {
+                                semaphore.Release();
+                                childTrace.Dispose();
+                            }
+                        }));
+
+                        continue;
+                    }
+
+                    // Fit MaxItemsPerQuery items in a single query to BE
+                    for (int startIndex = 0; startIndex < entry.Value.Count; startIndex += this.maxItemsPerQuery)
+                    {
+                        // Only allow 'maxConcurrency' number of queries at a time
+                        await semaphore.WaitAsync(cancellationToken);
+
+                        ITrace childTrace = trace.StartChild("Execute query for a partitionkeyrange", TraceComponent.Query, TraceLevel.Info);
+                        int indexCopy = startIndex;
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            try
+                            {
+                                QueryDefinition queryDefinition = ((this.partitionKeySelectors.Count == 1) && (this.partitionKeySelectors[0] == "[\"id\"]")) ?
+                                                   this.CreateReadManyQueryDefinitionForId(entry.Value, indexCopy) :
+                                                   this.CreateReadManyQueryDefinitionForOther(entry.Value, indexCopy);
+
+                                return await this.GenerateStreamResponsesForPartitionAsync(queryDefinition,
+                                                                           entry.Key,
+                                                                           readManyRequestOptions,
+                                                                           childTrace,
+                                                                           cancellationToken);
+                            }
+                            finally
+                            {
+                                semaphore.Release();
+                                childTrace.Dispose();
+                            }
+                        }));
+                    }
                 }
 
-                // Fit MaxItemsPerQuery items in a single query to BE
-                for (int startIndex = 0; startIndex < entry.Value.Count; startIndex += this.maxItemsPerQuery)
+                return await Task.WhenAll(tasks);
+            }
+            catch
+            {
+                if (tasks.Count > 0)
                 {
-                    // Only allow 'maxConcurrency' number of queries at a time
-                    await semaphore.WaitAsync();
+                    disposeDeferred = true;
+                    _ = Task.WhenAll(tasks).ContinueWith(
+                        _ => semaphore.Dispose(),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
 
-                    ITrace childTrace = trace.StartChild("Execute query for a partitionkeyrange", TraceComponent.Query, TraceLevel.Info);
-                    int indexCopy = startIndex;
-                    tasks.Add(Task.Run(async () =>
-                    {
-                        try
-                        {
-                            QueryDefinition queryDefinition = ((this.partitionKeySelectors.Count == 1) && (this.partitionKeySelectors[0] == "[\"id\"]")) ?
-                                               this.CreateReadManyQueryDefinitionForId(entry.Value, indexCopy) :
-                                               this.CreateReadManyQueryDefinitionForOther(entry.Value, indexCopy);
-
-                            return await this.GenerateStreamResponsesForPartitionAsync(queryDefinition,
-                                                                       entry.Key,
-                                                                       readManyRequestOptions,
-                                                                       childTrace,
-                                                                       cancellationToken);
-                        }
-                        finally
-                        {
-                            semaphore.Release();
-                            childTrace.Dispose();
-                        }
-                    }));
+                throw;
+            }
+            finally
+            {
+                if (!disposeDeferred)
+                {
+                    semaphore.Dispose();
                 }
             }
-            
-            return await Task.WhenAll(tasks);
         }
 
         private async Task<IDictionary<PartitionKeyRange, List<(string, PartitionKey)>>> CreatePartitionKeyRangeItemListMapAsync(
