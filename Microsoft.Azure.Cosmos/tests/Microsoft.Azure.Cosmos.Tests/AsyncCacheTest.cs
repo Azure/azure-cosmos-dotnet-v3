@@ -17,6 +17,22 @@ namespace Microsoft.Azure.Cosmos.Tests
     public class AsyncCacheTest
     {
         [TestMethod]
+        public async Task LateInvalidationDoesNotEvictAReplacementOrAnInFlightLookup()
+        {
+            AsyncCache<string, string> cache = new AsyncCache<string, string>();
+            cache.Set("container", "old");
+            Assert.IsTrue(cache.TryRemoveIfValueMatches("container", "old"));
+
+            TaskCompletionSource<string> replacement = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<string> resolving = cache.GetAsync("container", null, () => replacement.Task, CancellationToken.None);
+            Assert.IsFalse(cache.TryRemoveIfValueMatches("container", "old"));
+            replacement.SetResult("new");
+            await resolving;
+            Assert.IsFalse(cache.TryRemoveIfValueMatches("container", "old"));
+            Assert.AreEqual("new", await cache.GetAsync("container", null, () => throw new InvalidOperationException("Unexpected reload"), CancellationToken.None));
+        }
+
+        [TestMethod]
         [Owner("flnarenj")]
         public async Task TestConcurrentGetAsync()
         {

@@ -74,7 +74,7 @@ namespace Microsoft.Azure.Cosmos
         {
             DocumentServiceResponse response;
 
-            await GatewayStoreModel.ApplySessionTokenAsync(
+            bool appliedSessionToken = await GatewayStoreModel.ApplySessionTokenAsync(
                 request,
                 this.defaultConsistencyLevel,
                 this.sessionContainer,
@@ -136,8 +136,20 @@ namespace Microsoft.Azure.Cosmos
                     response = await this.DispatchAsync(request, physicalAddress, cancellationToken);
                 }
             }
+            catch (OperationCanceledException) when (appliedSessionToken && cancellationToken.IsCancellationRequested)
+            {
+                // The caller may disconnect before the gateway returns ReadSessionNotAvailable.
+                // Defer validation to the next request; never replay a cancelled operation.
+                this.InvalidateNameResolution(request);
+                throw;
+            }
             catch (DocumentClientException exception)
             {
+                if (appliedSessionToken && exception.StatusCode == HttpStatusCode.NotFound && exception.GetSubStatus() == SubStatusCodes.ReadSessionNotAvailable)
+                {
+                    this.InvalidateNameResolution(request);
+                }
+
                 if ((!ReplicatedResourceClient.IsMasterResource(request.ResourceType)) &&
                     GatewayStoreModel.IsSessionTokenCapturableErrorStatus(exception.StatusCode, exception.GetSubStatus()))
                 {
@@ -146,9 +158,32 @@ namespace Microsoft.Azure.Cosmos
 
                 throw;
             }
+            finally
+            {
+                if (appliedSessionToken)
+                {
+                    // This header was added for this attempt, not supplied by the caller.
+                    request.Headers.Remove(HttpConstants.HttpHeaders.SessionToken);
+                }
+            }
+
+            if (appliedSessionToken && response.StatusCode == HttpStatusCode.NotFound && response.SubStatusCode == SubStatusCodes.ReadSessionNotAvailable)
+            {
+                this.InvalidateNameResolution(request);
+            }
 
             await this.CaptureSessionTokenAndHandleSplitAsync(response.StatusCode, response.SubStatusCode, request, response.Headers);
             return response;
+        }
+
+        private void InvalidateNameResolution(DocumentServiceRequest request)
+        {
+            string rid = request.PartitionKeyRangeIdentity?.CollectionRid ?? request.RequestContext.ResolvedCollectionRid;
+            if (request.IsNameBased && rid != null)
+            {
+                this.clientCollectionCache.InvalidateNameIfRidMatches(request.ResourceAddress, request.Headers[HttpConstants.HttpHeaders.Version], rid);
+                request.ForceNameCacheRefresh = true;
+            }
         }
 
         /// <summary>
@@ -365,7 +400,7 @@ namespace Microsoft.Azure.Cosmos
             }
         }
 
-        internal static async Task ApplySessionTokenAsync(
+        internal static async Task<bool> ApplySessionTokenAsync(
             DocumentServiceRequest request,
             ConsistencyLevel defaultConsistencyLevel,
             ISessionContainer sessionContainer,
@@ -376,7 +411,7 @@ namespace Microsoft.Azure.Cosmos
             if (request.Headers == null)
             {
                 Debug.Fail("DocumentServiceRequest does not have headers.");
-                return;
+                return false;
             }
 
             // Master resource operations don't require session token.
@@ -388,17 +423,17 @@ namespace Microsoft.Azure.Cosmos
                     request.Headers.Remove(HttpConstants.HttpHeaders.SessionToken);
                 }
 
-                return;
+                return false;
             }
 
             if (!string.IsNullOrEmpty(request.Headers[HttpConstants.HttpHeaders.SessionToken]))
             {
-                return; // User is explicitly controlling the session.
+                return false; // User is explicitly controlling the session.
             }
 
             if (!GatewayStoreModel.IsSessionTokenApplicable(request, defaultConsistencyLevel, globalEndpointManager))
             {
-                return;
+                return false;
             }
 
             (bool isSuccess, string sessionToken) = await GatewayStoreModel.TryResolveSessionTokenAsync(
@@ -410,7 +445,10 @@ namespace Microsoft.Azure.Cosmos
             if (isSuccess && !string.IsNullOrEmpty(sessionToken))
             {
                 request.Headers[HttpConstants.HttpHeaders.SessionToken] = sessionToken;
+                return true;
             }
+
+            return false;
         }
 
         /// <summary>

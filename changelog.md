@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
-- Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
+- [6330](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6327) Fixes stale session-token and routing recovery in Gateway, Direct, and thin-client requests after a container is deleted and recreated with the same name.
+- [6237](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6237) Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
 
 #### Other Changes
 
