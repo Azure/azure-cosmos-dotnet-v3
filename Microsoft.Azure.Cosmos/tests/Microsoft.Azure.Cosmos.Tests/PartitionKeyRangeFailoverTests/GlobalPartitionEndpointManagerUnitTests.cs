@@ -673,6 +673,39 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 #endif
 
+        [TestMethod]
+        public async Task PartitionKeyRangeFailoverInfo_ConcurrentIncrementAcrossResetWindow_DoesNotLoseCountsAsync()
+        {
+            const int concurrency = 8;
+            Uri location = new Uri("https://eastus.documents.azure.com/");
+            DateTime initialTime = DateTime.UtcNow;
+            DateTime postWindowTime = initialTime.AddMinutes(10);
+
+            for (int iteration = 0; iteration < 50; iteration++)
+            {
+                GlobalPartitionEndpointManagerCore.PartitionKeyRangeFailoverInfo info =
+                    new GlobalPartitionEndpointManagerCore.PartitionKeyRangeFailoverInfo("collRid", location);
+                info.IncrementRequestFailureCounts(isReadOnlyRequest: true, currentTime: initialTime);
+
+                using Barrier barrier = new Barrier(concurrency);
+                Task[] tasks = new Task[concurrency];
+                for (int i = 0; i < concurrency; i++)
+                {
+                    tasks[i] = Task.Run(() =>
+                    {
+                        barrier.SignalAndWait();
+                        info.IncrementRequestFailureCounts(isReadOnlyRequest: true, currentTime: postWindowTime);
+                    });
+                }
+
+                await Task.WhenAll(tasks);
+
+                info.SnapshotConsecutiveRequestFailureCount(out int readCount, out int writeCount);
+                Assert.AreEqual(concurrency, readCount, $"Lost failure increments on iteration {iteration}.");
+                Assert.AreEqual(0, writeCount);
+            }
+        }
+
         private static void SimulateConsecutiveFailures(
             GlobalPartitionEndpointManagerCore failoverManager,
             DocumentServiceRequest requestMessage)
