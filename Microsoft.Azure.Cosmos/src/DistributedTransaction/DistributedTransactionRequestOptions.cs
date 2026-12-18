@@ -4,10 +4,20 @@
 
 namespace Microsoft.Azure.Cosmos
 {
+    using Microsoft.Azure.Documents;
+
     /// <summary>
-    /// <see cref="RequestOptions"/> that apply to an operation within a <see cref="DistributedWriteTransaction"/>
-    /// or <see cref="DistributedReadTransaction"/>.
+    /// <see cref="RequestOptions"/> that apply to an entire
+    /// <see cref="DistributedWriteTransaction"/> or <see cref="DistributedReadTransaction"/>.
     /// </summary>
+    /// <remarks>
+    /// Use <see cref="DistributedTransactionItemRequestOptions"/> for individual operations,
+    /// including their ETags and session tokens.
+    /// <para>
+    /// <see cref="RequestOptions.ExcludeRegions"/> and <see cref="RequestOptions.AvailabilityStrategy"/>
+    /// do not apply to distributed transactions.
+    /// </para>
+    /// </remarks>
 #if PREVIEW
     public
 #else
@@ -15,22 +25,16 @@ namespace Microsoft.Azure.Cosmos
 #endif
     class DistributedTransactionRequestOptions : RequestOptions
     {
-        /// <summary>
-        /// Gets or sets the session token for this individual operation.
-        /// </summary>
-        /// <value>
-        /// An opaque session token previously returned by the SDK (for example, from
-        /// <see cref="DistributedTransactionOperationResult.SessionToken"/>); do not parse or construct manually.
-        /// </value>
-        /// <remarks>
-        /// Because a distributed transaction spans multiple partitions, each operation must supply its own session token
-        /// rather than a single commit-level token.  The token is serialized into the request body alongside the operation
-        /// and used by the server to enforce read-your-own-writes consistency for that specific partition.
-        /// <para>
-        /// Obtain the token from a prior <see cref="DistributedTransactionOperationResult.SessionToken"/> or from
-        /// the session token surface of another SDK response that targeted the same partition.
-        /// </para>
-        /// </remarks>
-        public string SessionToken { get; set; }
+        internal override void PopulateRequestOptions(RequestMessage request)
+        {
+            string idempotencyToken = request.Headers[HttpConstants.HttpHeaders.IdempotencyToken];
+            base.PopulateRequestOptions(request);
+
+            if (request.ResourceType == ResourceType.DistributedTransactionBatch && idempotencyToken != null)
+            {
+                // Custom headers must not invalidate replay and token-rotation decisions.
+                request.Headers[HttpConstants.HttpHeaders.IdempotencyToken] = idempotencyToken;
+            }
+        }
     }
 }

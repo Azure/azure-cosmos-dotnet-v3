@@ -53,7 +53,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -77,7 +77,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -106,7 +106,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -130,7 +130,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -158,7 +158,7 @@ namespace Microsoft.Azure.Cosmos
             Container container,
             PartitionKey partitionKey,
             string id,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -212,7 +212,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -241,7 +241,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -265,7 +265,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             (string databaseId, string containerId) = DistributedTransactionConstants.ValidateAndUnpackContainer(container, this.clientContext.Client);
             DistributedWriteTransactionCore.ValidateItemId(id);
@@ -301,6 +301,14 @@ namespace Microsoft.Azure.Cosmos
         /// <exception cref="OperationCanceledException">Thrown when cancellation is observed before or during execution. The write transaction may still have committed.</exception>
         public override Task<DistributedTransactionResponse> ExecuteTransactionAsync(CancellationToken cancellationToken = default)
         {
+            return this.ExecuteTransactionAsync(requestOptions: null, cancellationToken: cancellationToken);
+        }
+
+        /// <inheritdoc/>
+        public override Task<DistributedTransactionResponse> ExecuteTransactionAsync(
+            DistributedTransactionRequestOptions requestOptions,
+            CancellationToken cancellationToken = default)
+        {
             if (this.operations.Count == 0)
             {
                 throw new InvalidOperationException("Cannot commit a distributed write transaction with zero operations. Add at least one write operation before committing.");
@@ -313,20 +321,22 @@ namespace Microsoft.Azure.Cosmos
 
             // Snapshot here because the operation helper may defer execution.
             DistributedTransactionOperation[] operations = this.operations.ToArray();
+            DistributedTransactionRequestOptions capturedOptions = (DistributedTransactionRequestOptions)requestOptions?.ShallowCopy();
 
             return this.clientContext.OperationHelperAsync(
                 operationName: $"{nameof(DistributedWriteTransaction)}.{nameof(ExecuteTransactionAsync)}",
                 containerName: null,
                 databaseName: null,
                 operationType: OperationType.CommitDistributedTransaction,
-                requestOptions: null,
+                requestOptions: capturedOptions,
                 task: (trace) =>
                 {
                     DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                         operations: operations,
                         clientContext: this.clientContext,
                         operationType: OperationType.CommitDistributedTransaction,
-                        onDispatch: this.PublishIdempotencyToken);
+                        onDispatch: this.PublishIdempotencyToken,
+                        requestOptions: capturedOptions);
 
                     return committer.ExecuteTransactionAsync(trace, cancellationToken);
                 },

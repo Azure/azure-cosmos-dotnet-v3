@@ -46,13 +46,21 @@ namespace Microsoft.Azure.Cosmos
         private readonly TimeSpan maxCumulativeRetryDelay;
         private readonly Func<TimeSpan, CancellationToken, Task> delayProvider;
         private readonly Action<Guid> onDispatch;
+        private readonly DistributedTransactionRequestOptions requestOptions;
 
         public DistributedTransactionCommitter(
             IReadOnlyList<DistributedTransactionOperation> operations,
             CosmosClientContext clientContext,
             OperationType operationType,
-            Action<Guid> onDispatch = null)
-            : this(operations, clientContext, operationType, DistributedTransactionCommitter.DefaultRetryBaseDelay, onDispatch: onDispatch)
+            Action<Guid> onDispatch = null,
+            DistributedTransactionRequestOptions requestOptions = null)
+            : this(
+                operations,
+                clientContext,
+                operationType,
+                DistributedTransactionCommitter.DefaultRetryBaseDelay,
+                onDispatch: onDispatch,
+                requestOptions: requestOptions)
         {
         }
 
@@ -64,7 +72,8 @@ namespace Microsoft.Azure.Cosmos
             Func<TimeSpan, CancellationToken, Task> delayProvider = null,
             TimeSpan? maxCumulativeRetryDelay = null,
             int? maxIsRetriableRetryCount = null,
-            Action<Guid> onDispatch = null)
+            Action<Guid> onDispatch = null,
+            DistributedTransactionRequestOptions requestOptions = null)
         {
             this.operations = operations ?? throw new ArgumentNullException(nameof(operations));
             this.clientContext = clientContext ?? throw new ArgumentNullException(nameof(clientContext));
@@ -82,6 +91,7 @@ namespace Microsoft.Azure.Cosmos
                 ?? clientOptions?.MaxRetryWaitTimeOnAbortedTransactions
                 ?? DistributedTransactionCommitter.MaxCumulativeRetryDelay;
             this.onDispatch = onDispatch;
+            this.requestOptions = requestOptions;
         }
 
         public async Task<DistributedTransactionResponse> ExecuteTransactionAsync(
@@ -243,7 +253,7 @@ namespace Microsoft.Azure.Cosmos
                         resourceUri: DistributedTransactionCommitter.ResourceUri,
                         resourceType: ResourceType.DistributedTransactionBatch,
                         operationType: this.operationType,
-                        requestOptions: null,
+                        requestOptions: this.requestOptions,
                         cosmosContainerCore: null,
                         partitionKey: null,
                         itemId: null,
@@ -251,7 +261,8 @@ namespace Microsoft.Azure.Cosmos
                         requestEnricher: requestMessage => DistributedTransactionCommitter.EnrichRequestMessage(
                             requestMessage,
                             idempotencyToken,
-                            dispatchTracker),
+                            dispatchTracker,
+                            this.requestOptions),
                         trace: attemptTrace,
                         cancellationToken: cancellationToken);
 
@@ -278,13 +289,23 @@ namespace Microsoft.Azure.Cosmos
         private static void EnrichRequestMessage(
             RequestMessage requestMessage,
             Guid idempotencyToken,
-            DistributedTransactionDispatchTracker dispatchTracker)
+            DistributedTransactionDispatchTracker dispatchTracker,
+            DistributedTransactionRequestOptions requestOptions)
         {
             // Set DTC-specific headers
             requestMessage.Headers.Add(HttpConstants.HttpHeaders.IdempotencyToken, idempotencyToken.ToString());
             requestMessage.Headers.Add(HttpConstants.HttpHeaders.OperationType, requestMessage.OperationType.ToOperationTypeString());
             requestMessage.Headers.Add(HttpConstants.HttpHeaders.ResourceType, requestMessage.ResourceType.ToResourceTypeString());
             requestMessage.UseGatewayMode = true;
+
+            if (requestMessage.OperationType == OperationType.Read &&
+                requestMessage.ResourceType == ResourceType.DistributedTransactionBatch)
+            {
+                requestMessage.Headers[DistributedTransactionConstants.IfExists] =
+                    requestOptions is DistributedReadTransactionRequestOptions readOptions && readOptions.IfExists
+                        ? "true"
+                        : "false";
+            }
 
             requestMessage.DistributedTransactionDispatchTracker = dispatchTracker;
         }
