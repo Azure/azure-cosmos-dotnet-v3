@@ -208,6 +208,12 @@ namespace Microsoft.Azure.Cosmos.Common
             }
         }
 
+        internal void InvalidateNameIfRidMatches(string resourceAddress, string apiVersion, string obsoleteRid)
+        {
+            this.GetCache(apiVersion).collectionInfoByName.TryRemoveIfValueMatches(
+                PathsHelper.GetCollectionPath(resourceAddress), ContainerProperties.CreateWithResourceId(obsoleteRid));
+        }
+
         protected abstract Task<ContainerProperties> GetByRidAsync(string apiVersion, 
                                 string collectionRid, 
                                 ITrace trace, 

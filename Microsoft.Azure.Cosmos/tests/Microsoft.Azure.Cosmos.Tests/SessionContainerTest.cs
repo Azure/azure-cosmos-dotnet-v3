@@ -24,6 +24,26 @@ namespace Microsoft.Azure.Cosmos
     [TestClass]
     public class SessionContainerTest
     {
+        [TestMethod]
+        public void PartitionLocalSessionTokenBelongsToTheResolvedContainer()
+        {
+            const string name = "dbs/db/colls/items";
+            const string token = "0:1#100#1=100";
+            string oldRid = ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString();
+            string newRid = ResourceId.NewDocumentCollectionId(42, 130).DocumentCollectionId.ToString();
+            SessionContainer cache = new SessionContainer("test");
+            cache.SetSessionToken(oldRid, name, new RequestNameValueCollection { { HttpConstants.HttpHeaders.SessionToken, token } });
+            using DocumentServiceRequest request = DocumentServiceRequest.CreateFromName(OperationType.Read, name + "/docs/item", ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey, null);
+            request.RequestContext.ResolvedPartitionKeyRange = new PartitionKeyRange { Id = "0" };
+
+            request.RequestContext.ResolvedCollectionRid = newRid;
+            Assert.IsNull(cache.ResolvePartitionLocalSessionTokenForGateway(request, "0"));
+            Assert.IsNull(cache.ResolvePartitionLocalSessionToken(request, "0"));
+            request.RequestContext.ResolvedCollectionRid = oldRid;
+            Assert.AreEqual(token, cache.ResolvePartitionLocalSessionTokenForGateway(request, "0"));
+            Assert.AreEqual(token.Substring(2), cache.ResolvePartitionLocalSessionToken(request, "0").ConvertToString());
+        }
+
         /// <summary>
         /// Simple test for <see cref="SessionContainer"/> class.
         /// </summary>

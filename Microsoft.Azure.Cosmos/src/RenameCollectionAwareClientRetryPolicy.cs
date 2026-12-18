@@ -81,15 +81,21 @@ namespace Microsoft.Azure.Cosmos
             Debug.Assert(shouldRetryResult != null);
             if (!shouldRetryResult.ShouldRetry && !this.hasTriggered && statusCode.HasValue && subStatusCode.HasValue)
             {
-                if (this.request.IsNameBased &&
-                    statusCode.Value == HttpStatusCode.NotFound &&
-                    subStatusCode.Value == SubStatusCodes.ReadSessionNotAvailable)
+                // A stale-name response can also reach this policy for point operations
+                // routed by the proxy. RID-qualified feeds rebuild their own routing.
+                // The proxy can also reject a stored procedure routed with its deleted
+                // container RID before execution. Never retry a generic authorization error.
+                bool proxyRejectedScript = statusCode == HttpStatusCode.Unauthorized &&
+                    subStatusCode == SubStatusCodes.ThinProxy_Generated401 &&
+                    this.request.ResourceType == ResourceType.StoredProcedure &&
+                    this.request.OperationType == OperationType.ExecuteJavaScript;
+                bool staleName = ((statusCode == HttpStatusCode.Gone && subStatusCode == SubStatusCodes.NameCacheIsStale) || proxyRejectedScript) &&
+                    !DistributedTransactionConstants.IsDistributedTransactionRequest(this.request.OperationType, this.request.ResourceType) &&
+                    this.request.RequestContext.ResolvedCollectionRid != null &&
+                    this.request.PartitionKeyRangeIdentity?.CollectionRid == null;
+                if (this.request.IsNameBased && (staleName ||
+                    (statusCode == HttpStatusCode.NotFound && subStatusCode == SubStatusCodes.ReadSessionNotAvailable)))
                 {
-                    // Clear the session token, because the collection name might be reused.
-                    DefaultTrace.TraceWarning("Clear the the token for named base request {0}", request.ResourceAddress);
-
-                    this.sessionContainer.ClearTokenByCollectionFullname(request.ResourceAddress);
-
                     this.hasTriggered = true;
 
                     string oldCollectionRid = request.RequestContext.ResolvedCollectionRid;
@@ -109,11 +115,12 @@ namespace Microsoft.Azure.Cosmos
                         {
                             if (!oldCollectionRid.Equals(collectionInfo.ResourceId))
                             {
+                                this.sessionContainer.ClearTokenByResourceId(oldCollectionRid);
                                 return ShouldRetryResult.RetryAfter(TimeSpan.Zero);
                             }
                         }
                     }
-                    catch (Exception e)
+                    catch (Exception e) when (!(e is OperationCanceledException && cancellationToken.IsCancellationRequested))
                     {
                         // When ResolveCollectionAsync throws an exception ignore it because it's an attempt to recover an existing
                         // error. When the recovery fails we return ShouldRetryResult.NoRetry and propaganate the original exception to the client

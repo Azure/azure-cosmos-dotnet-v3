@@ -93,6 +93,121 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             }
         }
 
+        [DataTestMethod]
+        [DataRow("CrossPartitionQuery", ConnectionMode.Gateway, false)]
+        [DataRow("PartitionKeyQuery", ConnectionMode.Gateway, false)]
+        [DataRow("PointRead", ConnectionMode.Gateway, false)]
+        [DataRow("ReadMany", ConnectionMode.Gateway, false)]
+        [DataRow("ReadFeed", ConnectionMode.Gateway, false)]
+        [DataRow("ChangeFeed", ConnectionMode.Gateway, false)]
+        [DataRow("BatchRead", ConnectionMode.Gateway, false)]
+        [DataRow("Replace", ConnectionMode.Direct, false)]
+        [DataRow("Replace", ConnectionMode.Gateway, true)]
+        [DoNotParallelize]
+        [TestCategory("MultiRegion")]
+        public async Task RequestRecoversAfterSameNameContainerRecreationAsync(string operation, ConnectionMode mode, bool thinClient)
+        {
+            Environment.SetEnvironmentVariable(ConfigurationManager.ThinClientModeEnabled, thinClient.ToString());
+            using CosmosClient reader = new CosmosClient(this.connectionString, new CosmosClientOptions
+            {
+                ConnectionMode = mode,
+                ConsistencyLevel = ConsistencyLevel.Session,
+            });
+            string name = Guid.NewGuid().ToString();
+            Container cached = reader.GetContainer(this.database.Id, name);
+            Container provisioned = await this.database.CreateContainerAsync(name, "/pk");
+            try
+            {
+                // Advance the old session beyond the replacement's first write.
+                for (int i = 0; i < 20; i++)
+                {
+                    await cached.UpsertItemAsync(new { id = "old", pk = "p", revision = i });
+                }
+
+                await AssertOnlyIdAsync("old", CancellationToken.None);
+                await provisioned.DeleteContainerAsync();
+                provisioned = null;
+                provisioned = await this.database.CreateContainerAsync(name, "/pk");
+                await provisioned.CreateItemAsync(new { id = "new", pk = "p" });
+
+                using CancellationTokenSource deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                await AssertOnlyIdAsync("new", deadline.Token);
+            }
+            finally
+            {
+                if (provisioned != null)
+                {
+                    await provisioned.DeleteContainerAsync();
+                }
+            }
+
+            async Task AssertOnlyIdAsync(string expected, CancellationToken cancellationToken)
+            {
+                PartitionKey pk = new PartitionKey("p");
+                if (operation == "Replace")
+                {
+                    ItemResponse<JObject> replaced = await cached.ReplaceItemAsync(
+                        new JObject { ["id"] = expected, ["pk"] = "p", ["marker"] = expected }, expected, pk, cancellationToken: cancellationToken);
+                    if (thinClient && !replaced.Diagnostics.ToString().Contains("ThinClientStoreModel Transport Request"))
+                    {
+                        Assert.Inconclusive("The account routed this write through Gateway rather than the thin-client proxy.");
+                    }
+
+                    ItemResponse<JsonElement> stored = await provisioned.ReadItemAsync<JsonElement>(expected, pk,
+                        new ItemRequestOptions { SessionToken = replaced.Headers.Session }, cancellationToken);
+                    Assert.AreEqual(expected, stored.Resource.GetProperty("marker").GetString());
+                    return;
+                }
+
+                if (operation == "PointRead")
+                {
+                    ItemResponse<JObject> item = await cached.ReadItemAsync<JObject>(expected, pk, cancellationToken: cancellationToken);
+                    Assert.AreEqual(expected, (string)item.Resource["id"]);
+                    return;
+                }
+
+                if (operation == "BatchRead")
+                {
+                    using TransactionalBatchResponse batch = await cached.CreateTransactionalBatch(pk).ReadItem(expected).ExecuteAsync(cancellationToken);
+                    Assert.IsTrue(batch.IsSuccessStatusCode, batch.Diagnostics.ToString());
+                    Assert.AreEqual(expected, (string)batch.GetOperationResultAtIndex<JObject>(0).Resource["id"]);
+                    return;
+                }
+
+                if (operation == "ReadMany")
+                {
+                    FeedResponse<JObject> items = await cached.ReadManyItemsAsync<JObject>(
+                        new[] { (expected, pk), ("missing", pk) }, cancellationToken: cancellationToken);
+                    Assert.AreEqual(expected, (string)items.Single()["id"]);
+                    return;
+                }
+
+                if (operation == "ChangeFeed")
+                {
+                    using FeedIterator<JObject> changes = cached.GetChangeFeedIterator<JObject>(ChangeFeedStartFrom.Beginning(), ChangeFeedMode.Incremental);
+                    FeedResponse<JObject> page = await changes.ReadNextAsync(cancellationToken);
+                    Assert.IsTrue(page.Any(item => (string)item["id"] == expected));
+                    return;
+                }
+
+                using FeedIterator<JObject> query = operation switch
+                {
+                    "ReadFeed" => cached.GetItemQueryIterator<JObject>(),
+                    "PartitionKeyQuery" => cached.GetItemQueryIterator<JObject>("SELECT * FROM c", requestOptions: new QueryRequestOptions { PartitionKey = pk }),
+                    "CrossPartitionQuery" => cached.GetItemQueryIterator<JObject>("SELECT * FROM c"),
+                    _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+                };
+                List<string> ids = new List<string>();
+                while (query.HasMoreResults)
+                {
+                    FeedResponse<JObject> page = await query.ReadNextAsync(cancellationToken);
+                    ids.AddRange(page.Select(item => (string)item["id"]));
+                }
+
+                CollectionAssert.AreEqual(new[] { expected }, ids);
+            }
+        }
+
         [TestMethod]
         [TestCategory("MultiRegion")]
         [Timeout(70000)]

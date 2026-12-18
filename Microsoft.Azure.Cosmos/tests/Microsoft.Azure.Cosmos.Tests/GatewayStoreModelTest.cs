@@ -1208,6 +1208,57 @@ namespace Microsoft.Azure.Cosmos
             }
         }
 
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task CancelledGatewayReadRefreshesOnlyForAnSdkOwnedToken(bool callerSupplied)
+        {
+            const string name = "dbs/db/colls/items";
+            const string cached = "0:1#100#1=100";
+            const string supplied = "0:1#200#1=200";
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            int sends = 0;
+            using MockMessageHandler handler = new MockMessageHandler(message =>
+            {
+                sends++;
+                Assert.AreEqual(callerSupplied ? supplied : cached, message.Headers.GetValues(HttpConstants.HttpHeaders.SessionToken).Single());
+                cancellation.Cancel();
+                return Task.FromCanceled<HttpResponseMessage>(cancellation.Token);
+            });
+            Mock<IDocumentClientInternal> client = new Mock<IDocumentClientInternal>();
+            client.Setup(c => c.ServiceEndpoint).Returns(new Uri("https://foo"));
+            using GlobalEndpointManager endpoints = new GlobalEndpointManager(client.Object, new ConnectionPolicy());
+            SessionContainer sessions = new SessionContainer("test");
+            sessions.SetSessionToken(ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString(), name,
+                new RequestNameValueCollection { { HttpConstants.HttpHeaders.SessionToken, cached } });
+            using GatewayStoreModel store = new GatewayStoreModel(endpoints, sessions, ConsistencyLevel.Session,
+                DocumentClientEventSource.Instance, null, MockCosmosUtil.CreateCosmosHttpClient(() => new HttpClient(handler)),
+                GlobalPartitionEndpointManagerNoOp.Instance);
+            TestUtils.SetupCachesInGatewayStoreModel(store, endpoints);
+            using DocumentServiceRequest request = DocumentServiceRequest.CreateFromName(OperationType.Read, name + "/docs/item",
+                ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey, null);
+            request.RequestContext.ResolvedCollectionRid = ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString();
+            request.RequestContext.ResolvedPartitionKeyRange = new PartitionKeyRange { Id = "0" };
+            if (callerSupplied)
+            {
+                request.Headers[HttpConstants.HttpHeaders.SessionToken] = supplied;
+            }
+
+            using ActivityScope activity = new ActivityScope(Guid.NewGuid());
+            try
+            {
+                await store.ProcessMessageAsync(request, cancellation.Token);
+                Assert.Fail("The caller's cancellation must propagate.");
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                Assert.AreEqual(1, sends);
+                Assert.AreEqual(!callerSupplied, request.ForceNameCacheRefresh);
+                Assert.AreEqual(callerSupplied ? supplied : null, request.Headers[HttpConstants.HttpHeaders.SessionToken]);
+                Assert.AreEqual(cached, sessions.GetSessionToken(name));
+            }
+        }
+
         [TestMethod]
         [Owner("askagarw")]
         public async Task GatewayStoreModel_AvoidGlobalSessionToken()

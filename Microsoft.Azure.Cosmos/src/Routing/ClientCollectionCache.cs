@@ -114,8 +114,7 @@ namespace Microsoft.Azure.Cosmos.Routing
 
                         if (oldRid != null && oldRid != propertiesAfterRefresh?.ResourceId)
                         {
-                            string resourceFullName = PathsHelper.GetCollectionPath(resourceAddress);
-                            this.sessionContainer.ClearTokenByCollectionFullname(resourceFullName);
+                            this.sessionContainer.ClearTokenByResourceId(oldRid);
                         }
 
                         return propertiesAfterRefresh;
