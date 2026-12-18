@@ -18,6 +18,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
             options.ValidateJsonProcessor(jsonProcessor);
 
+            if (options.UseAuthenticatedTypeMarkers
+                && !string.Equals(options.EncryptionAlgorithm, CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized, StringComparison.Ordinal))
+            {
+                throw new NotSupportedException(
+                    $"{nameof(EncryptionOptions.UseAuthenticatedTypeMarkers)} is only supported with the {CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized} algorithm.");
+            }
+
             if (options.PathsToEncrypt is not HashSet<string> && options.PathsToEncrypt.Distinct().Count() != options.PathsToEncrypt.Count())
             {
                 throw new InvalidOperationException("Duplicate paths in PathsToEncrypt passed via EncryptionOptions.");

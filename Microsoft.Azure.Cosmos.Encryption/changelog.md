@@ -3,6 +3,14 @@ Preview features are treated as a separate branch and will not be included in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### <a name="unreleased"/> Unreleased
+
+#### Added
+- Adds support for client encryption policy format version 3. Containers that use `PolicyFormatVersion = 3` write encrypted values whose integrity check also covers the value type, and reject values whose type information was changed. Containers that use format versions 1 and 2 are unchanged and still do not detect exchanges between scalar types of the same encoded size, such as an integer read back as a floating-point value. Creating a version 3 container requires a `Microsoft.Azure.Cosmos` version whose `ClientEncryptionPolicy` accepts version 3. See [encryption-policy-migration.md](encryption-policy-migration.md).
+
+#### Fixes
+- Improves validation of encrypted values on read: values that are empty, have an unexpected length, or carry an unsupported type are rejected instead of being decrypted. The authentication tag is now compared in constant time.
+
 ### <a name="2.0.5"/> [2.0.5](https://www.nuget.org/packages/Microsoft.Azure.Cosmos.Encryption/2.0.5) - 2025-05-23
 
 #### Added

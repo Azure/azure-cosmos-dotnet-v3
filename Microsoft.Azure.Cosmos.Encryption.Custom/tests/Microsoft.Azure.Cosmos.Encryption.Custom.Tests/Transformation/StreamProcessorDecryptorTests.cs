@@ -593,10 +593,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests.Transformation
         }
 
         [TestMethod]
-        public async Task Decrypt_ForgedCipherText_TypeMarkerNull()
+        public async Task Decrypt_ForgedCipherText_TypeMarkerNull_Throws()
         {
             // Arrange
-            // Covers TypeMarker.Null switch branch by forging a ciphertext with first byte = Null marker.
+            // A Null type marker is never written for encrypted values and must be rejected on read.
             var doc = new { id = "1", SensitiveStr = "abc" };
             string[] paths = new[] { "/SensitiveStr" };
             EncryptionOptions options = CreateOptions(paths); // no compression
@@ -624,16 +624,12 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests.Transformation
             }
             forged.Position = 0;
 
-            // Act
-            // Use custom encryptor that returns empty plaintext for Null marker
+            // Act & Assert
             StreamProcessor sp = new StreamProcessor { Encryptor = new NullMarkerMdeEncryptor() };
             MemoryStream output = new();
-            DecryptionContext ctx = await sp.DecryptStreamAsync(forged, output, mockEncryptor.Object, props, new CosmosDiagnosticsContext(), CancellationToken.None);
-            // Assert
-            output.Position = 0;
-            using JsonDocument outDoc = JsonDocument.Parse(output);
-            Assert.AreEqual(JsonValueKind.Null, outDoc.RootElement.GetProperty("SensitiveStr").ValueKind);
-            Assert.IsTrue(ctx.DecryptionInfoList[0].PathsDecrypted.Contains("/SensitiveStr"));
+            InvalidOperationException ex = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => sp.DecryptStreamAsync(forged, output, mockEncryptor.Object, props, new CosmosDiagnosticsContext(), CancellationToken.None));
+            StringAssert.Contains(ex.Message, "/SensitiveStr");
         }
 
         [TestMethod]
@@ -660,7 +656,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests.Transformation
         }
 
         [TestMethod]
-        public async Task Decrypt_EncryptedPathValueIsNumber_NoDecryptionOccurs()
+        public async Task Decrypt_EncryptedPathValueIsNumber_IsRejected()
         {
             // Arrange
             var doc = new { id = "1", SensitiveStr = "abc" };
@@ -679,19 +675,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests.Transformation
 
             MemoryStream mutated = new(Encoding.UTF8.GetBytes(jsonText));
 
-            // Act
+            // A listed encrypted path holding a non-string value is rejected rather than returned as plaintext.
             MemoryStream output = new();
-            DecryptionContext ctx = await new StreamProcessor().DecryptStreamAsync(mutated, output, mockEncryptor.Object, props, new CosmosDiagnosticsContext(), CancellationToken.None);
-
-            // Assert: value remains number and path is not recorded as decrypted
-            output.Position = 0;
-            using JsonDocument outDoc = JsonDocument.Parse(output);
-            Assert.AreEqual(123, outDoc.RootElement.GetProperty("SensitiveStr").GetInt32());
-            Assert.IsFalse(ctx.DecryptionInfoList[0].PathsDecrypted.Contains("/SensitiveStr"));
+            InvalidOperationException ex = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => new StreamProcessor().DecryptStreamAsync(mutated, output, mockEncryptor.Object, props, new CosmosDiagnosticsContext(), CancellationToken.None));
+            StringAssert.Contains(ex.Message, "/SensitiveStr");
         }
 
         [TestMethod]
-        public async Task Decrypt_ForgedUnknownTypeMarker_WritesRaw_InvalidJson()
+        public async Task Decrypt_ForgedUnknownTypeMarker_Throws()
         {
             // Arrange: create a valid encrypted payload
             var doc = new { id = "1", SensitiveStr = "abc" };
@@ -717,24 +709,12 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests.Transformation
             }
             forged.Position = 0;
 
-            // Act
-            // Use a bypass encryptor to return raw bytes that are not valid JSON, exercising the default branch (WriteRawValue)
+            // Act & Assert
             StreamProcessor sp = new StreamProcessor { Encryptor = new AlwaysPlaintextMdeEncryptor("NOT_JSON") };
             MemoryStream output = new();
-            _ = await sp.DecryptStreamAsync(forged, output, mockEncryptor.Object, props, new CosmosDiagnosticsContext(), CancellationToken.None);
-            output.Position = 0;
-
-            // Assert: output is not valid JSON due to raw invalid token insertion
-            try
-            {
-                using JsonDocument _ = JsonDocument.Parse(output);
-                Assert.Fail("Expected JSON parse to fail due to raw invalid token");
-            }
-            catch (Exception ex)
-            {
-                // System.Text.Json may throw JsonReaderException (derived) or JsonException depending on runtime
-                Assert.IsTrue(ex is JsonException, $"Unexpected exception type: {ex.GetType()}");
-            }
+            InvalidOperationException ex = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => sp.DecryptStreamAsync(forged, output, mockEncryptor.Object, props, new CosmosDiagnosticsContext(), CancellationToken.None));
+            StringAssert.Contains(ex.Message, "/SensitiveStr");
         }
 
         [TestMethod]

@@ -52,9 +52,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Encryptor encryptor,
             EncryptionProperties encryptionProperties,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
-            return await this.JObjectEncryptionProcessor.DecryptObjectAsync(document, encryptor, encryptionProperties, diagnosticsContext, cancellationToken);
+            return await this.JObjectEncryptionProcessor.DecryptObjectAsync(document, encryptor, encryptionProperties, diagnosticsContext, cancellationToken, integrityPolicy);
         }
 
         public async Task<(Stream, DecryptionContext)> DecryptAsync(
@@ -62,7 +63,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
             RequestOptions requestOptions,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             if (input == null)
             {
@@ -73,7 +75,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 
             JsonProcessor jsonProcessor = this.GetRequestedJsonProcessor(requestOptions);
 
-            return await this.DecryptAsync(input, encryptor, jsonProcessor, diagnosticsContext, cancellationToken);
+            return await this.DecryptAsync(input, encryptor, jsonProcessor, diagnosticsContext, cancellationToken, integrityPolicy);
         }
 
         public async Task<(Stream, DecryptionContext)> DecryptAsync(
@@ -81,13 +83,14 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Encryptor encryptor,
             JsonProcessor jsonProcessor,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             using IDisposable selectionScope = diagnosticsContext.CreateScope(CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + jsonProcessor);
 
             IMdeJsonProcessorAdapter adapter = this.GetAdapter(jsonProcessor);
 
-            return await adapter.DecryptAsync(input, encryptor, diagnosticsContext, cancellationToken);
+            return await adapter.DecryptAsync(input, encryptor, diagnosticsContext, cancellationToken, integrityPolicy);
         }
 
         public async Task<DecryptionContext> DecryptAsync(
@@ -96,7 +99,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
             RequestOptions requestOptions,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             if (input == null)
             {
@@ -111,7 +115,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 #endif
 
             IMdeJsonProcessorAdapter adapter = this.GetAdapter(jsonProcessor);
-            return await adapter.DecryptAsync(input, output, encryptor, diagnosticsContext, cancellationToken);
+            return await adapter.DecryptAsync(input, output, encryptor, diagnosticsContext, cancellationToken, integrityPolicy);
         }
 
         public async Task EncryptAsync(
@@ -147,11 +151,12 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Stream input,
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             using IDisposable selectionScope = diagnosticsContext.CreateScope(
                 CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + nameof(JsonProcessor.Stream));
-            await this.StreamProcessor.DecryptJsonArrayStreamInPlaceAsync(input, encryptor, diagnosticsContext, cancellationToken);
+            await this.StreamProcessor.DecryptJsonArrayStreamInPlaceAsync(input, encryptor, diagnosticsContext, cancellationToken, integrityPolicy);
 
             return input;
         }

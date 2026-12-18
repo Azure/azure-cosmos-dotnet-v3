@@ -35,6 +35,15 @@ namespace Microsoft.Azure.Cosmos.Encryption
             return InitializeEncryptionSettingsAsync(encryptionContainer, cancellationToken);
         }
 
+        public static void ThrowIfUnsupportedPolicyFormatVersion(int policyFormatVersion, int maxSupportedPolicyFormatVersion)
+        {
+            if (policyFormatVersion > maxSupportedPolicyFormatVersion)
+            {
+                throw new InvalidOperationException("This version of Microsoft.Azure.Cosmos.Encryption cannot be used with this container." +
+                    " Please upgrade to the latest version of the same. Please refer to https://aka.ms/CosmosClientEncryption for more details.");
+            }
+        }
+
         public EncryptionSettingForProperty GetEncryptionSettingForProperty(string propertyName)
         {
             this.encryptionSettingsDictByPropertyName.TryGetValue(propertyName, out EncryptionSettingForProperty encryptionSettingsForProperty);
@@ -102,11 +111,9 @@ namespace Microsoft.Azure.Cosmos.Encryption
 
             if (clientEncryptionPolicy != null)
             {
-                if (clientEncryptionPolicy.PolicyFormatVersion > Constants.SupportedClientEncryptionPolicyFormatVersion)
-                {
-                    throw new InvalidOperationException("This version of Microsoft.Azure.Cosmos.Encryption cannot be used with this container." +
-                        " Please upgrade to the latest version of the same. Please refer to https://aka.ms/CosmosClientEncryption for more details.");
-                }
+                ThrowIfUnsupportedPolicyFormatVersion(clientEncryptionPolicy.PolicyFormatVersion, Constants.SupportedClientEncryptionPolicyFormatVersion);
+
+                bool authenticateType = clientEncryptionPolicy.PolicyFormatVersion >= Constants.AuthenticatedTypeClientEncryptionPolicyFormatVersion;
 
                 // for each of the unique keys in the policy Add it in /Update the cache.
                 foreach (string clientEncryptionKeyId in clientEncryptionPolicy.IncludedPaths.Select(x => x.ClientEncryptionKeyId).Distinct())
@@ -129,7 +136,8 @@ namespace Microsoft.Azure.Cosmos.Encryption
                         propertyToEncrypt.ClientEncryptionKeyId,
                         encryptionType,
                         encryptionContainer,
-                        databaseRidValue);
+                        databaseRidValue,
+                        authenticateType);
 
                     string propertyName = propertyToEncrypt.Path.Substring(1);
 

@@ -36,14 +36,14 @@ internal sealed class NewtonsoftAdapter : IMdeJsonProcessorAdapter
         throw new NotSupportedException("This overload is only supported for Stream JsonProcessor");
     }
 
-    public async Task<(Stream, DecryptionContext)> DecryptAsync(Stream input, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken)
+    public async Task<(Stream, DecryptionContext)> DecryptAsync(Stream input, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken, EncryptionIntegrityPolicy integrityPolicy = null)
     {
-        (MdePropertyStatus status, JObject itemJObj, EncryptionProperties encryptionProperties) = this.InspectForMde(input);
+        (MdePropertyStatus status, JObject itemJObj, EncryptionProperties encryptionProperties) = this.InspectForMde(input, EncryptionIntegrityPolicy.OrDefault(integrityPolicy));
         switch (status)
         {
             case MdePropertyStatus.Mde:
                 {
-                    DecryptionContext context = await this.jObjectProcessor.DecryptObjectAsync(itemJObj, encryptor, encryptionProperties, diagnosticsContext, cancellationToken);
+                    DecryptionContext context = await this.jObjectProcessor.DecryptObjectAsync(itemJObj, encryptor, encryptionProperties, diagnosticsContext, cancellationToken, integrityPolicy);
                     await input.DisposeCompatAsync();
 
                     MemoryStream direct = new (capacity: 1024);
@@ -59,14 +59,14 @@ internal sealed class NewtonsoftAdapter : IMdeJsonProcessorAdapter
         }
     }
 
-    public async Task<DecryptionContext> DecryptAsync(Stream input, Stream output, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken)
+    public async Task<DecryptionContext> DecryptAsync(Stream input, Stream output, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken, EncryptionIntegrityPolicy integrityPolicy = null)
     {
-        (MdePropertyStatus status, JObject itemJObj, EncryptionProperties encryptionProperties) = this.InspectForMde(input);
+        (MdePropertyStatus status, JObject itemJObj, EncryptionProperties encryptionProperties) = this.InspectForMde(input, EncryptionIntegrityPolicy.OrDefault(integrityPolicy));
         switch (status)
         {
             case MdePropertyStatus.Mde:
                 {
-                    DecryptionContext context = await this.jObjectProcessor.DecryptObjectAsync(itemJObj, encryptor, encryptionProperties, diagnosticsContext, cancellationToken);
+                    DecryptionContext context = await this.jObjectProcessor.DecryptObjectAsync(itemJObj, encryptor, encryptionProperties, diagnosticsContext, cancellationToken, integrityPolicy);
                     EncryptionProcessor.BaseSerializer.WriteToStream(itemJObj, output);
                     output.Position = 0; // Reset position for caller to read from beginning
                     await input.DisposeCompatAsync();
@@ -86,13 +86,14 @@ internal sealed class NewtonsoftAdapter : IMdeJsonProcessorAdapter
         }
     }
 
-    private (MdePropertyStatus status, JObject itemJObj, EncryptionProperties encryptionProperties) InspectForMde(Stream input)
+    private (MdePropertyStatus status, JObject itemJObj, EncryptionProperties encryptionProperties) InspectForMde(Stream input, EncryptionIntegrityPolicy integrityPolicy)
     {
         input.Position = 0;
         JObject itemJObj = this.ReadJObject(input);
         JObject encryptionProperties = this.RetrieveEncryptionProperties(itemJObj);
         if (encryptionProperties == null)
         {
+            integrityPolicy.ValidateRequiredPaths(itemJObj, encryptedPaths: null);
             input.Position = 0;
             return (MdePropertyStatus.None, null, null);
         }
@@ -101,6 +102,7 @@ internal sealed class NewtonsoftAdapter : IMdeJsonProcessorAdapter
 #pragma warning disable CS0618
         if (parsed.EncryptionAlgorithm != CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized)
         {
+            integrityPolicy.ValidateAlgorithm(parsed.EncryptionAlgorithm);
             input.Position = 0;
             return (MdePropertyStatus.LegacyOther, null, null);
         }

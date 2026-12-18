@@ -13,12 +13,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         private readonly FeedIterator feedIterator;
         private readonly Encryptor encryptor;
         private readonly JsonProcessor jsonProcessor;
+        private readonly EncryptionIntegrityPolicy integrityPolicy;
 
         public EncryptionFeedIterator(
             FeedIterator feedIterator,
             Encryptor encryptor,
-            JsonProcessor jsonProcessor)
+            JsonProcessor jsonProcessor,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
+            this.integrityPolicy = integrityPolicy;
             this.feedIterator = feedIterator ?? throw new System.ArgumentNullException(nameof(feedIterator));
             this.encryptor = encryptor ?? throw new System.ArgumentNullException(nameof(encryptor));
             this.jsonProcessor = jsonProcessor;
@@ -27,8 +30,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         public EncryptionFeedIterator(
             FeedIterator feedIterator,
             Encryptor encryptor,
-            RequestOptions requestOptions)
-            : this(feedIterator, encryptor, requestOptions?.GetJsonProcessor() ?? JsonProcessor.Newtonsoft)
+            RequestOptions requestOptions,
+            EncryptionIntegrityPolicy integrityPolicy = null)
+            : this(feedIterator, encryptor, requestOptions?.GetJsonProcessor() ?? JsonProcessor.Newtonsoft, integrityPolicy)
         {
         }
 
@@ -47,7 +51,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                         responseMessage.Content,
                         this.encryptor,
                         this.jsonProcessor,
-                        cancellationToken);
+                        cancellationToken,
+                        this.integrityPolicy);
 
                     return new DecryptedResponseMessage(responseMessage, decryptedContent);
                 }
