@@ -165,13 +165,9 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             MaterializedViewDefinition definition = candidate.MaterializedViewDefinition;
             if (!TryGetPartitionKeyPath(source.PartitionKey, out PropertyPath sourcePartitionKeyPath, out _)
                 || !TryGetPartitionKeyPath(candidate.PartitionKey, out _, out string candidatePartitionKeyProperty)
-                || !IsScalarPathIndexed(candidate.IndexingPolicy, candidate.PartitionKey.Paths[0])
                 || !TryGetIncludedProperties(definition.Definition, out IReadOnlyDictionary<string, PropertyPath> includedProperties)
                 || includedProperties.Count != 2
-                || !HasRequiredProjections(
-                    includedProperties,
-                    sourcePartitionKeyPath,
-                    candidatePartitionKeyProperty))
+                || !HasRequiredProjections(includedProperties, sourcePartitionKeyPath, candidatePartitionKeyProperty))
             {
                 return false;
             }
@@ -210,82 +206,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             return sourcePartitionKeyProjection != null
                 && !string.Equals(sourcePartitionKeyProjection, candidatePartitionKeyProperty, StringComparison.Ordinal)
                 && includedProperties.ContainsKey(candidatePartitionKeyProperty);
-        }
-
-        // V1 lookup routing requires automatic, consistent scalar indexing for the candidate partition key.
-        private static bool IsScalarPathIndexed(
-            IndexingPolicy indexingPolicy,
-            string partitionKeyPath)
-        {
-            if (!indexingPolicy.Automatic
-                || indexingPolicy.IndexingMode != IndexingMode.Consistent
-                || !TryGetPathParts(partitionKeyPath, out IReadOnlyList<string> partitionKeyPathParts))
-            {
-                return false;
-            }
-
-            List<string> scalarPathParts = new List<string>(partitionKeyPathParts)
-            {
-                "?",
-            };
-
-            int includedSpecificity = -1;
-            foreach (IncludedPath includedPath in indexingPolicy.IncludedPaths)
-            {
-                if (TryGetPathParts(includedPath.Path, out IReadOnlyList<string> indexPathParts)
-                    && TryGetMatchingPathSpecificity(indexPathParts, scalarPathParts, out int specificity))
-                {
-                    includedSpecificity = Math.Max(includedSpecificity, specificity);
-                }
-            }
-
-            int excludedSpecificity = -1;
-            foreach (ExcludedPath excludedPath in indexingPolicy.ExcludedPaths)
-            {
-                if (TryGetPathParts(excludedPath.Path, out IReadOnlyList<string> indexPathParts)
-                    && TryGetMatchingPathSpecificity(indexPathParts, scalarPathParts, out int specificity))
-                {
-                    excludedSpecificity = Math.Max(excludedSpecificity, specificity);
-                }
-            }
-
-            return includedSpecificity >= 0 && includedSpecificity > excludedSpecificity;
-        }
-
-        // V1 follows index path specificity, with an exclusion winning when include and exclude are equally specific.
-        private static bool TryGetMatchingPathSpecificity(
-            IReadOnlyList<string> indexPathParts,
-            IReadOnlyList<string> scalarPathParts,
-            out int specificity)
-        {
-            specificity = 0;
-            for (int index = 0; index < indexPathParts.Count; index++)
-            {
-                string indexPathPart = indexPathParts[index];
-                bool isLastIndexPart = index == indexPathParts.Count - 1;
-                if (string.Equals(indexPathPart, "*", StringComparison.Ordinal))
-                {
-                    return isLastIndexPart;
-                }
-
-                if (string.Equals(indexPathPart, "?", StringComparison.Ordinal))
-                {
-                    specificity++;
-                    return isLastIndexPart
-                        && index == scalarPathParts.Count - 1
-                        && string.Equals(scalarPathParts[index], "?", StringComparison.Ordinal);
-                }
-
-                if (index >= scalarPathParts.Count
-                    || !string.Equals(indexPathPart, scalarPathParts[index], StringComparison.Ordinal))
-                {
-                    return false;
-                }
-
-                specificity++;
-            }
-
-            return indexPathParts.Count == scalarPathParts.Count;
         }
 
         // V1 supports a single Hash partition key path.

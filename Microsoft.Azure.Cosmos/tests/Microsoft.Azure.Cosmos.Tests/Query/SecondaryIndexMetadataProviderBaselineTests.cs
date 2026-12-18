@@ -299,71 +299,12 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         }
 
         [TestMethod]
-        public async Task ProviderAcceptsMoreSpecificIncludedIndexPath()
-        {
-            ContainerProperties source = CreateSource();
-            ContainerProperties candidate = CreateMaterializedView(
-                EligibleRid,
-                "SELECT c.tenantId, c.region FROM c",
-                "/region");
-            candidate.IndexingPolicy.IncludedPaths.Clear();
-            candidate.IndexingPolicy.IncludedPaths.Add(new IncludedPath { Path = "/region/?" });
-            candidate.IndexingPolicy.ExcludedPaths.Add(new ExcludedPath { Path = "/region/*" });
-
-            using ProviderTestContext context = new ProviderTestContext(
-                new Dictionary<string, ContainerProperties> { [EligibleRid] = candidate });
-            source.MaterializedViews = new List<MaterializedViewProperties>
-            {
-                new MaterializedViewProperties { ResourceId = EligibleRid },
-            };
-
-            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(
-                source,
-                NoOpTrace.Singleton,
-                CancellationToken.None);
-
-            Assert.AreEqual(1, metadata.Count());
-        }
-
-        [TestMethod]
-        public async Task ProviderRejectsIneligibleCandidateSettings()
+        public async Task ProviderRejectsHierarchicalPartitionKeys()
         {
             (string Description, Action<ContainerProperties> MutateSource, Action<ContainerProperties> MutateCandidate)[] cases =
             {
                 ("Hierarchical source partition key", MakeHierarchical, null),
                 ("Hierarchical candidate partition key", null, MakeHierarchical),
-                ("Manual indexing", null, candidate => candidate.IndexingPolicy.Automatic = false),
-                ("Lazy indexing", null, candidate => candidate.IndexingPolicy.IndexingMode = IndexingMode.Lazy),
-                ("Candidate path excluded", null, candidate => candidate.IndexingPolicy.ExcludedPaths.Add(new ExcludedPath { Path = "/region/?" })),
-                ("Ambiguous include and exclude", null, candidate =>
-                {
-                    candidate.IndexingPolicy.IncludedPaths.Clear();
-                    candidate.IndexingPolicy.IncludedPaths.Add(new IncludedPath { Path = "/region/?" });
-                    candidate.IndexingPolicy.ExcludedPaths.Add(new ExcludedPath { Path = "/region/?" });
-                }),
-                ("Composite index only", null, candidate =>
-                {
-                    candidate.IndexingPolicy.IncludedPaths.Clear();
-                    candidate.IndexingPolicy.CompositeIndexes.Add(new System.Collections.ObjectModel.Collection<CompositePath>
-                    {
-                        new CompositePath { Path = "/region" },
-                    });
-                }),
-                ("Spatial index only", null, candidate =>
-                {
-                    candidate.IndexingPolicy.IncludedPaths.Clear();
-                    candidate.IndexingPolicy.SpatialIndexes.Add(new SpatialPath { Path = "/region" });
-                }),
-                ("Vector index only", null, candidate =>
-                {
-                    candidate.IndexingPolicy.IncludedPaths.Clear();
-                    candidate.IndexingPolicy.VectorIndexes.Add(new VectorIndexPath { Path = "/region" });
-                }),
-                ("Full-text index only", null, candidate =>
-                {
-                    candidate.IndexingPolicy.IncludedPaths.Clear();
-                    candidate.IndexingPolicy.FullTextIndexes.Add(new FullTextIndexPath { Path = "/region" });
-                }),
             };
 
             foreach ((string description, Action<ContainerProperties> mutateSource, Action<ContainerProperties> mutateCandidate) in cases)
