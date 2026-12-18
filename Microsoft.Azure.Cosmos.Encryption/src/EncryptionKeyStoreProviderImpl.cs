@@ -24,6 +24,8 @@ namespace Microsoft.Azure.Cosmos.Encryption
     internal class EncryptionKeyStoreProviderImpl : EncryptionKeyStoreProvider
     {
         public const string RsaOaepWrapAlgorithm = "RSA-OAEP";
+        public const string RsaOaep256WrapAlgorithm = "RSA-OAEP-256";
+        public const string Aes256WrapAlgorithm = "A256KW";
 
         private readonly IKeyEncryptionKeyResolver keyEncryptionKeyResolver;
 
@@ -40,7 +42,7 @@ namespace Microsoft.Azure.Cosmos.Encryption
         {
             // since we do not expose GetOrCreateDataEncryptionKey we first look up the cache.
             // Cache miss results in call to UnWrapCore which updates the cache after UnwrapKeyAsync is called.
-            return this.GetOrCreateDataEncryptionKey(encryptedKey.ToHexString(), UnWrapKeyCore);
+            return this.GetOrCreateDataEncryptionKey($"{encryptionKeyId}|{algorithm}|{encryptedKey.ToHexString()}", UnWrapKeyCore);
 
             // delegate that is called by GetOrCreateDataEncryptionKey, which unwraps the key and updates the cache in case of cache miss.
             byte[] UnWrapKeyCore()
@@ -74,14 +76,20 @@ namespace Microsoft.Azure.Cosmos.Encryption
             throw new NotSupportedException("The Verify operation is not supported.");
         }
 
-        private static string GetNameForKeyEncryptionKeyAlgorithm(KeyEncryptionKeyAlgorithm algorithm)
+        internal static KeyEncryptionKeyAlgorithm ParseWrapAlgorithm(string algorithm) => algorithm switch
         {
-            if (algorithm == KeyEncryptionKeyAlgorithm.RSA_OAEP)
-            {
-                return EncryptionKeyStoreProviderImpl.RsaOaepWrapAlgorithm;
-            }
+            RsaOaepWrapAlgorithm => KeyEncryptionKeyAlgorithm.RSA_OAEP,
+            RsaOaep256WrapAlgorithm => KeyEncryptionKeyAlgorithm.RSA_OAEP_256,
+            Aes256WrapAlgorithm => KeyEncryptionKeyAlgorithm.AES_256_KW,
+            _ => throw new ArgumentException($"Invalid key wrap algorithm '{algorithm}' passed. Please refer to https://aka.ms/CosmosClientEncryption for more details."),
+        };
 
-            throw new InvalidOperationException(string.Format("Unexpected algorithm {0}", algorithm));
-        }
+        private static string GetNameForKeyEncryptionKeyAlgorithm(KeyEncryptionKeyAlgorithm algorithm) => algorithm switch
+        {
+            KeyEncryptionKeyAlgorithm.RSA_OAEP => RsaOaepWrapAlgorithm,
+            KeyEncryptionKeyAlgorithm.RSA_OAEP_256 => RsaOaep256WrapAlgorithm,
+            KeyEncryptionKeyAlgorithm.AES_256_KW => Aes256WrapAlgorithm,
+            _ => throw new InvalidOperationException($"Unexpected algorithm {algorithm}"),
+        };
     }
 }

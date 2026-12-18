@@ -22,6 +22,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.EmulatorTests
     using Microsoft.Azure.Cosmos;
     using Microsoft.Azure.Cosmos.Encryption;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
+    using Moq;
     using Newtonsoft.Json;
     using Newtonsoft.Json.Linq;
     using EncryptionKeyWrapMetadata = Cosmos.EncryptionKeyWrapMetadata;
@@ -417,6 +418,62 @@ namespace Microsoft.Azure.Cosmos.Encryption.EmulatorTests
                 MdeEncryptionTests.CreateEncryptionKeyWrapMetadata(TestKeyEncryptionKeyResolver.Id, name: cekId, value: updatedMetaData.Value),
                 clientEncryptionKeyProperties.EncryptionKeyWrapMetadata);
 
+        }
+
+        [DataTestMethod]
+        [DataRow("A256KW", "RSA-OAEP-256")]
+        [DataRow("RSA-OAEP-256", "A256KW")]
+        public async Task EncryptionRewrapClientEncryptionKeyAcrossAlgorithms(string sourceAlgorithm, string targetAlgorithm)
+        {
+            string cekId = Guid.NewGuid().ToString();
+            string resolverName = TestKeyEncryptionKeyResolver.Id;
+            EncryptionKeyWrapMetadata sourceMetadata = new EncryptionKeyWrapMetadata(resolverName, "source", metadata1.Value, sourceAlgorithm);
+            EncryptionKeyWrapMetadata targetMetadata = new EncryptionKeyWrapMetadata(resolverName, "target", metadata2.Value, targetAlgorithm);
+            TestKeyEncryptionKeyResolver testResolver = new TestKeyEncryptionKeyResolver();
+            Mock<IKeyEncryptionKeyResolver> resolver = new Mock<IKeyEncryptionKeyResolver>(MockBehavior.Strict);
+            foreach (EncryptionKeyWrapMetadata metadata in new[] { sourceMetadata, targetMetadata })
+            {
+                IKeyEncryptionKey testKey = testResolver.Resolve(metadata.Value);
+                Mock<IKeyEncryptionKey> key = new Mock<IKeyEncryptionKey>(MockBehavior.Strict);
+                key.Setup(k => k.WrapKey(metadata.Algorithm, It.IsAny<ReadOnlyMemory<byte>>(), CancellationToken.None))
+                    .Returns((string algorithm, ReadOnlyMemory<byte> value, CancellationToken token) => testKey.WrapKey(algorithm, value, token));
+                key.Setup(k => k.UnwrapKey(metadata.Algorithm, It.IsAny<ReadOnlyMemory<byte>>(), CancellationToken.None))
+                    .Returns((string algorithm, ReadOnlyMemory<byte> value, CancellationToken token) => testKey.UnwrapKey(algorithm, value, token));
+                resolver.Setup(r => r.Resolve(metadata.Value, CancellationToken.None)).Returns(key.Object);
+            }
+
+            using CosmosClient writer = TestCommon.CreateCosmosClient().WithEncryption(resolver.Object, resolverName);
+            Database writerDatabase = writer.GetDatabase(database.Id);
+            await writerDatabase.CreateClientEncryptionKeyAsync(cekId, DataEncryptionAlgorithm.AeadAes256CbcHmacSha256, sourceMetadata);
+            ClientEncryptionKeyResponse keyResponse = await writerDatabase.GetClientEncryptionKey(cekId).ReadAsync();
+            Assert.AreEqual(sourceMetadata, keyResponse.Resource.EncryptionKeyWrapMetadata);
+
+            ContainerProperties properties = new ContainerProperties(Guid.NewGuid().ToString(), "/PK")
+            {
+                ClientEncryptionPolicy = new ClientEncryptionPolicy(new Collection<ClientEncryptionIncludedPath>
+                {
+                    new ClientEncryptionIncludedPath
+                    {
+                        Path = "/Sensitive_StringFormat",
+                        ClientEncryptionKeyId = cekId,
+                        EncryptionType = "Deterministic",
+                        EncryptionAlgorithm = DataEncryptionAlgorithm.AeadAes256CbcHmacSha256,
+                    },
+                }),
+            };
+            Container container = await writerDatabase.CreateContainerAsync(properties, 400);
+            TestDoc doc = TestDoc.Create();
+            PartitionKey partitionKey = new PartitionKey(doc.PK);
+            await container.CreateItemAsync(doc, partitionKey);
+            await writerDatabase.RewrapClientEncryptionKeyAsync(cekId, targetMetadata);
+
+            // A fresh client must use the persisted metadata instead of the original cached key.
+            using CosmosClient reader = TestCommon.CreateCosmosClient().WithEncryption(resolver.Object, resolverName);
+            Database readerDatabase = reader.GetDatabase(database.Id);
+            keyResponse = await readerDatabase.GetClientEncryptionKey(cekId).ReadAsync();
+            Assert.AreEqual(targetMetadata, keyResponse.Resource.EncryptionKeyWrapMetadata);
+            ItemResponse<TestDoc> response = await readerDatabase.GetContainer(container.Id).ReadItemAsync<TestDoc>(doc.Id, partitionKey);
+            Assert.AreEqual(doc.Sensitive_StringFormat, response.Resource.Sensitive_StringFormat);
         }
 
         [TestMethod]
