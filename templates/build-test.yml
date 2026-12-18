@@ -401,6 +401,8 @@ jobs:
       version: '11.x'
       
   - template:  emulator-setup.yml
+    parameters:
+      PartitionCount: 25
 
   - task: DotNetCoreCLI@2
     displayName: Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
