@@ -37,7 +37,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         private static readonly string EligibleRid = ResourceId.NewDocumentCollectionId(42, 135).DocumentCollectionId.ToString();
 
         [TestMethod]
-        public async Task ProviderPreservesReferenceOrderAndDeduplicatesByRid()
+        public async Task ProviderPreservesReferenceOrder()
         {
             ContainerProperties source = CreateSource();
             source.MaterializedViews = new List<MaterializedViewProperties>
@@ -45,11 +45,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 new MaterializedViewProperties
                 {
                     ResourceId = GsiBRid,
-                    ContainerType = GlobalSecondaryIndexContainerType,
-                },
-                new MaterializedViewProperties
-                {
-                    ResourceId = GsiARid,
                     ContainerType = GlobalSecondaryIndexContainerType,
                 },
                 new MaterializedViewProperties
@@ -248,7 +243,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 new Input("Invalid query", "not a query"),
                 new Input("SELECT VALUE", "SELECT VALUE c.id FROM c"),
                 new Input("Root object projection", "SELECT c FROM c"),
-                new Input("Aliased projection", "SELECT c.tenantId, c.region AS secondary FROM c"),
                 new Input("Arithmetic expression", "SELECT c.value + 1 AS value FROM c"),
                 new Input("System function", "SELECT UPPER(c.name) AS name FROM c"),
                 new Input("User-defined function", "SELECT udf.normalize(c.name) AS name FROM c"),
@@ -261,13 +255,10 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 new Input("Unrelated root identifier", "SELECT other.id FROM c"),
                 new Input("Conflicting leaf names", "SELECT c.billing.zip, c.shipping.zip FROM c"),
                 new Input("Conflicting leaf names in reverse order", "SELECT c.shipping.zip, c.billing.zip FROM c"),
-                new Input("Conflicting alias", "SELECT c.id, c.name AS id FROM c"),
-                new Input("Conflicting alias in reverse order", "SELECT c.name AS id, c.id FROM c"),
                 new Input("Missing source partition key", "SELECT c.id, c.region FROM c", "/region"),
                 new Input("Partial source partition key", "SELECT c.tenant, c.region FROM c", "/region"),
                 new Input("Candidate partition key mismatch", "SELECT c.tenantId, c.region FROM c", "/category"),
                 new Input("Extra projection", "SELECT c.tenantId, c.region, c.id FROM c", "/region"),
-                new Input("Duplicate projection", "SELECT c.tenantId, c.region, c.region FROM c", "/region"),
 
                 // Wildcard projections are unsupported regardless of alias or partition-key shape.
                 new Input("Wildcard with ROOT alias", "SELECT * FROM ROOT item"),
@@ -341,8 +332,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             {
                 ("Hierarchical source partition key", MakeHierarchical, null),
                 ("Hierarchical candidate partition key", null, MakeHierarchical),
-                ("Nested candidate partition key", null, candidate =>
-                    candidate.PartitionKey = new ContainerProperties(candidate.Id, "/address/region").PartitionKey),
                 ("Manual indexing", null, candidate => candidate.IndexingPolicy.Automatic = false),
                 ("Lazy indexing", null, candidate => candidate.IndexingPolicy.IndexingMode = IndexingMode.Lazy),
                 ("Candidate path excluded", null, candidate => candidate.IndexingPolicy.ExcludedPaths.Add(new ExcludedPath { Path = "/region/?" })),

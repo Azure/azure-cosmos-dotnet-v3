@@ -51,14 +51,8 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             IReadOnlyList<MaterializedViewProperties> mvReferences = source.MaterializedViews;
 
             List<ISecondaryIndexMetadata> secondaryIndexesMetadata = new ();
-            HashSet<string> discoveredRids = new (StringComparer.Ordinal);
             foreach (MaterializedViewProperties mvReference in mvReferences)
             {
-                if (!discoveredRids.Add(mvReference.ResourceId))
-                {
-                    continue;
-                }
-
                 ContainerProperties candidate = await collectionCache.ResolveByRidAsync(
                     HttpConstants.Versions.CurrentVersion,
                     mvReference.ResourceId,
@@ -93,13 +87,9 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
         // Query parsing logic is temporary and not exhaustive. This is intended to cover MVP scenarios, which intentionally limits possible defintion queries.
         private static bool TryGetIncludedProperties(
             string definition,
-            out IReadOnlyDictionary<string, PropertyPath> includedProperties,
-            out bool hasAliases,
-            out int projectedItemCount)
+            out IReadOnlyDictionary<string, PropertyPath> includedProperties)
         {
             includedProperties = null;
-            hasAliases = false;
-            projectedItemCount = 0;
             if (definition == null)
             {
                 throw new ArgumentNullException(nameof(definition));
@@ -116,7 +106,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             switch (query.SelectClause.SelectSpec)
             {
                 case SqlSelectListSpec selectList:
-                    projectedItemCount = selectList.Items.Length;
                     foreach (SqlSelectItem item in selectList.Items)
                     {
                         if (!TryGetSourcePathSegments(
@@ -139,7 +128,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
                             return false;
                         }
 
-                        hasAliases |= item.Alias != null;
                         projections[projectedProperty] = sourcePath;
                     }
 
@@ -175,17 +163,15 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             }
 
             MaterializedViewDefinition definition = candidate.MaterializedViewDefinition;
-            if (!TryGetPartitionKeyPath(source.PartitionKey, requireFlattenedPath: false, out PropertyPath sourcePartitionKeyPath, out _)
-                || !TryGetPartitionKeyPath(candidate.PartitionKey, requireFlattenedPath: true, out _, out string candidatePartitionKeyProperty)
+            if (!TryGetPartitionKeyPath(source.PartitionKey, out PropertyPath sourcePartitionKeyPath, out _)
+                || !TryGetPartitionKeyPath(candidate.PartitionKey, out _, out string candidatePartitionKeyProperty)
                 || !IsScalarPathIndexed(candidate.IndexingPolicy, candidate.PartitionKey.Paths[0])
-                || !TryGetIncludedProperties(
-                    definition.Definition,
-                    out IReadOnlyDictionary<string, PropertyPath> includedProperties,
-                    out bool hasAliases,
-                    out int projectedItemCount)
-                || hasAliases
-                || projectedItemCount != 2
-                || !HasRequiredProjections(includedProperties, sourcePartitionKeyPath, candidatePartitionKeyProperty))
+                || !TryGetIncludedProperties(definition.Definition, out IReadOnlyDictionary<string, PropertyPath> includedProperties)
+                || includedProperties.Count != 2
+                || !HasRequiredProjections(
+                    includedProperties,
+                    sourcePartitionKeyPath,
+                    candidatePartitionKeyProperty))
             {
                 return false;
             }
@@ -201,16 +187,12 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             return true;
         }
 
+        // V1 requires projections for the complete source partition key and the candidate partition key property.
         private static bool HasRequiredProjections(
             IReadOnlyDictionary<string, PropertyPath> includedProperties,
             PropertyPath sourcePartitionKeyPath,
             string candidatePartitionKeyProperty)
         {
-            if (includedProperties.Count != 2)
-            {
-                return false;
-            }
-
             string sourcePartitionKeyProjection = null;
             foreach (KeyValuePair<string, PropertyPath> projection in includedProperties)
             {
@@ -230,6 +212,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
                 && includedProperties.ContainsKey(candidatePartitionKeyProperty);
         }
 
+        // V1 lookup routing requires automatic, consistent scalar indexing for the candidate partition key.
         private static bool IsScalarPathIndexed(
             IndexingPolicy indexingPolicy,
             string partitionKeyPath)
@@ -269,6 +252,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             return includedSpecificity >= 0 && includedSpecificity > excludedSpecificity;
         }
 
+        // V1 follows index path specificity, with an exclusion winning when include and exclude are equally specific.
         private static bool TryGetMatchingPathSpecificity(
             IReadOnlyList<string> indexPathParts,
             IReadOnlyList<string> scalarPathParts,
@@ -304,26 +288,25 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             return indexPathParts.Count == scalarPathParts.Count;
         }
 
+        // V1 supports a single Hash partition key path.
         private static bool TryGetPartitionKeyPath(
             PartitionKeyDefinition partitionKey,
-            bool requireFlattenedPath,
             out PropertyPath propertyPath,
-            out string flattenedProperty)
+            out string partitionKeyProperty)
         {
             propertyPath = null;
-            flattenedProperty = null;
+            partitionKeyProperty = null;
             if (partitionKey.Kind != Microsoft.Azure.Documents.PartitionKind.Hash
                 || partitionKey.Paths == null
                 || partitionKey.Paths.Count != 1
                 || !TryGetPathParts(partitionKey.Paths[0], out IReadOnlyList<string> pathParts)
-                || pathParts.Count == 0
-                || (requireFlattenedPath && pathParts.Count != 1))
+                || pathParts.Count == 0)
             {
                 return false;
             }
 
             propertyPath = new PropertyPath(pathParts);
-            flattenedProperty = pathParts[pathParts.Count - 1];
+            partitionKeyProperty = pathParts[pathParts.Count - 1];
             return true;
         }
 

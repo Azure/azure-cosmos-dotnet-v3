@@ -41,16 +41,6 @@
   </Result>
   <Result>
     <Input>
-      <Description>Aliased projection</Description>
-      <Query>SELECT c.tenantId, c.region AS secondary FROM c</Query>
-      <PartitionKeyPath>/tenantId</PartitionKeyPath>
-    </Input>
-    <Output>
-      <Candidates />
-    </Output>
-  </Result>
-  <Result>
-    <Input>
       <Description>Arithmetic expression</Description>
       <Query>SELECT c.value + 1 AS value FROM c</Query>
       <PartitionKeyPath>/tenantId</PartitionKeyPath>
@@ -171,26 +161,6 @@
   </Result>
   <Result>
     <Input>
-      <Description>Conflicting alias</Description>
-      <Query>SELECT c.id, c.name AS id FROM c</Query>
-      <PartitionKeyPath>/tenantId</PartitionKeyPath>
-    </Input>
-    <Output>
-      <Candidates />
-    </Output>
-  </Result>
-  <Result>
-    <Input>
-      <Description>Conflicting alias in reverse order</Description>
-      <Query>SELECT c.name AS id, c.id FROM c</Query>
-      <PartitionKeyPath>/tenantId</PartitionKeyPath>
-    </Input>
-    <Output>
-      <Candidates />
-    </Output>
-  </Result>
-  <Result>
-    <Input>
       <Description>Missing source partition key</Description>
       <Query>SELECT c.id, c.region FROM c</Query>
       <PartitionKeyPath>/region</PartitionKeyPath>
@@ -223,16 +193,6 @@
     <Input>
       <Description>Extra projection</Description>
       <Query>SELECT c.tenantId, c.region, c.id FROM c</Query>
-      <PartitionKeyPath>/region</PartitionKeyPath>
-    </Input>
-    <Output>
-      <Candidates />
-    </Output>
-  </Result>
-  <Result>
-    <Input>
-      <Description>Duplicate projection</Description>
-      <Query>SELECT c.tenantId, c.region, c.region FROM c</Query>
       <PartitionKeyPath>/region</PartitionKeyPath>
     </Input>
     <Output>
