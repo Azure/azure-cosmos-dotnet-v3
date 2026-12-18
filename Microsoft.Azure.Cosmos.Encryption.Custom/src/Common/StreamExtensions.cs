@@ -14,7 +14,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
     {
         /// <summary>
         /// Asynchronously disposes the stream in a version-compatible way.
-        /// Uses DisposeAsync on .NET 8.0+ and falls back to synchronous Dispose on earlier versions.
+        /// Uses DisposeAsync in the .NET 10 and .NET 11 builds and synchronous Dispose in the .NET Standard build.
         /// </summary>
         /// <param name="stream">The stream to dispose.</param>
         /// <returns>A ValueTask representing the asynchronous dispose operation.</returns>

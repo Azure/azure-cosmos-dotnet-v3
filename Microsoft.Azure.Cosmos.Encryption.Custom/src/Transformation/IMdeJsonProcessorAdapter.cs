@@ -17,7 +17,7 @@ using System.Threading.Tasks;
 /// <remarks>
 /// Implementations:
 /// - NewtonsoftAdapter: Uses Newtonsoft.Json with JObject for in-memory processing
-/// - SystemTextJsonStreamAdapter: Uses System.Text.Json Utf8JsonReader/Writer for streaming (NET8+)
+/// - SystemTextJsonStreamAdapter: Uses System.Text.Json Utf8JsonReader/Writer for streaming (.NET 10 and .NET 11 builds)
 ///
 /// The adapter pattern allows runtime selection of JSON processors via EncryptionOptions.JsonProcessor
 /// or RequestOptions property bag overrides, with lazy instantiation and caching in MdeEncryptionProcessor.
