@@ -2871,7 +2871,8 @@ cancellationToken) =>
                     NonSensitive = Guid.NewGuid().ToString(),
                     Sensitive_StringFormat = Guid.NewGuid().ToString(),
                     Sensitive_DateFormat = new DateTime(1987, 12, 25),
-                    Sensitive_DecimalFormat = 472.3108m,
+                    // Use binary-exact decimals because JObject represents these numbers as doubles.
+                    Sensitive_DecimalFormat = 472.3125m,
                     Sensitive_IntFormat = 1965,
                     Sensitive_BoolFormat = true,
                     Sensitive_FloatFormat = 8923.124f,
@@ -2879,7 +2880,7 @@ cancellationToken) =>
                     {
                         new() {
                             Sensitive_ArrayIntFormat = 1999,
-                            Sensitive_ArrayDecimalFormat = 472.3199m
+                            Sensitive_ArrayDecimalFormat = 472.328125m
                         }
                     },
                     Sensitive_NestedObjectFormatL1 = new Sensitive_NestedObjectL1()
