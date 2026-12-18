@@ -471,6 +471,9 @@ namespace Microsoft.Azure.Documents
         private static bool IsGoneWithLeaseNotFound(TResponse response, Exception exception)
         {
             return exception is LeaseNotFoundException
+                || (exception is DocumentClientException documentClientException &&
+                                    documentClientException.StatusCode == HttpStatusCode.Gone &&
+                                    documentClientException.GetSubStatus() == SubStatusCodes.LeaseNotFound)            
                 || (response?.StatusCode == HttpStatusCode.Gone &&
                    (response?.SubStatusCode == SubStatusCodes.LeaseNotFound));
         }

@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Bugs Fixed
 
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
+- [6326](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6326) Direct mode: Reads and read barriers stop retrying locally when the primary or enough secondary replicas return HTTP 410 with substatus 1022 (`LeaseNotFound`). This reduces redundant Gateway address lookups and lets the SDK retry sooner in another eligible region or return HTTP 503 with substatus 1022.
 
 #### Other Changes
 

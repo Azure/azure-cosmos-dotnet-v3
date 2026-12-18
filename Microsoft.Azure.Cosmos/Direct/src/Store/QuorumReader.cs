@@ -818,7 +818,8 @@ namespace Microsoft.Azure.Documents
                     useSessionToken: false,
                     readMode: readMode,
                     checkMinLSN: false,
-                    forceReadAll: !hasConvergedOnLSN)); // for GCLSN a single replica is sufficient - and requests should be issued sequentially
+                    forceReadAll: !hasConvergedOnLSN,
+                    leaseNotFoundThreshold: readQuorum));
                 barrierRequestStopWatch.Stop();
                 IList<ReferenceCountedDisposable<StoreResult>> responses = disposableResponses.Value;
                 // Check if all replicas returned 429

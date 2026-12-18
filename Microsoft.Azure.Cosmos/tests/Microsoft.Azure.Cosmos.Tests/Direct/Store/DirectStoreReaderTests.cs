@@ -129,6 +129,246 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task QuorumRead_PrimaryFallbackLeaseNotFound_DoesNotRefreshAndRetryAsync(bool strong)
+        {
+            AddressInformation[] addresses = CreateAddressInformation(4);
+            Mock<TransportClient> transport = new Mock<TransportClient>();
+            transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), It.IsAny<DocumentServiceRequest>()))
+                .ThrowsAsync(new GoneException());
+            transport.Setup(t => t.InvokeResourceOperationAsync(
+                It.Is<TransportAddressUri>(a => a.Uri == new Uri(addresses[0].PhysicalUri)), It.IsAny<DocumentServiceRequest>()))
+                .ThrowsAsync(new LeaseNotFoundException());
+            Mock<IServiceConfigurationReader> config = new Mock<IServiceConfigurationReader>();
+            config.SetupGet(c => c.DefaultConsistencyLevel).Returns(strong ? ConsistencyLevel.Strong : ConsistencyLevel.BoundedStaleness);
+            config.SetupGet(c => c.UserReplicationPolicy).Returns(new ReplicationPolicy { MaxReplicaSetSize = 4 });
+            ConsistencyReader reader = new ConsistencyReader(
+                new AddressSelector(this.GetMockAddressCache(addresses).Object, Protocol.Tcp),
+                new NullSessionContainer(), transport.Object, config.Object, null, enableReplicaValidation: false);
+            DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Read);
+
+            GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => reader.ReadAsync(
+                request, new TimeoutHelper(TimeSpan.FromSeconds(10)), isInRetry: false, forceRefresh: false));
+
+            Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+            transport.Verify(t => t.InvokeResourceOperationAsync(
+                It.Is<TransportAddressUri>(a => a.Uri == new Uri(addresses[0].PhysicalUri)), request), Times.Once);
+            Assert.IsFalse(request.RequestContext.ForceRefreshAddressCache);
+        }
+
+        [TestMethod]
+        [DataRow(nameof(ConsistencyLevel.Strong), 4, 2)]
+        [DataRow(nameof(ConsistencyLevel.BoundedStaleness), 4, 2)]
+        [DataRow(nameof(ConsistencyLevel.Strong), 5, 3)]
+        [DataRow(nameof(ConsistencyLevel.BoundedStaleness), 5, 3)]
+        [DataRow(nameof(ConsistencyLevel.Session), 4, 2)]
+        [DataRow(nameof(ConsistencyLevel.ConsistentPrefix), 4, 2)]
+        [DataRow(nameof(ConsistencyLevel.Eventual), 4, 2)]
+        public async Task Read_LeaseNotFound_StopsAtSecondaryThresholdAsync(string consistency, int replicaCount, int threshold)
+        {
+            // Only expose secondaries so random replica selection cannot trigger the primary shortcut.
+            AddressInformation[] secondaries = CreateAddressInformation(replicaCount).Skip(1).ToArray();
+            Mock<IAddressResolver> resolver = this.GetMockAddressCache(secondaries);
+            Mock<TransportClient> transport = new Mock<TransportClient>();
+            transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), It.IsAny<DocumentServiceRequest>()))
+                .ThrowsAsync(new LeaseNotFoundException());
+            Mock<IServiceConfigurationReader> config = new Mock<IServiceConfigurationReader>();
+            config.SetupGet(c => c.DefaultConsistencyLevel).Returns(Enum.Parse<ConsistencyLevel>(consistency));
+            config.SetupGet(c => c.UserReplicationPolicy).Returns(new ReplicationPolicy { MaxReplicaSetSize = replicaCount });
+            ConsistencyReader reader = new ConsistencyReader(
+                new AddressSelector(resolver.Object, Protocol.Tcp),
+                new NullSessionContainer(), transport.Object, config.Object, null, enableReplicaValidation: false);
+            DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Read);
+
+            GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => reader.ReadAsync(
+                request, new TimeoutHelper(TimeSpan.FromSeconds(10)), isInRetry: false, forceRefresh: false));
+
+            Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+            transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Exactly(threshold));
+            Assert.IsFalse(request.RequestContext.ForceRefreshAddressCache);
+            resolver.Verify(r => r.ResolveAsync(It.Is<DocumentServiceRequest>(clone => clone != request), true, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task PrimaryLeaseNotFound_DoesNotWaitForBackgroundRefreshAsync(bool primaryOnly)
+        {
+            DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Read);
+            request.RequestContext.PerformLocalRefreshOnGoneException = true;
+            AddressInformation[] addresses = CreateAddressInformation(1);
+            Mock<IAddressResolver> resolver = this.GetMockAddressCache(addresses);
+            TaskCompletionSource<PartitionAddressInformation> refresh = new TaskCompletionSource<PartitionAddressInformation>(TaskCreationOptions.RunContinuationsAsynchronously);
+            resolver.Setup(r => r.ResolveAsync(It.Is<DocumentServiceRequest>(clone => clone != request), true, It.IsAny<CancellationToken>()))
+                .Returns(refresh.Task);
+            Mock<TransportClient> transport = new Mock<TransportClient>();
+            transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
+                .ThrowsAsync(new LeaseNotFoundException());
+            StoreReader reader = new StoreReader(transport.Object, new AddressSelector(resolver.Object, Protocol.Tcp),
+                new AddressEnumerator(), new NullSessionContainer(), enableReplicaValidation: false);
+
+            try
+            {
+                Task read = primaryOnly
+                    ? reader.ReadPrimaryAsync(request, requiresValidLsn: true, useSessionToken: false)
+                    : reader.ReadMultipleReplicaAsync(request, includePrimary: true, replicaCountToRead: 1,
+                        requiresValidLsn: false, useSessionToken: false, readMode: ReadMode.Any);
+                GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => read.WaitAsync(TimeSpan.FromSeconds(5)));
+
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+                Assert.IsFalse(request.RequestContext.ForceRefreshAddressCache);
+                resolver.Verify(r => r.ResolveAsync(It.Is<DocumentServiceRequest>(clone => clone != request), true, It.IsAny<CancellationToken>()), Times.Once);
+                transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Once);
+            }
+            finally
+            {
+                refresh.SetResult(new PartitionAddressInformation(addresses));
+            }
+        }
+
+        [TestMethod]
+        [DataRow(0, 1, nameof(StatusCodes.Gone))] // Write barrier handles the first lease response itself.
+        [DataRow(2, 2, null)] // A read barrier throws after a quorum of lease failures.
+        [DataRow(3, 3, nameof(StatusCodes.Ok))]
+        public async Task Barrier_LeaseNotFound_UsesThresholdRatherThanProbeSizeAsync(int threshold, int calls, string expectedStatus)
+        {
+            DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Head);
+            Mock<TransportClient> transport = new Mock<TransportClient>();
+            transport.SetupSequence(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
+                .ReturnsAsync(CreateLeaseNotFoundResponse())
+                .ThrowsAsync(new LeaseNotFoundException())
+                .ReturnsAsync(new StoreResponse { Status = (int)StatusCodes.Ok });
+            StoreReader reader = new StoreReader(transport.Object,
+                new AddressSelector(this.GetMockAddressCache(CreateAddressInformation(4)).Object, Protocol.Tcp),
+                new AddressEnumerator(), new NullSessionContainer(), enableReplicaValidation: false);
+
+            Task<IList<ReferenceCountedDisposable<StoreResult>>> read = reader.ReadMultipleReplicaAsync(
+                request, includePrimary: false, replicaCountToRead: 1, requiresValidLsn: false,
+                useSessionToken: false, readMode: ReadMode.Strong, leaseNotFoundThreshold: threshold);
+            if (expectedStatus == null)
+            {
+                GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => read);
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+            }
+            else
+            {
+                using ReferenceCountedDisposable<StoreResult> result = (await read).Single();
+                Assert.AreEqual(Enum.Parse<StatusCodes>(expectedStatus), result.Target.StatusCode);
+            }
+
+            transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Exactly(calls));
+        }
+
+        [TestMethod]
+        public async Task Session_LeaseNotFound_CountsOnlyMatchingFailuresAcrossBatchesAsync()
+        {
+            DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Read);
+            Mock<TransportClient> transport = new Mock<TransportClient>();
+            transport.SetupSequence(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
+                .ReturnsAsync(CreateLeaseNotFoundResponse())
+                .ThrowsAsync(new GoneException())
+                .ThrowsAsync(new LeaseNotFoundException())
+                .ReturnsAsync(new StoreResponse { Status = (int)StatusCodes.Ok });
+            StoreReader reader = new StoreReader(transport.Object,
+                new AddressSelector(this.GetMockAddressCache(CreateAddressInformation(5)).Object, Protocol.Tcp),
+                new AddressEnumerator(), new NullSessionContainer(), enableReplicaValidation: false);
+
+            GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => reader.ReadMultipleReplicaAsync(
+                request, includePrimary: false, replicaCountToRead: 1, requiresValidLsn: true,
+                useSessionToken: true, readMode: ReadMode.Any, checkMinLSN: true));
+
+            Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+            transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Exactly(3));
+        }
+
+        private static StoreResponse CreateLeaseNotFoundResponse() => new StoreResponse
+        {
+            Status = (int)StatusCodes.Gone,
+            Headers = new StoreResponseNameValueCollection
+            {
+                { WFConstants.BackendHeaders.SubStatus, ((int)SubStatusCodes.LeaseNotFound).ToString(CultureInfo.InvariantCulture) }
+            }
+        };
+
+        private static DocumentServiceRequest CreateLeaseReadRequest(OperationType operation)
+        {
+            DocumentServiceRequest request = DocumentServiceRequest.Create(operation, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+            request.RequestContext = new DocumentServiceRequestContext
+            {
+                RequestChargeTracker = new RequestChargeTracker(),
+                ClientRequestStatistics = new ClientSideRequestStatistics(),
+                TimeoutHelper = new TimeoutHelper(TimeSpan.FromSeconds(10)),
+                ResolvedPartitionKeyRange = new PartitionKeyRange { Id = "0" }
+            };
+            return request;
+        }
+
+        [TestMethod]
+        [DataRow(nameof(ReadMode.Strong), true, false)]
+        [DataRow(nameof(ReadMode.BoundedStaleness), true, false)]
+        [DataRow(nameof(ReadMode.Strong), false, false)]
+        [DataRow(nameof(ReadMode.BoundedStaleness), false, false)]
+        [DataRow(nameof(ReadMode.Any), true, true)]
+        [DataRow(nameof(ReadMode.Any), false, true)]
+        [DataRow(nameof(ReadMode.Any), true, false)]
+        [DataRow(nameof(ReadMode.Any), false, false)]
+        public async Task ReadMultipleReplica_SingleLeaseNotFound_OnlyStopsForPrimaryAsync(string mode, bool failedPrimary, bool session)
+        {
+            ReadMode readMode = Enum.Parse<ReadMode>(mode);
+            bool quorumRead = readMode != ReadMode.Any;
+            DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Read);
+            request.RequestContext.PerformLocalRefreshOnGoneException = quorumRead;
+
+            // Put the failing replica first, with a spare secondary available to satisfy the read.
+            AddressInformation[] addresses = CreateAddressInformation(3);
+            Mock<IAddressResolver> resolver = this.GetMockAddressCache(addresses);
+            Uri failedUri = new Uri(addresses[failedPrimary ? 0 : 1].PhysicalUri);
+            Mock<IAddressEnumerator> enumerator = new Mock<IAddressEnumerator>();
+            enumerator.Setup(e => e.GetTransportAddresses(It.IsAny<IReadOnlyList<TransportAddressUri>>(),
+                It.IsAny<Lazy<ConcurrentDictionary<TransportAddressUri, bool>>>(), It.IsAny<bool>()))
+                .Returns<IReadOnlyList<TransportAddressUri>, Lazy<ConcurrentDictionary<TransportAddressUri, bool>>, bool>(
+                    (uris, _, _) => uris.OrderByDescending(uri => uri.Uri == failedUri));
+            Mock<TransportClient> transport = new Mock<TransportClient>();
+            transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
+                .ReturnsAsync(() => new StoreResponse { Status = (int)StatusCodes.Ok });
+            transport.Setup(t => t.InvokeResourceOperationAsync(It.Is<TransportAddressUri>(a => a.Uri == failedUri), request))
+                .ThrowsAsync(new LeaseNotFoundException());
+            StoreReader reader = new StoreReader(transport.Object,
+                new AddressSelector(resolver.Object, Protocol.Tcp),
+                enumerator.Object, new NullSessionContainer(), enableReplicaValidation: false);
+
+            int required = quorumRead ? 2 : 1;
+            Task<IList<ReferenceCountedDisposable<StoreResult>>> read = reader.ReadMultipleReplicaAsync(
+                request, includePrimary: true, replicaCountToRead: required, requiresValidLsn: quorumRead || session,
+                useSessionToken: session, readMode: readMode, checkMinLSN: session);
+            if (failedPrimary)
+            {
+                GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => read);
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+                transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Exactly(required));
+            }
+            else
+            {
+                IList<ReferenceCountedDisposable<StoreResult>> results = await read;
+                Assert.AreEqual(required, results.Count);
+                foreach (ReferenceCountedDisposable<StoreResult> result in results)
+                {
+                    using (result)
+                    {
+                        Assert.AreEqual(StatusCodes.Ok, result.Target.StatusCode);
+                    }
+                }
+
+                transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Exactly(required + 1));
+            }
+
+            // Even a single secondary Gone must refresh the cache when another replica satisfies the read.
+            Assert.IsTrue(request.RequestContext.PerformedBackgroundAddressRefresh);
+            resolver.Verify(r => r.ResolveAsync(It.Is<DocumentServiceRequest>(clone => clone != request), true, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        [TestMethod]
         [Owner("askagarw")]
         [DataRow(false, DisplayName = "Store reader capture store result diagnostics test with replica validation disabled.")]
         [DataRow(true, DisplayName = "Store reader capture store result diagnostics test with replica validation enabled.")]
