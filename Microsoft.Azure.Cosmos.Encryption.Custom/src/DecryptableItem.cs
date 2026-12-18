@@ -18,7 +18,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
     /// The following example is for query processing. The feed response is cast to
     /// <see cref="IAsyncDisposable"/> and disposed in a <c>finally</c> block so that any
     /// items the caller skipped or did not enumerate release their pooled buffers (relevant
-    /// when <c>JsonProcessor.Stream</c> is selected on .NET 8+).
+    /// when <c>JsonProcessor.Stream</c> is selected with a .NET 10 or .NET 11 asset).
     /// <code language="c#">
     /// <![CDATA[
     /// public class ToDoActivity{

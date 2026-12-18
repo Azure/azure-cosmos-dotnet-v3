@@ -193,7 +193,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                             stream.Write(data, 0, data.Length);
                             stream.Position = 0;
                             byte[] readBack = new byte[4096];
-                            stream.Read(readBack, 0, readBack.Length);
+                            Assert.AreEqual(readBack.Length, stream.Read(readBack, 0, readBack.Length));
                         }
                     }
                 }

@@ -1193,9 +1193,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             await ValidateQueryResultsMultipleDocumentsAsync(encryptionContainer, testDoc1, testDoc2, query);
 
             // induce failure
-            encryptor.FailDecryption = true;
+            Container failingContainer = itemContainer.WithEncryptor(new TestEncryptor(dekProvider) { FailDecryption = true });
 
-            FeedIterator<DecryptableItem> queryResponseIterator = encryptionContainer.GetItemQueryIterator<DecryptableItem>(query);
+            FeedIterator<DecryptableItem> queryResponseIterator = failingContainer.GetItemQueryIterator<DecryptableItem>(query);
             FeedResponse<DecryptableItem> readDocsLazily = await queryResponseIterator.ReadNextAsync();
             try
             {
@@ -1210,7 +1210,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             }
 
             // validate changeFeed handling
-            FeedIterator<DecryptableItem> changeIterator = encryptionContainer.GetChangeFeedIterator<DecryptableItem>(
+            FeedIterator<DecryptableItem> changeIterator = failingContainer.GetChangeFeedIterator<DecryptableItem>(
                ChangeFeedStartFrom.Beginning(),
                ChangeFeedMode.Incremental);
 
@@ -1243,7 +1243,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 new ContainerProperties(id: "leasesContainer", partitionKeyPath: "/id"));
 
             List<DecryptableItem> changeFeedReturnedDocs = new();
-            ChangeFeedProcessor cfp = encryptionContainer.GetChangeFeedProcessorBuilder(
+            ChangeFeedProcessor cfp = failingContainer.GetChangeFeedProcessorBuilder(
                 "testCFPFailure",
                 (IReadOnlyCollection<DecryptableItem> changes, CancellationToken cancellationToken) =>
                 {
@@ -1271,8 +1271,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                     await item.DisposeAsync();
                 }
             }
-
-            encryptor.FailDecryption = false;
         }
 
         [TestMethod]
@@ -2873,7 +2871,8 @@ cancellationToken) =>
                     NonSensitive = Guid.NewGuid().ToString(),
                     Sensitive_StringFormat = Guid.NewGuid().ToString(),
                     Sensitive_DateFormat = new DateTime(1987, 12, 25),
-                    Sensitive_DecimalFormat = 472.3108m,
+                    // Use binary-exact decimals because JObject represents these numbers as doubles.
+                    Sensitive_DecimalFormat = 472.3125m,
                     Sensitive_IntFormat = 1965,
                     Sensitive_BoolFormat = true,
                     Sensitive_FloatFormat = 8923.124f,
@@ -2881,7 +2880,7 @@ cancellationToken) =>
                     {
                         new() {
                             Sensitive_ArrayIntFormat = 1999,
-                            Sensitive_ArrayDecimalFormat = 472.3199m
+                            Sensitive_ArrayDecimalFormat = 472.328125m
                         }
                     },
                     Sensitive_NestedObjectFormatL1 = new Sensitive_NestedObjectL1()

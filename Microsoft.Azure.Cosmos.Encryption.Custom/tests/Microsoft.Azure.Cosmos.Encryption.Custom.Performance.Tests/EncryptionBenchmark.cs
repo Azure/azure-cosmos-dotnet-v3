@@ -180,7 +180,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Performance.Tests
             using Stream resourceStream = typeof(EncryptionBenchmark).Assembly.GetManifestResourceStream(name)!;
             
             byte[] buffer = new byte[resourceStream!.Length];
-            resourceStream.Read(buffer, 0, buffer.Length);
+            resourceStream.ReadExactly(buffer);
 
             return buffer;
         }
