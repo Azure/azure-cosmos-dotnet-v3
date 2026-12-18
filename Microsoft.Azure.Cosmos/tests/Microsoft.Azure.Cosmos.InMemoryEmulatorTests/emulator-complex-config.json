@@ -21,6 +21,18 @@
           "partitionKey": { "paths": ["/pk"], "kind": "Hash", "version": 2 },
           "partitionCount": 1,
           "throughput": 400
+        },
+        {
+          "id": "other",
+          "partitionKey": { "paths": ["/pk"], "kind": "Hash", "version": 2 },
+          "partitionCount": 1,
+          "throughput": 400
+        },
+        {
+          "id": "leases",
+          "partitionKey": { "paths": ["/id"], "kind": "Hash", "version": 2 },
+          "partitionCount": 1,
+          "throughput": 400
         }
       ]
     }
