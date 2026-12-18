@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Bugs Fixed
 
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
+- [6323](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6323) Diagnostics: Fixes stale region names being paired with Gateway retry endpoints for regional default endpoints in single-write accounts.
 
 #### Other Changes
 
