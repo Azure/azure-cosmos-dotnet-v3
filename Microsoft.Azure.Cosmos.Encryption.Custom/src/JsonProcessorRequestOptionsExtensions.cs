@@ -5,6 +5,8 @@
 namespace Microsoft.Azure.Cosmos.Encryption.Custom
 {
     using System;
+    using System.Collections.Generic;
+    using System.Linq;
     using Microsoft.Azure.Cosmos;
 
     /// <summary>
@@ -54,6 +56,36 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             }
 
             return defaultJsonProcessor;
+        }
+
+        internal static TRequestOptions StripJsonProcessorSelector<TRequestOptions>(this TRequestOptions requestOptions)
+            where TRequestOptions : RequestOptions
+        {
+            IReadOnlyDictionary<string, object> properties = requestOptions?.Properties;
+            if (properties == null || !properties.ContainsKey(JsonProcessorPropertyBagKey))
+            {
+                return requestOptions;
+            }
+
+            Dictionary<string, object> forwardedProperties = properties.ToDictionary(
+                property => property.Key,
+                property => property.Value,
+                properties is Dictionary<string, object> dictionary ? dictionary.Comparer : StringComparer.Ordinal);
+            if (!forwardedProperties.Remove(JsonProcessorPropertyBagKey))
+            {
+                // A read-only property bag can use case-insensitive lookup without exposing its comparer.
+                string selectorKey = properties.Keys.FirstOrDefault(key => string.Equals(key, JsonProcessorPropertyBagKey, StringComparison.OrdinalIgnoreCase));
+                if (selectorKey == null)
+                {
+                    return requestOptions;
+                }
+
+                forwardedProperties.Remove(selectorKey);
+            }
+
+            TRequestOptions forwardedOptions = (TRequestOptions)requestOptions.ShallowCopy();
+            forwardedOptions.Properties = forwardedProperties.Count == 0 ? null : forwardedProperties;
+            return forwardedOptions;
         }
     }
 }
