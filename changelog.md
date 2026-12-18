@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Breaking Changes
 
 #### Bugs Fixed
+- [6173](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6173) Distributed Transactions (preview): Fixes invalid request JSON for Create, Replace, Upsert, and Patch when using binary encoding with `CosmosClientOptions.SerializerOptions`, custom binary serializers, or supplied binary streams, including values such as `short` numbers.
+- [6173](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6173) Distributed Transactions (preview): Fixes a resource leak when serializing Create, Replace, Upsert, and Patch requests with a custom serializer.
 
 - [6307](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6307) Encryption: Fixes encryption-policy matching for PATCH operations on properties with escaped names.
 - [6239](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6239) Query: Gateway query planning no longer makes redundant requests for partition key ranges or container metadata when per-partition automatic failover or the partition-level circuit breaker is enabled. This applies to queries with or without a partition key.
