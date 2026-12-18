@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- [6276](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6276) Diagnostics: `GetFailedRequestCount()` now includes failed Gateway HTTP attempts and recorded HTTP transport exceptions instead of reporting zero. Response counting uses the same success and substatus exclusions as Direct mode.
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
 
 #### Other Changes

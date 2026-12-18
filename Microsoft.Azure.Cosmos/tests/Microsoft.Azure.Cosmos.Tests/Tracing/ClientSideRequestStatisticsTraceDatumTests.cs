@@ -3,6 +3,7 @@
     using System;
     using System.Collections.Generic;
     using System.Linq;
+    using System.Net;
     using System.Net.Http;
     using System.Threading;
     using System.Threading.Tasks;
@@ -22,6 +23,95 @@
         private static readonly Uri uri = new Uri("http://someUri1.com");
         private static readonly DocumentServiceRequest requestDsr = DocumentServiceRequest.Create(OperationType.Read, resourceType: ResourceType.Document, authorizationTokenType: AuthorizationTokenType.PrimaryMasterKey);
         private static readonly StoreResult storeResult = StoreResult.CreateForTesting(storeResponse: new StoreResponse()).Target;
+
+        [DataTestMethod]
+        [DataRow(HttpStatusCode.OK, null, 0)]
+        [DataRow(HttpStatusCode.NoContent, "0", 0)]
+        [DataRow(HttpStatusCode.NotModified, "0", 1)]
+        [DataRow(HttpStatusCode.BadRequest, "0", 1)]
+        [DataRow(HttpStatusCode.NotFound, null, 0)]
+        [DataRow(HttpStatusCode.NotFound, "0", 0)]
+        [DataRow(HttpStatusCode.NotFound, "1002", 1)]
+        [DataRow(HttpStatusCode.Conflict, "0", 0)]
+        [DataRow(HttpStatusCode.Conflict, "1002", 1)]
+        [DataRow(HttpStatusCode.PreconditionFailed, "0", 0)]
+        [DataRow(HttpStatusCode.PreconditionFailed, "1002", 1)]
+        [DataRow(HttpStatusCode.TooManyRequests, "0", 1)]
+        [DataRow(HttpStatusCode.ServiceUnavailable, "0", 1)]
+        public void RecordHttpResponse_FailedRequestCountMatchesDirect(
+            HttpStatusCode statusCode,
+            string subStatusCode,
+            int expectedCount)
+        {
+            using ITrace gatewayTrace = Trace.GetRootTrace("Gateway");
+            ClientSideRequestStatisticsTraceDatum gatewayDatum = new ClientSideRequestStatisticsTraceDatum(DateTime.UtcNow, gatewayTrace);
+            gatewayTrace.AddDatum("stats", gatewayDatum);
+            using HttpRequestMessage httpRequest = new HttpRequestMessage(HttpMethod.Get, uri);
+            using HttpResponseMessage httpResponse = new HttpResponseMessage(statusCode);
+            INameValueCollection directHeaders = new DictionaryNameValueCollection();
+            if (subStatusCode != null)
+            {
+                httpResponse.Headers.Add(WFConstants.BackendHeaders.SubStatus, subStatusCode);
+                directHeaders.Add(WFConstants.BackendHeaders.SubStatus, subStatusCode);
+            }
+
+            using ITrace directTrace = Trace.GetRootTrace("Direct");
+            ClientSideRequestStatisticsTraceDatum directDatum = new ClientSideRequestStatisticsTraceDatum(DateTime.UtcNow, directTrace);
+            using DocumentServiceRequest directRequest = DocumentServiceRequest.Create(
+                OperationType.Read,
+                ResourceType.Document,
+                AuthorizationTokenType.PrimaryMasterKey);
+            using ReferenceCountedDisposable<StoreResult> directResult = StoreResult.CreateForTesting(new StoreResponse
+            {
+                Status = (int)statusCode,
+                Headers = directHeaders,
+            });
+            directDatum.RecordResponse(directRequest, directResult.Target, DateTime.UtcNow, DateTime.UtcNow);
+            Assert.AreEqual(expectedCount, new CosmosTraceDiagnostics(directTrace).GetFailedRequestCount(), "Direct control");
+
+            gatewayDatum.RecordHttpResponse(httpRequest, httpResponse, ResourceType.Document, DateTime.UtcNow);
+            CosmosTraceDiagnostics diagnostics = new CosmosTraceDiagnostics(gatewayTrace);
+            Assert.AreEqual(expectedCount, diagnostics.GetFailedRequestCount());
+            _ = diagnostics.ToString();
+            Assert.AreEqual(expectedCount, diagnostics.GetFailedRequestCount(), "Reading diagnostics must not count an attempt again.");
+        }
+
+        [TestMethod]
+        public void RecordHttpException_IncrementsFailedRequestCount()
+        {
+            using ITrace trace = Trace.GetRootTrace(nameof(RecordHttpException_IncrementsFailedRequestCount));
+            ClientSideRequestStatisticsTraceDatum datum = new ClientSideRequestStatisticsTraceDatum(DateTime.UtcNow, trace);
+            using HttpRequestMessage httpRequest = new HttpRequestMessage(HttpMethod.Get, uri);
+            datum.RecordHttpException(httpRequest, new HttpRequestException("Synthetic transport failure"), ResourceType.Document, DateTime.UtcNow);
+
+            Assert.AreEqual(1, new CosmosTraceDiagnostics(trace).GetFailedRequestCount());
+            Assert.AreEqual(1, datum.HttpResponseStatisticsList.Count);
+        }
+
+        [TestMethod]
+        public void RecordHttpFailures_CountEachAttemptOnceAcrossChildTraces()
+        {
+            using ITrace rootTrace = Trace.GetRootTrace(nameof(RecordHttpFailures_CountEachAttemptOnceAcrossChildTraces));
+            using ITrace childTrace = rootTrace.StartChild("Gateway");
+            ClientSideRequestStatisticsTraceDatum datum = new ClientSideRequestStatisticsTraceDatum(DateTime.UtcNow, childTrace);
+            childTrace.AddDatum("stats", datum);
+            CosmosTraceDiagnostics diagnostics = new CosmosTraceDiagnostics(rootTrace);
+            using HttpRequestMessage httpRequest = new HttpRequestMessage(HttpMethod.Get, uri);
+            using HttpResponseMessage failure = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            using HttpResponseMessage success = new HttpResponseMessage(HttpStatusCode.OK);
+            HttpRequestException exception = new HttpRequestException("Synthetic transport failure");
+
+            datum.RecordHttpResponse(httpRequest, failure, ResourceType.Document, DateTime.UtcNow);
+            Assert.AreEqual(1, diagnostics.GetFailedRequestCount());
+            datum.RecordHttpException(httpRequest, exception, ResourceType.Document, DateTime.UtcNow);
+            Assert.AreEqual(2, diagnostics.GetFailedRequestCount());
+            datum.RecordHttpResponse(httpRequest, success, ResourceType.Document, DateTime.UtcNow);
+            Assert.AreEqual(2, diagnostics.GetFailedRequestCount());
+            Assert.AreEqual(3, datum.HttpResponseStatisticsList.Count);
+            Assert.AreSame(exception, datum.HttpResponseStatisticsList[1].Exception);
+            _ = diagnostics.ToString();
+            Assert.AreEqual(2, diagnostics.GetFailedRequestCount());
+        }
 
         [TestMethod]
         [Owner("nalutripician")]
