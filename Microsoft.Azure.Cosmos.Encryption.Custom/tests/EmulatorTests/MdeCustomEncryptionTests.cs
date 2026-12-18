@@ -1193,9 +1193,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             await ValidateQueryResultsMultipleDocumentsAsync(encryptionContainer, testDoc1, testDoc2, query);
 
             // induce failure
-            encryptor.FailDecryption = true;
+            Container failingContainer = itemContainer.WithEncryptor(new TestEncryptor(dekProvider) { FailDecryption = true });
 
-            FeedIterator<DecryptableItem> queryResponseIterator = encryptionContainer.GetItemQueryIterator<DecryptableItem>(query);
+            FeedIterator<DecryptableItem> queryResponseIterator = failingContainer.GetItemQueryIterator<DecryptableItem>(query);
             FeedResponse<DecryptableItem> readDocsLazily = await queryResponseIterator.ReadNextAsync();
             try
             {
@@ -1210,7 +1210,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
             }
 
             // validate changeFeed handling
-            FeedIterator<DecryptableItem> changeIterator = encryptionContainer.GetChangeFeedIterator<DecryptableItem>(
+            FeedIterator<DecryptableItem> changeIterator = failingContainer.GetChangeFeedIterator<DecryptableItem>(
                ChangeFeedStartFrom.Beginning(),
                ChangeFeedMode.Incremental);
 
@@ -1243,7 +1243,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                 new ContainerProperties(id: "leasesContainer", partitionKeyPath: "/id"));
 
             List<DecryptableItem> changeFeedReturnedDocs = new();
-            ChangeFeedProcessor cfp = encryptionContainer.GetChangeFeedProcessorBuilder(
+            ChangeFeedProcessor cfp = failingContainer.GetChangeFeedProcessorBuilder(
                 "testCFPFailure",
                 (IReadOnlyCollection<DecryptableItem> changes, CancellationToken cancellationToken) =>
                 {
@@ -1271,8 +1271,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.EmulatorTests
                     await item.DisposeAsync();
                 }
             }
-
-            encryptor.FailDecryption = false;
         }
 
         [TestMethod]

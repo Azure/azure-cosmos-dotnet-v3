@@ -420,6 +420,8 @@ jobs:
       # Temporary draft diagnostics. Azure Pipelines copies task issues to public GitHub checks.
       $signatures = [regex]'(?i)\b(?:NETSDK\d{4}|NU\d{4}|CS\d{4}|CosmosException|HttpRequestException|SocketException|TimeoutException|TaskCanceledException|FileNotFoundException|FileLoadException|TypeLoadException|MissingMethodException|DllNotFoundException|PlatformNotSupportedException|AuthenticationException|AssertFailedException|InvalidOperationException|ArgumentException|NotSupportedException|BadRequest \(400\)|Unauthorized \(401\)|Forbidden \(403\)|NotFound \(404\)|Conflict \(409\)|TooManyRequests \(429\)|ServiceUnavailable \(503\)|actively refused|SSL connection could not be established|You must install or update \.NET|testhost process exited)(?![A-Za-z0-9_])'
       $seen = @{}
+      $failures = @{}
+      $targetsWithResults = @{}
       Get-ChildItem -LiteralPath $env:AGENT_TEMPDIRECTORY -Filter '*.trx' -File -Recurse |
         Sort-Object LastWriteTimeUtc -Descending | ForEach-Object {
           [xml]$trx = Get-Content -LiteralPath $_.FullName -Raw
@@ -428,22 +430,33 @@ jobs:
             $definitions[$definition.id] = $definition
           }
           foreach ($result in $trx.TestRun.Results.UnitTestResult) {
-            if ($result.outcome -ne 'Failed') { continue }
             $definition = $definitions[$result.testId]
             if ($definition.storage -notmatch '\\(net6\.0|net10\.0|net11\.0)\\microsoft\.azure\.cosmos\.encryption\.custom\.emulatortests\.dll$') { continue }
             $framework = $Matches[1].ToLowerInvariant()
-            $name = $definition.TestMethod.name
-            if ($name -notmatch '^[A-Za-z_][A-Za-z_0-9]{0,127}$') { continue }
+            $targetsWithResults[$framework] = $true
+            if ($result.outcome -ne 'Failed') { continue }
+            $method = $definition.TestMethod.name
+            if ($method -notmatch '^[A-Za-z_][A-Za-z_0-9]{0,127}$' -or
+                $definition.TestMethod.className -notmatch '^Microsoft\.Azure\.Cosmos\.Encryption\.Custom\.EmulatorTests\.(LegacyEncryptionTests|MdeCustomEncryptionTests)$') { continue }
+            $name = "$($Matches[1]).$method"
             $reported = $seen[$framework] ?? @()
             if ($reported.Count -ge 3 -or $name -in $reported) { continue }
             $seen[$framework] = @($reported) + $name
-            $tokens = @($signatures.Matches([string]$result.Output.ErrorInfo.Message).Value | Select-Object -Unique -First 5)
+            $message = [string]$result.Output.ErrorInfo.Message
+            $tokens = @($signatures.Matches($message).Value | Select-Object -Unique -First 5)
             $location = [regex]::Match([string]$result.Output.ErrorInfo.StackTrace, 'Microsoft\.Azure\.Cosmos\.Encryption\.Custom\.EmulatorTests\.(?:LegacyEncryptionTests|MdeCustomEncryptionTests)\.([A-Za-z_][A-Za-z_0-9]{0,127})[^\r\n]*:line ([0-9]{1,6})')
             $summary = if ($tokens.Count) { $tokens -join ', ' } else { 'no recognized error signature' }
+            if ($message -match '\bSubstatus:\s*([0-9]{1,6})\b') { $summary += " (substatus $($Matches[1]))" }
             if ($location.Success) { $summary += " at $($location.Groups[1].Value):$($location.Groups[2].Value)" }
-            Write-Host "##vso[task.logissue type=error]Custom emulator diagnostic: $framework ${name}: $summary"
+            $failures[$framework] = @($failures[$framework] ?? @()) + "${name}: $summary"
           }
         }
+      foreach ($framework in 'net6.0', 'net10.0', 'net11.0') {
+        $summary = if ($failures.ContainsKey($framework)) { $failures[$framework] -join ' | ' }
+          elseif ($targetsWithResults.ContainsKey($framework)) { 'no matched failed tests' }
+          else { 'no test results found' }
+        Write-Host "##vso[task.logissue type=error]Custom emulator diagnostic: ${framework}: $summary"
+      }
       if (-not $seen.Count) {
         $tokens = @(Get-ChildItem -LiteralPath $env:AGENT_TEMPDIRECTORY -Filter 'encryption-custom-vstest*.log' -File |
           ForEach-Object { $signatures.Matches((Get-Content -LiteralPath $_.FullName -Tail 40) -join "`n").Value } |
