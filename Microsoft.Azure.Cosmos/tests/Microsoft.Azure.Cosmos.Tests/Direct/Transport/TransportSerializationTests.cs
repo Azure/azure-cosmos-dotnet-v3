@@ -21,6 +21,7 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
     using Microsoft.Azure.Documents.Collections;
     using Microsoft.Azure.Documents.Rntbd;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
+    using Moq;
     using static Microsoft.Azure.Documents.RntbdConstants;
 
     [TestClass]
@@ -757,6 +758,166 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
         public async Task TestUpdatesDuringTransportSerializationOnRequestNameValueCollectionAsync()
         {
             await this.TestUpdatesDuringTransportSerializationTestsAsync(new RequestNameValueCollection());
+        }
+
+        [TestMethod]
+        [Owner("dikshibahl")]
+        public async Task TestFieldHeaderUpdateDuringSerializationAsync()
+        {
+            RequestNameValueCollection headers = new RequestNameValueCollection { A_IM = "initial" };
+            DocumentServiceRequest request = new DocumentServiceRequest(
+                OperationType.Create,
+                ResourceType.Document,
+                "dbs/wo1ZAA==/colls/wo1ZAP7zFQA=/",
+                null,
+                AuthorizationTokenType.PrimaryMasterKey,
+                headers);
+            TaskCompletionSource<bool> entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using ManualResetEventSlim release = new ManualResetEventSlim();
+            object missing = null;
+            Mock<IDictionary<string, object>> properties = new Mock<IDictionary<string, object>>();
+            properties.Setup(p => p.TryGetValue(HttpConstants.HttpHeaders.TransportRequestID, out missing))
+                .Callback(() =>
+                {
+                    entered.TrySetResult(true);
+                    Assert.IsTrue(release.Wait(TimeSpan.FromSeconds(10)));
+                })
+                .Returns(false);
+            request.Properties = properties.Object;
+
+            Task<string> serialization = Task.Run(() =>
+            {
+                using TransportSerialization.SerializedRequest serializedRequest = TransportSerialization.BuildRequest(
+                    request,
+                    "DummyReplicaPath",
+                    new ResourceOperation(OperationType.Create, ResourceType.Document),
+                    Guid.NewGuid(),
+                    this.bufferProvider,
+                    null,
+                    out _,
+                    out _);
+                ArraySegment<byte> buffer = new ArraySegment<byte>(new byte[serializedRequest.RequestSize]);
+                serializedRequest.CopyTo(buffer);
+                BytesDeserializer reader = new BytesDeserializer(buffer.Array, buffer.Count);
+                reader.ReadBytes(24);
+                RntbdConstants.Request serialized = new RntbdConstants.Request();
+                serialized.ParseFrom(ref reader);
+                Assert.IsTrue(serialized.a_IM.isPresent);
+                return Encoding.ASCII.GetString(serialized.a_IM.value.valueBytes.ToArray());
+            });
+
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                headers.A_IM = "updated";
+            }
+            finally
+            {
+                release.Set();
+            }
+
+            Assert.AreEqual("updated", await serialization);
+        }
+
+        [TestMethod]
+        [Owner("dikshibahl")]
+        public void TestKnownHeadersFallbackAfterEnumerationFails()
+        {
+            Mock<INameValueCollection> headers = new Mock<INameValueCollection>();
+            headers.Setup(h => h.GetEnumerator()).Returns(() => EnumerateThenThrow().GetEnumerator());
+            headers.Setup(h => h.Get(HttpConstants.HttpHeaders.SessionToken)).Returns("old-token");
+            headers.Setup(h => h[HttpConstants.HttpHeaders.SessionToken]).Returns("new-token");
+            headers.Setup(h => h[HttpConstants.HttpHeaders.PageSize]).Returns("42");
+
+            RequestNameValueCollection copied = RequestNameValueCollection.BuildRequestNameValueCollectionWithKnownHeadersOnly(headers.Object);
+
+            Assert.AreEqual("new-token", copied.SessionToken);
+            Assert.AreEqual("42", copied.PageSize);
+
+            static IEnumerable<string> EnumerateThenThrow()
+            {
+                yield return HttpConstants.HttpHeaders.SessionToken;
+                throw new InvalidOperationException();
+            }
+        }
+
+        [TestMethod]
+        [Owner("dikshibahl")]
+        public void TestDictionaryHeaderSnapshotPreservesValuesAndComparer()
+        {
+            DictionaryNameValueCollection headers = new DictionaryNameValueCollection(StringComparer.Ordinal);
+            headers.Add("Header", "first");
+            headers.Add("Header", "second");
+            headers.Add("header", "distinct");
+            headers.Add("empty", null);
+            headers.Add(null, "null-key");
+
+            DictionaryNameValueCollection snapshot = headers.Snapshot();
+            headers.Set("Header", "changed");
+            headers.Remove("header");
+            headers.Remove("empty");
+            headers.Remove(null);
+
+            CollectionAssert.AreEqual(new[] { "first", "second" }, snapshot.GetValues("Header"));
+            Assert.AreEqual("distinct", snapshot.Get("header"));
+            Assert.IsTrue(snapshot.AllKeys().Contains("empty"));
+            Assert.IsNull(snapshot.Get("empty"));
+            Assert.AreEqual("null-key", snapshot.Get(null));
+
+            DictionaryNameValueCollection defaultComparerHeaders = new DictionaryNameValueCollection((StringComparer)null);
+            defaultComparerHeaders.Add("Header", "upper");
+            defaultComparerHeaders.Add("header", "lower");
+            DictionaryNameValueCollection defaultComparerSnapshot = defaultComparerHeaders.Snapshot();
+            Assert.AreEqual("upper", defaultComparerSnapshot.Get("Header"));
+            Assert.AreEqual("lower", defaultComparerSnapshot.Get("header"));
+        }
+
+        [TestMethod]
+        [Owner("dikshibahl")]
+        public void TestDictionarySnapshotUsedForSpecialHeaders()
+        {
+            DictionaryNameValueCollection headers = new DictionaryNameValueCollection();
+            headers.Add(WFConstants.BackendHeaders.BinaryId, Convert.ToBase64String(new byte[] { 1 }));
+            headers.Add(HttpConstants.HttpHeaders.IsCassandraAlterTypeRequest, bool.TrueString);
+            DocumentServiceRequest request = new DocumentServiceRequest(
+                OperationType.Create,
+                ResourceType.Document,
+                "dbs/wo1ZAA==/colls/wo1ZAP7zFQA=/",
+                null,
+                AuthorizationTokenType.PrimaryMasterKey,
+                headers);
+            object missing = null;
+            Mock<IDictionary<string, object>> properties = new Mock<IDictionary<string, object>>();
+            properties.Setup(p => p.TryGetValue(WFConstants.BackendHeaders.TransactionId, out missing))
+                .Callback(() =>
+                {
+                    headers.Set(WFConstants.BackendHeaders.BinaryId, Convert.ToBase64String(new byte[] { 2 }));
+                    headers.Set(HttpConstants.HttpHeaders.IsCassandraAlterTypeRequest, bool.FalseString);
+                })
+                .Returns(false);
+            request.Properties = properties.Object;
+
+            using TransportSerialization.SerializedRequest serializedRequest = TransportSerialization.BuildRequest(
+                request,
+                "DummyReplicaPath",
+                new ResourceOperation(OperationType.Create, ResourceType.Document),
+                Guid.NewGuid(),
+                this.bufferProvider,
+                "1",
+                out _,
+                out _);
+            ArraySegment<byte> buffer = new ArraySegment<byte>(new byte[serializedRequest.RequestSize]);
+            serializedRequest.CopyTo(buffer);
+            BytesDeserializer reader = new BytesDeserializer(buffer.Array, buffer.Count);
+            reader.ReadBytes(24);
+            RntbdConstants.Request serialized = new RntbdConstants.Request();
+            serialized.ParseFrom(ref reader);
+
+            properties.Verify(p => p.TryGetValue(WFConstants.BackendHeaders.TransactionId, out missing), Times.Once);
+            Assert.IsTrue(serialized.binaryId.isPresent);
+            CollectionAssert.AreEqual(new byte[] { 1 }, serialized.binaryId.value.valueBytes.ToArray());
+            Assert.IsTrue(serialized.isCassandraAlterTypeRequest.isPresent);
+            Assert.AreEqual((byte)1, serialized.isCassandraAlterTypeRequest.value.valueByte);
         }
 
         [TestMethod]
@@ -1580,34 +1741,42 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
                 }
             };
 
+            for (int i = 0; i < 64; i++)
+            {
+                headers.Add($"unknown-header-{i}", "initial");
+                request.Properties.Add($"unknown-property-{i}", "initial");
+            }
+
+            headers.Add(HttpConstants.HttpHeaders.SessionToken, "3#002");
+            headers.Add(HttpConstants.HttpHeaders.ClientRetryAttemptCount, "0");
+            if (headers is RequestNameValueCollection requestHeaders)
+            {
+                requestHeaders.A_IM = "initial";
+            }
+
             using CancellationTokenSource stopUpdating = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             TaskCompletionSource<bool> started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             Task updateHeadersTask = Task.Run(() =>
             {
-                for (int i = 0; i < 64; i++)
-                {
-                    headers.Add($"unknown-header-{i}", "initial");
-                    request.Properties.Add($"unknown-property-{i}", "initial");
-                }
-
-                started.SetResult(true);
                 int iteration = 0;
-                while (!stopUpdating.IsCancellationRequested)
+                do
                 {
-                    int slot = iteration++ % 64;
-                    string value = iteration.ToString(CultureInfo.InvariantCulture);
-                    headers.Remove($"unknown-header-{slot}");
-                    headers.Add($"unknown-header-{slot}", value);
-
-                    // RequestNameValueCollection has multiple storages based on the header popularity
+                    string value = (++iteration).ToString(CultureInfo.InvariantCulture);
                     if (headers is RequestNameValueCollection rHeaders)
                     {
                         rHeaders.A_IM = value;
                     }
+                    else
+                    {
+                        headers.Set(HttpConstants.HttpHeaders.ClientRetryAttemptCount, value);
+                        int slot = iteration % 64;
+                        headers.Remove($"unknown-header-{slot}");
+                        headers.Add($"unknown-header-{slot}", value);
+                    }
 
-                    request.Properties.Remove($"unknown-property-{slot}");
-                    request.Properties.Add($"unknown-property-{slot}", value);
+                    started.TrySetResult(true);
                 }
+                while (!stopUpdating.IsCancellationRequested);
             });
 
             try
@@ -1627,6 +1796,24 @@ namespace Microsoft.Azure.Cosmos.Direct.Test
                             "1",
                             out int headerSize,
                             out _);
+                        ArraySegment<byte> buffer = new ArraySegment<byte>(new byte[contextMessage.RequestSize]);
+                        contextMessage.CopyTo(buffer);
+                        BytesDeserializer reader = new BytesDeserializer(buffer.Array, buffer.Count);
+                        reader.ReadBytes(24);
+                        RntbdConstants.Request serialized = new RntbdConstants.Request();
+                        serialized.ParseFrom(ref reader);
+                        Assert.IsTrue(serialized.sessionToken.isPresent);
+                        Assert.AreEqual("3#002", Encoding.ASCII.GetString(serialized.sessionToken.value.valueBytes.ToArray()));
+                        if (headers is RequestNameValueCollection)
+                        {
+                            Assert.IsTrue(serialized.a_IM.isPresent);
+                            Assert.IsTrue(int.TryParse(Encoding.ASCII.GetString(serialized.a_IM.value.valueBytes.ToArray()), out int updatedValue) && updatedValue > 0);
+                        }
+                        else
+                        {
+                            Assert.IsTrue(serialized.clientRetryAttemptCount.isPresent);
+                            Assert.IsTrue(serialized.clientRetryAttemptCount.value.valueULong > 0);
+                        }
                     });
                 }
 
