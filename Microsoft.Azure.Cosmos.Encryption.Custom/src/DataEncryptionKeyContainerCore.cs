@@ -321,7 +321,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                             dekProperties.EncryptionKeyWrapMetadata,
                             cancellationToken);
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 throw EncryptionExceptionFactory.EncryptionKeyNotFoundException(
                     $"Failed to unwrap Data Encryption Key with id: '{dekProperties.Id}'.",
@@ -368,7 +368,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     unwrapResult.DataEncryptionKey,
                     encryptionAlgorithm);
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 throw EncryptionExceptionFactory.EncryptionKeyNotFoundException(
                     $"Failed to unwrap Data Encryption Key with id: '{dekProperties.Id}'.",
@@ -398,7 +398,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     diagnosticsContext,
                     cancellationToken);
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 throw EncryptionExceptionFactory.EncryptionKeyNotFoundException(
                     $"Failed to unwrap Data Encryption Key with id: '{dekProperties.Id}'.",
