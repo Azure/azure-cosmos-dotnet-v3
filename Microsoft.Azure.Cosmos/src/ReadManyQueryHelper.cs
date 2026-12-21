@@ -11,6 +11,7 @@ namespace Microsoft.Azure.Cosmos
     using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
+    using Microsoft.Azure.Cosmos.Core.Trace;
     using Microsoft.Azure.Cosmos.CosmosElements;
     using Microsoft.Azure.Cosmos.Diagnostics;
     using Microsoft.Azure.Cosmos.Query.Core;
@@ -54,12 +55,16 @@ namespace Microsoft.Azure.Cosmos
                 return ex.ToCosmosResponseMessage(request: null);
             }
 
-            List<ResponseMessage>[] queryResponses = await this.ReadManyTaskHelperAsync(partitionKeyRangeItemMap,
-                                                                                readManyRequestOptions,
-                                                                                trace,
-                                                                                cancellationToken);
-
-            return this.CombineStreamsFromQueryResponses(queryResponses, resourceId, trace); // also disposes the response messages
+            List<ResponseMessage>[] responses = await this.ReadManyTaskHelperAsync(
+                partitionKeyRangeItemMap, readManyRequestOptions, trace, cancellationToken);
+            try
+            {
+                return this.CombineStreamsFromQueryResponses(responses, resourceId, trace);
+            }
+            finally
+            {
+                DisposeResponses(responses);
+            }
         }
 
         public override async Task<FeedResponse<T>> ExecuteReadManyRequestAsync<T>(IReadOnlyList<(string, PartitionKey)> items,
@@ -70,90 +75,119 @@ namespace Microsoft.Azure.Cosmos
             IDictionary<PartitionKeyRange, List<(string, PartitionKey)>> partitionKeyRangeItemMap =
                                 await this.CreatePartitionKeyRangeItemListMapAsync(items, trace, cancellationToken);
 
-            List<ResponseMessage>[] queryResponses = await this.ReadManyTaskHelperAsync(partitionKeyRangeItemMap,
-                                                                readManyRequestOptions,
-                                                                trace,
-                                                                cancellationToken);
-
-            return this.CombineFeedResponseFromQueryResponses<T>(queryResponses, trace);
+            List<ResponseMessage>[] responses = await this.ReadManyTaskHelperAsync(
+                partitionKeyRangeItemMap, readManyRequestOptions, trace, cancellationToken);
+            try
+            {
+                return this.CombineFeedResponseFromQueryResponses<T>(responses, trace);
+            }
+            finally
+            {
+                DisposeResponses(responses);
+            }
         }
 
-        internal async Task<List<ResponseMessage>[]> ReadManyTaskHelperAsync(IDictionary<PartitionKeyRange, List<(string, PartitionKey)>> partitionKeyRangeItemMap,
-                                  ReadManyRequestOptions readManyRequestOptions,
-                                  ITrace trace,
-                                  CancellationToken cancellationToken)
+        internal async Task<List<ResponseMessage>[]> ReadManyTaskHelperAsync(
+            IDictionary<PartitionKeyRange, List<(string, PartitionKey)>> partitionKeyRangeItemMap,
+            ReadManyRequestOptions readManyRequestOptions,
+            ITrace trace,
+            CancellationToken cancellationToken)
         {
-            SemaphoreSlim semaphore = new SemaphoreSlim(this.maxConcurrency, this.maxConcurrency);
-            List<Task<List<ResponseMessage>>> tasks = new List<Task<List<ResponseMessage>>>();
+            using CancellationTokenSource reads = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using SemaphoreSlim semaphore = new SemaphoreSlim(this.maxConcurrency, this.maxConcurrency);
+            List<Task> tasks = new List<Task>();
+            List<List<ResponseMessage>> responses = new List<List<ResponseMessage>>();
 
-            foreach (KeyValuePair<PartitionKeyRange, List<(string, PartitionKey)>> entry in partitionKeyRangeItemMap)
+            try
             {
-                // Per-partition optimization: when a physical partition has exactly one
-                // requested (id, partitionKey) tuple, issue a point read instead of a query.
-                // A point read on a small (<32 KB) document is ~1 RU, while any query pays
-                // a fixed cover charge (~2.82 RU). Matches the existing Java and Python
-                // SDK behavior. IfMatchEtag / IfNoneMatchEtag are intentionally stripped
-                // by ConvertToItemRequestOptions, so this branch is safe to take regardless
-                // of whether the caller set them -- the wire-level behavior matches the
-                // query path's existing silent-ignore.
-                if (entry.Value.Count == 1)
+                foreach (KeyValuePair<PartitionKeyRange, List<(string, PartitionKey)>> entry in partitionKeyRangeItemMap)
                 {
-                    await semaphore.WaitAsync();
-
-                    ITrace childTrace = trace.StartChild("Point read for a partitionkeyrange", TraceComponent.Query, TraceLevel.Info);
-                    (string itemId, PartitionKey itemPartitionKey) = entry.Value[0];
-                    tasks.Add(Task.Run(async () =>
+                    for (int startIndex = 0; startIndex < entry.Value.Count; startIndex += this.maxItemsPerQuery)
                     {
-                        try
-                        {
-                            return await this.GeneratePointReadResponseForPartitionAsync(itemId,
-                                                                                         itemPartitionKey,
-                                                                                         readManyRequestOptions,
-                                                                                         childTrace,
-                                                                                         cancellationToken);
-                        }
-                        finally
-                        {
-                            semaphore.Release();
-                            childTrace.Dispose();
-                        }
-                    }));
-
-                    continue;
-                }
-
-                // Fit MaxItemsPerQuery items in a single query to BE
-                for (int startIndex = 0; startIndex < entry.Value.Count; startIndex += this.maxItemsPerQuery)
-                {
-                    // Only allow 'maxConcurrency' number of queries at a time
-                    await semaphore.WaitAsync();
-
-                    ITrace childTrace = trace.StartChild("Execute query for a partitionkeyrange", TraceComponent.Query, TraceLevel.Info);
-                    int indexCopy = startIndex;
-                    tasks.Add(Task.Run(async () =>
-                    {
-                        try
-                        {
-                            QueryDefinition queryDefinition = ((this.partitionKeySelectors.Count == 1) && (this.partitionKeySelectors[0] == "[\"id\"]")) ?
-                                               this.CreateReadManyQueryDefinitionForId(entry.Value, indexCopy) :
-                                               this.CreateReadManyQueryDefinitionForOther(entry.Value, indexCopy);
-
-                            return await this.GenerateStreamResponsesForPartitionAsync(queryDefinition,
-                                                                       entry.Key,
-                                                                       readManyRequestOptions,
-                                                                       childTrace,
-                                                                       cancellationToken);
-                        }
-                        finally
-                        {
-                            semaphore.Release();
-                            childTrace.Dispose();
-                        }
-                    }));
+                        await semaphore.WaitAsync(reads.Token);
+                        int offset = startIndex;
+                        // Give each task its own page list, in request order, before it starts.
+                        List<ResponseMessage> pages = new List<ResponseMessage>();
+                        responses.Add(pages);
+                        tasks.Add(Task.Run(() => ReadPartitionAsync(entry.Key, entry.Value, offset, pages)));
+                    }
                 }
             }
-            
-            return await Task.WhenAll(tasks);
+            catch (OperationCanceledException) when (reads.IsCancellationRequested)
+            {
+                // Stop scheduling, but drain the started reads before disposing the semaphore and token source.
+            }
+
+            try
+            {
+                await Task.WhenAll(tasks);
+                cancellationToken.ThrowIfCancellationRequested();
+                return responses.ToArray();
+            }
+            catch
+            {
+                // All started reads have finished, but the caller will never receive their pages.
+                DisposeResponses(responses);
+                throw;
+            }
+
+            async Task ReadPartitionAsync(
+                PartitionKeyRange range,
+                List<(string, PartitionKey)> items,
+                int offset,
+                List<ResponseMessage> pages)
+            {
+                try
+                {
+                    reads.Token.ThrowIfCancellationRequested();
+                    bool pointRead = items.Count == 1;
+                    using ITrace childTrace = trace.StartChild(
+                        pointRead ? "Point read for a partitionkeyrange" : "Execute query for a partitionkeyrange",
+                        TraceComponent.Query,
+                        TraceLevel.Info);
+
+                    // Per-partition optimization: when a physical partition has exactly one
+                    // requested (id, partitionKey) tuple, issue a point read instead of a query.
+                    // A point read on a small (<32 KB) document is ~1 RU, while any query pays
+                    // a fixed cover charge (~2.82 RU). Matches the existing Java and Python
+                    // SDK behavior. IfMatchEtag / IfNoneMatchEtag are intentionally stripped
+                    // by ConvertToItemRequestOptions, so this branch is safe to take regardless
+                    // of whether the caller set them -- the wire-level behavior matches the
+                    // query path's existing silent-ignore.
+                    if (pointRead)
+                    {
+                        (string id, PartitionKey key) = items[0];
+                        pages.Add(await this.GeneratePointReadResponseForPartitionAsync(
+                            id, key, readManyRequestOptions, childTrace, reads.Token));
+                    }
+                    else
+                    {
+                        QueryDefinition query = this.partitionKeySelectors.Count == 1 && this.partitionKeySelectors[0] == "[\"id\"]"
+                            ? this.CreateReadManyQueryDefinitionForId(items, offset)
+                            : this.CreateReadManyQueryDefinitionForOther(items, offset);
+                        await this.GenerateStreamResponsesForPartitionAsync(
+                            query, range, readManyRequestOptions, childTrace, pages, reads.Token);
+                    }
+
+                    if (pages.Count > 0 && !pages[pages.Count - 1].IsSuccessStatusCode)
+                    {
+                        CancelPendingReads(reads);
+                    }
+                }
+                catch (OperationCanceledException) when (reads.IsCancellationRequested)
+                {
+                    // Report caller cancellation with the original token, or let the failed sibling supply the error.
+                }
+                catch
+                {
+                    CancelPendingReads(reads);
+                    throw;
+                }
+                finally
+                {
+                    semaphore.Release();
+                }
+            }
         }
 
         private async Task<IDictionary<PartitionKeyRange, List<(string, PartitionKey)>>> CreatePartitionKeyRangeItemListMapAsync(
@@ -197,34 +231,26 @@ namespace Microsoft.Azure.Cosmos
             double requestCharge = 0;
             foreach (List<ResponseMessage> responseMessagesForSinglePartition in queryResponses)
             {
-                if (responseMessagesForSinglePartition == null)
-                {
-                    continue;
-                }
-
                 foreach (ResponseMessage responseMessage in responseMessagesForSinglePartition)
                 {
-                    using (responseMessage)
+                    if (!responseMessage.IsSuccessStatusCode)
                     {
-                        if (!responseMessage.IsSuccessStatusCode)
-                        {
-                            return new ResponseMessage(
-                                responseMessage.StatusCode,
-                                requestMessage: null,
-                                responseMessage.Headers,
-                                responseMessage.CosmosException,
-                                trace);
-                        }
+                        return new ResponseMessage(
+                            responseMessage.StatusCode,
+                            requestMessage: null,
+                            responseMessage.Headers,
+                            responseMessage.CosmosException,
+                            trace);
+                    }
 
-                        if (responseMessage is QueryResponse queryResponse)
-                        {
-                            cosmosElements.AddRange(queryResponse.CosmosElements);
-                            requestCharge += queryResponse.Headers.RequestCharge;
-                        }
-                        else
-                        {
-                            throw new InvalidOperationException("Read Many is being used with Query");
-                        }
+                    if (responseMessage is QueryResponse queryResponse)
+                    {
+                        cosmosElements.AddRange(queryResponse.CosmosElements);
+                        requestCharge += queryResponse.Headers.RequestCharge;
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException("Read Many is being used with Query");
                     }
                 }
             }
@@ -247,21 +273,13 @@ namespace Microsoft.Azure.Cosmos
             List<FeedResponse<T>> typedResponses = new List<FeedResponse<T>>();
             foreach (List<ResponseMessage> responseMessages in queryResponses)
             {
-                if (responseMessages == null)
-                {
-                    continue;
-                }
-
                 foreach (ResponseMessage responseMessage in responseMessages)
                 {
-                    using (responseMessage)
-                    {
-                        responseMessage.EnsureSuccessStatusCode();
-                        FeedResponse<T> feedResponse = this.clientContext.ResponseFactory.CreateQueryFeedUserTypeResponse<T>(responseMessage);
-                        count += feedResponse.Count;
-                        requestCharge += feedResponse.RequestCharge;
-                        typedResponses.Add(feedResponse);
-                    }
+                    responseMessage.EnsureSuccessStatusCode();
+                    FeedResponse<T> feedResponse = this.clientContext.ResponseFactory.CreateQueryFeedUserTypeResponse<T>(responseMessage);
+                    count += feedResponse.Count;
+                    requestCharge += feedResponse.RequestCharge;
+                    typedResponses.Add(feedResponse);
                 }
             }
             
@@ -394,42 +412,31 @@ namespace Microsoft.Azure.Cosmos
             return pathSelectors;
         }
 
-        private async Task<List<ResponseMessage>> GenerateStreamResponsesForPartitionAsync(QueryDefinition queryDefinition,
-                                                                                  PartitionKeyRange partitionKeyRange,
-                                                                                  ReadManyRequestOptions readManyRequestOptions,
-                                                                                  ITrace trace,
-                                                                                  CancellationToken cancellationToken)
+        private async Task GenerateStreamResponsesForPartitionAsync(
+            QueryDefinition queryDefinition,
+            PartitionKeyRange partitionKeyRange,
+            ReadManyRequestOptions readManyRequestOptions,
+            ITrace trace,
+            List<ResponseMessage> pages,
+            CancellationToken cancellationToken)
         {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return null;
-            }
+            using FeedIteratorInternal feedIterator = (FeedIteratorInternal)this.container.GetItemQueryStreamIterator(
+                new FeedRangeEpk(partitionKeyRange.ToRange()),
+                queryDefinition,
+                continuationToken: null,
+                requestOptions: readManyRequestOptions?.ConvertToQueryRequestOptions());
 
-            List<ResponseMessage> pages = new List<ResponseMessage>();
-            FeedIteratorInternal feedIterator = (FeedIteratorInternal)this.container.GetItemQueryStreamIterator(
-                                                    new FeedRangeEpk(partitionKeyRange.ToRange()),
-                                                    queryDefinition,
-                                                    continuationToken: null,
-                                                    requestOptions: readManyRequestOptions?.ConvertToQueryRequestOptions());
             while (feedIterator.HasMoreResults)
             {
-                try
+                cancellationToken.ThrowIfCancellationRequested();
+                ResponseMessage page = await feedIterator.ReadNextAsync(trace, cancellationToken);
+                pages.Add(page);
+                // A failed page can still have HasMoreResults set. Preserve the failure instead of retrying it.
+                if (!page.IsSuccessStatusCode)
                 {
-                    ResponseMessage responseMessage = await feedIterator.ReadNextAsync(trace, cancellationToken);
-                    if (!responseMessage.IsSuccessStatusCode)
-                    {
-                        this.CancelCancellationToken(cancellationToken);
-                    }
-                    pages.Add(responseMessage);
-                }
-                catch
-                {
-                    this.CancelCancellationToken(cancellationToken);
-                    throw;
+                    break;
                 }
             }
-
-            return pages;
         }
 
         /// <summary>
@@ -442,34 +449,19 @@ namespace Microsoft.Azure.Cosmos
         /// aggregated, but no element contributes to the result set. This mirrors the
         /// behavior of the Java and Python SDKs' readMany point-read branch.
         /// </summary>
-        private async Task<List<ResponseMessage>> GeneratePointReadResponseForPartitionAsync(
+        private async Task<ResponseMessage> GeneratePointReadResponseForPartitionAsync(
             string itemId,
             PartitionKey partitionKey,
             ReadManyRequestOptions readManyRequestOptions,
             ITrace trace,
             CancellationToken cancellationToken)
         {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return null;
-            }
-
-            ItemRequestOptions itemRequestOptions = readManyRequestOptions?.ConvertToItemRequestOptions();
-            ResponseMessage pointReadResponse;
-            try
-            {
-                pointReadResponse = await this.container.ReadItemStreamAsync(
-                    id: itemId,
-                    partitionKey: partitionKey,
-                    trace: trace,
-                    requestOptions: itemRequestOptions,
-                    cancellationToken: cancellationToken);
-            }
-            catch
-            {
-                this.CancelCancellationToken(cancellationToken);
-                throw;
-            }
+            ResponseMessage pointReadResponse = await this.container.ReadItemStreamAsync(
+                id: itemId,
+                partitionKey: partitionKey,
+                trace: trace,
+                requestOptions: readManyRequestOptions?.ConvertToItemRequestOptions(),
+                cancellationToken: cancellationToken);
 
             using (pointReadResponse)
             {
@@ -483,15 +475,12 @@ namespace Microsoft.Azure.Cosmos
                 if (pointReadResponse.StatusCode == System.Net.HttpStatusCode.NotFound
                     && pointReadResponse.Headers?.SubStatusCode == Documents.SubStatusCodes.Unknown)
                 {
-                    return new List<ResponseMessage>
-                    {
-                        QueryResponse.CreateSuccess(
-                            result: Array.Empty<CosmosElement>(),
-                            count: 0,
-                            responseHeaders: ReadManyQueryHelper.BuildSyntheticQueryResponseHeaders(pointReadResponse, containerRid: null),
-                            serializationOptions: null,
-                            trace: trace)
-                    };
+                    return QueryResponse.CreateSuccess(
+                        result: Array.Empty<CosmosElement>(),
+                        count: 0,
+                        responseHeaders: ReadManyQueryHelper.BuildSyntheticQueryResponseHeaders(pointReadResponse, containerRid: null),
+                        serializationOptions: null,
+                        trace: trace);
                 }
 
                 // Any other non-success status — propagate via QueryResponse.CreateFailure
@@ -499,16 +488,12 @@ namespace Microsoft.Azure.Cosmos
                 // exactly as the query path does today.
                 if (!pointReadResponse.IsSuccessStatusCode)
                 {
-                    this.CancelCancellationToken(cancellationToken);
-                    return new List<ResponseMessage>
-                    {
-                        QueryResponse.CreateFailure(
-                            responseHeaders: ReadManyQueryHelper.BuildSyntheticQueryResponseHeaders(pointReadResponse, containerRid: null),
-                            statusCode: pointReadResponse.StatusCode,
-                            requestMessage: null,
-                            cosmosException: pointReadResponse.CosmosException,
-                            trace: trace)
-                    };
+                    return QueryResponse.CreateFailure(
+                        responseHeaders: ReadManyQueryHelper.BuildSyntheticQueryResponseHeaders(pointReadResponse, containerRid: null),
+                        statusCode: pointReadResponse.StatusCode,
+                        requestMessage: null,
+                        cosmosException: pointReadResponse.CosmosException,
+                        trace: trace);
                 }
 
                 // Success: parse the single-document body into a CosmosElement, then derive
@@ -532,15 +517,12 @@ namespace Microsoft.Azure.Cosmos
                     ? (IReadOnlyList<CosmosElement>)new[] { element }
                     : Array.Empty<CosmosElement>();
 
-                return new List<ResponseMessage>
-                {
-                    QueryResponse.CreateSuccess(
-                        result: elements,
-                        count: elements.Count,
-                        responseHeaders: ReadManyQueryHelper.BuildSyntheticQueryResponseHeaders(pointReadResponse, containerRid: containerRid),
-                        serializationOptions: null,
-                        trace: trace)
-                };
+                return QueryResponse.CreateSuccess(
+                    result: elements,
+                    count: elements.Count,
+                    responseHeaders: ReadManyQueryHelper.BuildSyntheticQueryResponseHeaders(pointReadResponse, containerRid: containerRid),
+                    serializationOptions: null,
+                    trace: trace);
             }
         }
 
@@ -651,11 +633,28 @@ namespace Microsoft.Azure.Cosmos
             return CosmosElement.CreateFromBuffer(buffer);
         }
 
-        private void CancelCancellationToken(CancellationToken cancellationToken)
+        private static void CancelPendingReads(CancellationTokenSource reads)
         {
-            using (CancellationTokenSource cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            try
             {
-                cancellationTokenSource.Cancel();
+                reads.Cancel();
+            }
+            catch (AggregateException)
+            {
+                // All callbacks have run. A throwing callback must not hide the partition failure.
+                DefaultTrace.TraceWarning("ReadMany: a cancellation callback threw while stopping pending reads.");
+            }
+        }
+
+        private static void DisposeResponses(IEnumerable<List<ResponseMessage>> responses)
+        {
+            // Aggregation can stop at a failed partition before consuming the remaining pages.
+            foreach (List<ResponseMessage> pages in responses)
+            {
+                foreach (ResponseMessage page in pages)
+                {
+                    page.Dispose();
+                }
             }
         }
 
