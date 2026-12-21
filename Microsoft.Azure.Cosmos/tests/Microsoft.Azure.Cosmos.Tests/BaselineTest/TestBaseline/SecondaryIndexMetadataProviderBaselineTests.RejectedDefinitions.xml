@@ -161,9 +161,9 @@
   </Result>
   <Result>
     <Input>
-      <Description>Conflicting alias</Description>
-      <Query>SELECT c.id, c.name AS id FROM c</Query>
-      <PartitionKeyPath>/tenantId</PartitionKeyPath>
+      <Description>Missing source partition key</Description>
+      <Query>SELECT c.id, c.region FROM c</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
     </Input>
     <Output>
       <Candidates />
@@ -171,9 +171,29 @@
   </Result>
   <Result>
     <Input>
-      <Description>Conflicting alias in reverse order</Description>
-      <Query>SELECT c.name AS id, c.id FROM c</Query>
-      <PartitionKeyPath>/tenantId</PartitionKeyPath>
+      <Description>Partial source partition key</Description>
+      <Query>SELECT c.tenant, c.region FROM c</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>Candidate partition key mismatch</Description>
+      <Query>SELECT c.tenantId, c.region FROM c</Query>
+      <PartitionKeyPath>/category</PartitionKeyPath>
+    </Input>
+    <Output>
+      <Candidates />
+    </Output>
+  </Result>
+  <Result>
+    <Input>
+      <Description>Extra projection</Description>
+      <Query>SELECT c.tenantId, c.region, c.id FROM c</Query>
+      <PartitionKeyPath>/region</PartitionKeyPath>
     </Input>
     <Output>
       <Candidates />
