@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
-- ReadMany: Stops outstanding reads when a partition fails, returns the original error, and avoids repeating a failed query page after its retries are exhausted.
+- ReadMany: Stops outstanding reads when a partition fails, returns the original error, and avoids repeating a failed query page after its retries are exhausted. See [PR 6338](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6338).
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
 
 #### Other Changes
