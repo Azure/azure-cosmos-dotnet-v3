@@ -221,10 +221,11 @@ namespace Microsoft.Azure.Cosmos.Routing
             {
                 // Use account-level enableMultipleWriteLocations (not CanUseMultipleWriteLocations which also
                 // requires client opt-in) because diagnostics should resolve the region regardless of whether
-                // the client uses multi-write. The default endpoint routes to the first write region server-side.
+                // the client uses multi-write. A regional default endpoint may also exactly match a write/read
+                // region for a single-write account.
                 regionName = this.enableMultipleWriteLocations
                     ? this.GetLocation(this.defaultEndpoint)
-                    : null;
+                    : this.GetExactLocation(this.defaultEndpoint);
                 return regionName != null;
             }
 

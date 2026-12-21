@@ -281,6 +281,39 @@ namespace Microsoft.Azure.Cosmos.Client.Tests
         }
 
         [TestMethod]
+        [Owner("kushagraThapar")]
+        public void ValidateTryGetLocationForGatewayDiagnosticsOnRegionalDefaultEndpointForSingleWrite()
+        {
+            using GlobalEndpointManager endpointManager = this.Initialize(
+                useMultipleWriteLocations: false,
+                enableEndpointDiscovery: true,
+                isPreferredLocationsListEmpty: true,
+                enforceSingleMasterSingleWriteLocation: true,
+                isDefaultEndpointARegionalEndpoint: true);
+
+            Assert.AreEqual(true, this.cache.TryGetLocationForGatewayDiagnostics(
+                LocationCacheTests.DefaultRegionalEndpoint,
+                out string regionName));
+            Assert.AreEqual(this.databaseAccount.WriteLocationsInternal.First().Name, regionName);
+        }
+
+        [TestMethod]
+        [Owner("kushagraThapar")]
+        public void ClearRouteToLocationClearsGatewayDiagnosticsRegionName()
+        {
+            using DocumentServiceRequest request = this.CreateRequest(
+                isReadRequest: true,
+                isMasterResourceType: false);
+
+            request.RequestContext.RegionName = "West";
+            request.RequestContext.RouteToLocation(LocationCacheTests.Location1Endpoint);
+            request.RequestContext.ClearRouteToLocation();
+
+            Assert.IsNull(request.RequestContext.RegionName);
+            Assert.IsNull(request.RequestContext.LocationEndpointToRoute);
+        }
+
+        [TestMethod]
         [Owner("ntripician")]
         public void ValidateTryGetLocationForGatewayDiagnosticsOnDefaultEndpointForMultiMaster()
         {
