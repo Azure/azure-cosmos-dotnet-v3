@@ -1674,38 +1674,9 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 },
                 documentClient);
 
-            Mock<CosmosClientContext> mockContext = this.CreateMockClientContext();
-            mockContext
-                .Setup(context => context.ProcessResourceOperationStreamAsync(
-                    It.IsAny<string>(),
-                    It.IsAny<ResourceType>(),
-                    It.IsAny<OperationType>(),
-                    It.IsAny<RequestOptions>(),
-                    It.IsAny<ContainerInternal>(),
-                    It.IsAny<Cosmos.PartitionKey?>(),
-                    It.IsAny<string>(),
-                    It.IsAny<Stream>(),
-                    It.IsAny<Action<RequestMessage>>(),
-                    It.IsAny<ITrace>(),
-                    It.IsAny<CancellationToken>()))
-                .Returns<string, ResourceType, OperationType, RequestOptions, ContainerInternal, Cosmos.PartitionKey?, string, Stream, Action<RequestMessage>, ITrace, CancellationToken>(
-                    (resourceUri, resourceType, operationType, requestOptions, container, partitionKey, itemId, stream, enricher, trace, cancellationToken) =>
-                        client.ClientContext.ProcessResourceOperationStreamAsync(
-                            resourceUri,
-                            resourceType,
-                            operationType,
-                            requestOptions,
-                            container,
-                            partitionKey,
-                            itemId,
-                            stream,
-                            enricher,
-                            trace,
-                            cancellationToken));
-
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 CreateTestOperations(),
-                mockContext.Object,
+                this.CreateGatewayTestContext(client),
                 OperationType.CommitDistributedTransaction,
                 TimeSpan.Zero,
                 onDispatch: publishedTokens.Add,
@@ -1830,17 +1801,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey,
                 new CosmosClientOptions { ConnectionMode = ConnectionMode.Gateway },
                 documentClient);
-            Mock<CosmosClientContext> mockContext = this.CreateMockClientContext();
-            mockContext
-                .Setup(context => context.ProcessResourceOperationStreamAsync(
-                    It.IsAny<string>(), It.IsAny<ResourceType>(), It.IsAny<OperationType>(),
-                    It.IsAny<RequestOptions>(), It.IsAny<ContainerInternal>(), It.IsAny<PartitionKey?>(),
-                    It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<Action<RequestMessage>>(),
-                    It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
-                .Returns<string, ResourceType, OperationType, RequestOptions, ContainerInternal, PartitionKey?, string, Stream, Action<RequestMessage>, ITrace, CancellationToken>(
-                    (uri, resource, operation, options, container, pk, id, stream, enrich, trace, ct) =>
-                        client.ClientContext.ProcessResourceOperationStreamAsync(
-                            uri, resource, operation, options, container, pk, id, stream, enrich, trace, ct));
+
             List<DistributedTransactionOperation> operations = operationStatuses
                 .Select((_, index) => new DistributedTransactionOperation(
                     read ? OperationType.Read : OperationType.Delete,
@@ -1848,12 +1809,19 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 .ToList();
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 operations,
-                mockContext.Object,
+                this.CreateGatewayTestContext(client),
                 read ? OperationType.Read : OperationType.CommitDistributedTransaction,
                 requestOptions: new DistributedReadTransactionRequestOptions
                 {
                     IfExists = ifExists,
-                    AddRequestHeaders = headers => headers["x-ms-test-envelope"] = "envelope",
+                    AddRequestHeaders = headers =>
+                    {
+                        headers["x-ms-test-envelope"] = "envelope";
+                        if (read)
+                        {
+                            headers["x-ms-cosmos-if-exists"] = ifExists ? "false" : "true";
+                        }
+                    },
                 });
 
             using DistributedTransactionResponse response = await committer.ExecuteTransactionAsync(
@@ -3071,6 +3039,21 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         }
 
         // ─── Retry test helpers ────────────────────────────────────────────────
+
+        private CosmosClientContext CreateGatewayTestContext(CosmosClient client)
+        {
+            Mock<CosmosClientContext> mockContext = this.CreateMockClientContext();
+            mockContext
+                .Setup(context => context.ProcessResourceOperationStreamAsync(
+                    It.IsAny<string>(), It.IsAny<ResourceType>(), It.IsAny<OperationType>(),
+                    It.IsAny<RequestOptions>(), It.IsAny<ContainerInternal>(), It.IsAny<PartitionKey?>(),
+                    It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<Action<RequestMessage>>(),
+                    It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .Returns<string, ResourceType, OperationType, RequestOptions, ContainerInternal, PartitionKey?, string, Stream, Action<RequestMessage>, ITrace, CancellationToken>(
+                    client.ClientContext.ProcessResourceOperationStreamAsync);
+
+            return mockContext.Object;
+        }
 
         private Mock<CosmosClientContext> CreateMockClientContext()
         {

@@ -83,6 +83,8 @@ namespace Microsoft.Azure.Cosmos
                 throw new InvalidOperationException("Cannot commit a distributed read transaction with zero operations. Add at least one ReadItem call before committing.");
             }
 
+            DistributedTransaction.ValidateRequestOptions(requestOptions);
+
             if (Interlocked.CompareExchange(ref this.isCommitInvoked, DistributedTransactionConstants.CommitStarted, DistributedTransactionConstants.CommitNotStarted) != DistributedTransactionConstants.CommitNotStarted)
             {
                 throw new InvalidOperationException(CommitAlreadyCalledMessage);
@@ -90,7 +92,8 @@ namespace Microsoft.Azure.Cosmos
 
             // Snapshot here because the operation helper may defer execution.
             DistributedTransactionOperation[] operations = this.operations.ToArray();
-            DistributedTransactionRequestOptions capturedOptions = (DistributedTransactionRequestOptions)requestOptions?.ShallowCopy();
+            DistributedTransactionRequestOptions capturedOptions = (DistributedTransactionRequestOptions)requestOptions?.ShallowCopy()
+                ?? new DistributedReadTransactionRequestOptions();
 
             return this.clientContext.OperationHelperAsync(
                 operationName: $"{nameof(DistributedReadTransaction)}.{nameof(ExecuteTransactionAsync)}",

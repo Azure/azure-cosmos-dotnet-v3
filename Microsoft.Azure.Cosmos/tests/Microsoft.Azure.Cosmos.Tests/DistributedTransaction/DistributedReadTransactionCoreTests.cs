@@ -1222,6 +1222,38 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [DataTestMethod]
+        [DataRow(true, "etag", null)]
+        [DataRow(true, null, "*")]
+        [DataRow(false, "etag", null)]
+        [DataRow(false, null, "*")]
+        public async Task ExecuteTransactionAsync_RejectsTransactionEtagsBeforeConsumingTransaction(
+            bool read,
+            string ifMatch,
+            string ifNoneMatch)
+        {
+            int helperCalls = 0;
+            Mock<CosmosClientContext> contextMock = this.BuildContextSetup(onOperationHelper: _ => helperCalls++);
+            SetupDispatch(contextMock, (stream, ct) => Task.FromResult(BuildReadSuccessResponse(1)));
+            Cosmos.DistributedTransaction transaction = read
+                ? new DistributedReadTransactionCore(contextMock.Object).ReadItem(BuildMockContainer(), TestPartitionKey, ItemId)
+                : new DistributedWriteTransactionCore(contextMock.Object).DeleteItem(BuildMockContainer(), TestPartitionKey, ItemId);
+            DistributedTransactionRequestOptions options = read
+                ? new DistributedReadTransactionRequestOptions()
+                : new DistributedTransactionRequestOptions();
+            options.IfMatchEtag = ifMatch;
+            options.IfNoneMatchEtag = ifNoneMatch;
+
+            ArgumentException error = Assert.ThrowsException<ArgumentException>(
+                () => transaction.ExecuteTransactionAsync(options));
+
+            Assert.AreEqual("requestOptions", error.ParamName);
+            StringAssert.Contains(error.Message, nameof(DistributedTransactionItemRequestOptions));
+            Assert.AreEqual(0, helperCalls);
+            using DistributedTransactionResponse response = await transaction.ExecuteTransactionAsync();
+            Assert.IsTrue(response.IsSuccessStatusCode);
+        }
+
+        [DataTestMethod]
         [DataRow(true, false)]
         [DataRow(true, true)]
         [DataRow(false, false)]
@@ -1242,8 +1274,12 @@ namespace Microsoft.Azure.Cosmos.Tests
             DistributedReadTransactionRequestOptions options = new DistributedReadTransactionRequestOptions
             {
                 IfExists = ifExists,
-                IfMatchEtag = "envelope-etag",
-                AddRequestHeaders = headers => headers["x-ms-test-envelope"] = "captured",
+                ThroughputBucket = 1,
+                AddRequestHeaders = headers =>
+                {
+                    headers["x-ms-test-envelope"] = "captured";
+                    Assert.IsNull(headers["x-ms-cosmos-if-exists"], "The SDK must apply the read policy after custom headers.");
+                },
             };
             DistributedTransactionItemRequestOptions itemOptions = new DistributedTransactionItemRequestOptions
             {
@@ -1272,7 +1308,8 @@ namespace Microsoft.Azure.Cosmos.Tests
             }, onRequest: request =>
             {
                 Assert.AreEqual(read ? (ifExists ? "true" : "false") : null, request.Headers["x-ms-cosmos-if-exists"]);
-                Assert.AreEqual("envelope-etag", request.Headers[HttpConstants.HttpHeaders.IfMatch]);
+                Assert.AreEqual("1", request.Headers[HttpConstants.HttpHeaders.ThroughputBucket]);
+                Assert.IsNull(request.Headers[HttpConstants.HttpHeaders.IfMatch]);
                 Assert.AreEqual("captured", request.Headers["x-ms-test-envelope"]);
                 Assert.IsNull(request.Headers[HttpConstants.HttpHeaders.SessionToken], "Item session tokens belong in the operation body.");
             }, onRequestOptions: captured => Assert.AreSame(helperOptions, captured));
@@ -1286,7 +1323,7 @@ namespace Microsoft.Azure.Cosmos.Tests
                 Assert.AreNotSame(options, helperOptions);
                 Assert.IsInstanceOfType(helperOptions, typeof(DistributedReadTransactionRequestOptions));
                 options.IfExists = !ifExists;
-                options.IfMatchEtag = "changed";
+                options.ThroughputBucket = 2;
                 options.AddRequestHeaders = headers => headers["x-ms-test-envelope"] = "changed";
             }
             finally

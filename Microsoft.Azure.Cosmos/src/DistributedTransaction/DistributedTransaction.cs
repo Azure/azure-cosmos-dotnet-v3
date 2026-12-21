@@ -63,10 +63,21 @@ namespace Microsoft.Azure.Cosmos
         /// When passing only a cancellation token, use a typed token or a named argument rather than
         /// an untyped <see langword="default"/> literal to distinguish the overloads.
         /// </remarks>
+        /// <exception cref="ArgumentException">A transaction-level ETag was supplied. Set ETags on <see cref="DistributedTransactionItemRequestOptions"/> instead. The transaction can be submitted again with corrected options.</exception>
         /// <exception cref="InvalidOperationException">Thrown if the transaction has no operations or the same transaction instance is submitted again after execution has started.</exception>
         /// <exception cref="OperationCanceledException">Thrown when cancellation is observed before or during execution. A write transaction may still have committed.</exception>
         public abstract Task<DistributedTransactionResponse> ExecuteTransactionAsync(
             DistributedTransactionRequestOptions requestOptions,
             CancellationToken cancellationToken = default);
+
+        internal static void ValidateRequestOptions(DistributedTransactionRequestOptions requestOptions)
+        {
+            if (requestOptions?.IfMatchEtag != null || requestOptions?.IfNoneMatchEtag != null)
+            {
+                throw new ArgumentException(
+                    $"IfMatchEtag and IfNoneMatchEtag are not supported at the transaction level. Set them on {nameof(DistributedTransactionItemRequestOptions)} for each operation instead.",
+                    nameof(requestOptions));
+            }
+        }
     }
 }

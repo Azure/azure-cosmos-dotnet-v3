@@ -261,8 +261,7 @@ namespace Microsoft.Azure.Cosmos
                         requestEnricher: requestMessage => DistributedTransactionCommitter.EnrichRequestMessage(
                             requestMessage,
                             idempotencyToken,
-                            dispatchTracker,
-                            this.requestOptions),
+                            dispatchTracker),
                         trace: attemptTrace,
                         cancellationToken: cancellationToken);
 
@@ -289,23 +288,13 @@ namespace Microsoft.Azure.Cosmos
         private static void EnrichRequestMessage(
             RequestMessage requestMessage,
             Guid idempotencyToken,
-            DistributedTransactionDispatchTracker dispatchTracker,
-            DistributedTransactionRequestOptions requestOptions)
+            DistributedTransactionDispatchTracker dispatchTracker)
         {
             // Set DTC-specific headers
             requestMessage.Headers.Add(HttpConstants.HttpHeaders.IdempotencyToken, idempotencyToken.ToString());
             requestMessage.Headers.Add(HttpConstants.HttpHeaders.OperationType, requestMessage.OperationType.ToOperationTypeString());
             requestMessage.Headers.Add(HttpConstants.HttpHeaders.ResourceType, requestMessage.ResourceType.ToResourceTypeString());
             requestMessage.UseGatewayMode = true;
-
-            if (requestMessage.OperationType == OperationType.Read &&
-                requestMessage.ResourceType == ResourceType.DistributedTransactionBatch)
-            {
-                requestMessage.Headers[DistributedTransactionConstants.IfExists] =
-                    requestOptions is DistributedReadTransactionRequestOptions readOptions && readOptions.IfExists
-                        ? "true"
-                        : "false";
-            }
 
             requestMessage.DistributedTransactionDispatchTracker = dispatchTracker;
         }

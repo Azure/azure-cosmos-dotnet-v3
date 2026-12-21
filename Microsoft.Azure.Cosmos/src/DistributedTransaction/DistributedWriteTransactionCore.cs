@@ -314,6 +314,8 @@ namespace Microsoft.Azure.Cosmos
                 throw new InvalidOperationException("Cannot commit a distributed write transaction with zero operations. Add at least one write operation before committing.");
             }
 
+            DistributedTransaction.ValidateRequestOptions(requestOptions);
+
             if (Interlocked.CompareExchange(ref this.isCommitInvoked, DistributedTransactionConstants.CommitStarted, DistributedTransactionConstants.CommitNotStarted) != DistributedTransactionConstants.CommitNotStarted)
             {
                 throw new InvalidOperationException(CommitAlreadyCalledMessage);

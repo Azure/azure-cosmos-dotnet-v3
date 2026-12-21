@@ -35,6 +35,14 @@ namespace Microsoft.Azure.Cosmos
                 // Custom headers must not invalidate replay and token-rotation decisions.
                 request.Headers[HttpConstants.HttpHeaders.IdempotencyToken] = idempotencyToken;
             }
+
+            if (request.ResourceType == ResourceType.DistributedTransactionBatch && request.OperationType == OperationType.Read)
+            {
+                request.Headers[DistributedTransactionConstants.IfExists] =
+                    this is DistributedReadTransactionRequestOptions readOptions && readOptions.IfExists
+                        ? "true"
+                        : "false";
+            }
         }
     }
 }

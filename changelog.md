@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
-- [6320](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6320) Distributed Transactions (preview): Added request options that apply to an entire transaction. Set `DistributedReadTransactionRequestOptions.IfExists` to `true` to allow missing items in a read transaction; those items return HTTP 204 instead of failing the transaction.
+- [6320](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6320) Distributed Transactions (preview): Added request options that apply to an entire transaction. Set `DistributedReadTransactionRequestOptions.IfExists` to `true` to allow missing items in a read transaction; those items return HTTP 204 instead of failing the transaction. Set `IfMatchEtag` and `IfNoneMatchEtag` on individual operations; transaction-level ETags are rejected before sending the request.
 - [6150](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6150) Query: Adds `COMBINEDSCORE` support to rank full-text search results by a weighted sum of scores.
 
 - [6196](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6196) Added preview APIs to prepare feed-range ownership once and perform repeated synchronous partition-key lookups. `Container.CreateFeedRangeOwnershipContextAsync` captures and validates caller-supplied ranges and partition-key metadata without changing the source order. `Container.GetFeedRangeForPartitionKey` reuses that context on the same container instance, returning the original owning range or null without repeating preparation or accessing metadata. Create a new context when the assignment or metadata changes; lookups do not refresh physical partition ownership.
@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Breaking Changes
 
 - [6320](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6320) Distributed Transactions (preview): Renamed per-item request options from `DistributedTransactionRequestOptions` to `DistributedTransactionItemRequestOptions`. Update references to the renamed type; its properties and behavior are unchanged.
+- [6320](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6320) Distributed Transactions (preview): Custom implementations and test doubles derived from `DistributedTransaction` must also override the new abstract overload `ExecuteTransactionAsync(DistributedTransactionRequestOptions, CancellationToken)`.
 
 #### Bugs Fixed
 
