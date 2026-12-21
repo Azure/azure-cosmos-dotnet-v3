@@ -18,6 +18,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Newtonsoft.Json;
     using Formatting = Newtonsoft.Json.Formatting;
+    using HttpConstants = Microsoft.Azure.Documents.HttpConstants;
     using IClientSideRequestStatistics = Microsoft.Azure.Documents.IClientSideRequestStatistics;
     using ResourceId = Microsoft.Azure.Documents.ResourceId;
     using ServerStoreModel = Microsoft.Azure.Documents.ServerStoreModel;
@@ -73,7 +74,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             using ProviderTestContext context = new ProviderTestContext(collections);
 
-            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(2, context.ResolveCount);
             Assert.AreEqual(3, metadata.Count());
@@ -103,10 +104,54 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             Dictionary<string, ContainerProperties> collections = new Dictionary<string, ContainerProperties>();
             using ProviderTestContext context = new ProviderTestContext(collections);
 
-            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(0, metadata.Count());
             Assert.AreEqual(0, context.ResolveCount);
+        }
+
+        [TestMethod]
+        public async Task ForcedRefreshUsesFreshSourceAndCandidateMetadata()
+        {
+            ContainerProperties staleSource = CreateSource();
+            staleSource.MaterializedViews = new[]
+            {
+                new MaterializedViewProperties { ResourceId = GsiARid },
+            };
+            ContainerProperties freshSource = CreateSource();
+            freshSource.MaterializedViews = new[]
+            {
+                new MaterializedViewProperties { ResourceId = GsiBRid },
+            };
+            Dictionary<string, ContainerProperties> collections = new Dictionary<string, ContainerProperties>
+            {
+                [SourceRid] = staleSource,
+                [GsiARid] = CreateMaterializedView(GsiARid, "SELECT c.id, c.region FROM c", "/region"),
+                [GsiBRid] = CreateMaterializedView(GsiBRid, "SELECT c.id, c.category FROM c", "/category"),
+            };
+            using ProviderTestContext context = new ProviderTestContext(collections);
+
+            await context.ResolveCollectionByRidAsync(SourceRid);
+            await context.ResolveCollectionByRidAsync(GsiBRid);
+            await context.Provider.GetSecondaryIndexMetadataAsync(staleSource, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
+
+            collections[SourceRid] = freshSource;
+            collections[GsiBRid] = CreateMaterializedView(
+                GsiBRid,
+                "SELECT c.id, c.region AS refreshedRegion FROM c",
+                "/region");
+
+            IEnumerable<ISecondaryIndexMetadata> refreshed = await context.Provider.GetSecondaryIndexMetadataAsync(
+                staleSource,
+                forceRefresh: true,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+
+            ISecondaryIndexMetadata metadata = refreshed.Single();
+            Assert.AreEqual(GsiBRid, metadata.Rid);
+            Assert.IsTrue(metadata.IncludedProperties.ContainsKey("refreshedRegion"));
+            Assert.IsFalse(metadata.IncludedProperties.ContainsKey("category"));
+            Assert.AreEqual(5, context.ResolveCount);
         }
 
         [TestMethod]
@@ -115,7 +160,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             using ProviderTestContext context = new ProviderTestContext(new Dictionary<string, ContainerProperties>());
 
             ArgumentNullException exception = await Assert.ThrowsExceptionAsync<ArgumentNullException>(() =>
-                context.Provider.GetSecondaryIndexMetadataAsync(null, NoOpTrace.Singleton, CancellationToken.None));
+                context.Provider.GetSecondaryIndexMetadataAsync(null, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None));
 
             Assert.AreEqual("source", exception.ParamName);
             Assert.AreEqual(0, context.ResolveCount);
@@ -127,7 +172,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             using ProviderTestContext context = new ProviderTestContext(new Dictionary<string, ContainerProperties>());
 
             ArgumentException exception = await Assert.ThrowsExceptionAsync<ArgumentException>(() =>
-                context.Provider.GetSecondaryIndexMetadataAsync(new ContainerProperties("source", "/pk"), NoOpTrace.Singleton, CancellationToken.None));
+                context.Provider.GetSecondaryIndexMetadataAsync(new ContainerProperties("source", "/pk"), forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None));
 
             Assert.AreEqual("source", exception.ParamName);
             Assert.AreEqual(0, context.ResolveCount);
@@ -141,7 +186,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             cancellationSource.Cancel();
 
             await Assert.ThrowsExceptionAsync<OperationCanceledException>(() =>
-                context.Provider.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, cancellationSource.Token));
+                context.Provider.GetSecondaryIndexMetadataAsync(CreateSource(), forceRefresh: false, NoOpTrace.Singleton, cancellationSource.Token));
 
             Assert.AreEqual(0, context.ResolveCount);
         }
@@ -167,7 +212,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 };
             using ProviderTestContext context = new ProviderTestContext(collections);
 
-            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(0, metadata.Count());
             Assert.AreEqual(1, context.ResolveCount);
@@ -218,7 +263,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
                 };
             using ProviderTestContext context = new ProviderTestContext(collections);
 
-            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> metadata = await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreEqual(3, context.ResolveCount);
             Assert.AreEqual(2, metadata.Count());
@@ -324,7 +369,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             };
 
             using ProviderTestContext context = new ProviderTestContext(collections);
-            return await context.Provider.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            return await context.Provider.GetSecondaryIndexMetadataAsync(source, forceRefresh: false, NoOpTrace.Singleton, CancellationToken.None);
         }
 
         private static ContainerProperties CreateSource(string partitionKeyPath = "/tenantId")
@@ -424,6 +469,16 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             public SecondaryIndexMetadataProvider Provider { get; }
 
             public int ResolveCount => this.collectionCache.ResolveCount;
+
+            public Task<ContainerProperties> ResolveCollectionByRidAsync(string resourceId)
+            {
+                return this.collectionCache.ResolveByRidAsync(
+                    HttpConstants.Versions.CurrentVersion,
+                    resourceId,
+                    NoOpTrace.Singleton,
+                    clientSideRequestStatistics: null,
+                    CancellationToken.None);
+            }
 
             public void Dispose()
             {

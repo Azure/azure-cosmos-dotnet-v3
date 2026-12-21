@@ -6,44 +6,244 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 {
     using System;
     using System.Collections.Generic;
+    using System.Linq;
+    using System.Net;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting;
     using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
-    using System.Linq;
     using PartitionKeyDefinition = Microsoft.Azure.Documents.PartitionKeyDefinition;
 
     [TestClass]
     public class SecondaryIndexMetadataCacheTests
     {
-        [TestMethod]
-        public async Task CacheCoalescesConcurrentPopulationAndReusesEmptySnapshot()
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task CacheReusesSnapshotBeforeExpiration(bool hasIndexes)
         {
             ContainerProperties source = CreateSource();
-            TaskCompletionSource<bool> releaseProvider = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            TestProvider provider = new TestProvider(async (container, _, _) =>
+            TestProvider provider = new TestProvider((container, _, _) =>
             {
                 Assert.AreSame(source, container);
-                await releaseProvider.Task;
-                return Array.Empty<ISecondaryIndexMetadata>();
+                return Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(
+                    hasIndexes
+                        ? new[] { CreateMetadata("gsi") }
+                        : Array.Empty<ISecondaryIndexMetadata>());
             });
-            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
+            TestClock clock = new TestClock();
+            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider, utcNowProvider: clock.GetUtcNow);
 
-            Task<IEnumerable<ISecondaryIndexMetadata>> first = cache.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
-            Task<IEnumerable<ISecondaryIndexMetadata>> second = cache.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, CancellationToken.None);
-
-            releaseProvider.SetResult(true);
-            await Task.WhenAll(first, second);
-            IEnumerable<ISecondaryIndexMetadata> third = await cache.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(
+                source,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+            clock.Advance(SecondaryIndexMetadataCache.SnapshotTimeToLive - TimeSpan.FromTicks(1));
+            IEnumerable<ISecondaryIndexMetadata> second = await cache.GetSecondaryIndexMetadataAsync(
+                CreateSource(),
+                NoOpTrace.Singleton,
+                CancellationToken.None);
 
             Assert.AreEqual(1, provider.CallCount);
-            Assert.AreSame(first.Result, second.Result);
-            Assert.AreSame(first.Result, third);
+            Assert.AreSame(first, second);
+            Assert.AreEqual(hasIndexes ? 1 : 0, second.Count());
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task SnapshotRefreshesAtExpiration(bool hasIndexes)
+        {
+            TestProvider provider = new TestProvider((_, _, _) =>
+                Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(
+                    hasIndexes
+                        ? new[] { CreateMetadata($"gsi{providerCallSequence++}") }
+                        : Array.Empty<ISecondaryIndexMetadata>()));
+            TestClock clock = new TestClock();
+            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider, utcNowProvider: clock.GetUtcNow);
+
+            IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(
+                CreateSource(),
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+            clock.Advance(SecondaryIndexMetadataCache.SnapshotTimeToLive);
+            IEnumerable<ISecondaryIndexMetadata> refreshed = await cache.GetSecondaryIndexMetadataAsync(
+                CreateSource(),
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+
+            Assert.AreEqual(2, provider.CallCount);
+            if (hasIndexes)
+            {
+                Assert.AreNotSame(first, refreshed);
+            }
         }
 
         [TestMethod]
-        public async Task ForceRefreshAndInvalidationReplaceWholeSnapshot()
+        public async Task SourceMembershipChangeRefreshesBeforeExpiration()
+        {
+            ContainerProperties initialSource = CreateSource();
+            ContainerProperties updatedSource = CreateSource();
+            updatedSource.MaterializedViews = new[]
+            {
+                new MaterializedViewProperties { ResourceId = "gsiRid" },
+            };
+            TestProvider provider = new TestProvider((_, _, _) =>
+                Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(new[] { CreateMetadata($"gsi{providerCallSequence++}") }));
+            TestClock clock = new TestClock();
+            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider, utcNowProvider: clock.GetUtcNow);
+
+            IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(
+                initialSource,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+            IEnumerable<ISecondaryIndexMetadata> refreshed = await cache.GetSecondaryIndexMetadataAsync(
+                updatedSource,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+
+            Assert.AreEqual(2, provider.CallCount);
+            Assert.AreEqual("gsi0", first.Single().Rid);
+            Assert.AreEqual("gsi1", refreshed.Single().Rid);
+        }
+
+        [TestMethod]
+        public async Task ConcurrentMembershipChangeStartsIndependentDiscovery()
+        {
+            ContainerProperties initialSource = CreateSource();
+            ContainerProperties updatedSource = CreateSource();
+            updatedSource.MaterializedViews = new[]
+            {
+                new MaterializedViewProperties { ResourceId = "gsiRid" },
+            };
+            TaskCompletionSource<bool> initialDiscoveryStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> releaseInitialDiscovery = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TestProvider provider = new TestProvider(async (source, _, _) =>
+            {
+                if (ReferenceEquals(source, initialSource))
+                {
+                    initialDiscoveryStarted.SetResult(true);
+                    await releaseInitialDiscovery.Task;
+                    return new[] { CreateMetadata("initialGsi") };
+                }
+
+                return new[] { CreateMetadata("updatedGsi") };
+            });
+            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
+
+            Task<IEnumerable<ISecondaryIndexMetadata>> initialDiscovery = cache.GetSecondaryIndexMetadataAsync(
+                initialSource,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+            await initialDiscoveryStarted.Task;
+            IEnumerable<ISecondaryIndexMetadata> updated = await cache.GetSecondaryIndexMetadataAsync(
+                updatedSource,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+            releaseInitialDiscovery.SetResult(true);
+            await initialDiscovery;
+            IEnumerable<ISecondaryIndexMetadata> cached = await cache.GetSecondaryIndexMetadataAsync(
+                updatedSource,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+
+            Assert.AreEqual("updatedGsi", updated.Single().Rid);
+            Assert.AreSame(updated, cached);
+            Assert.AreEqual(2, provider.CallCount);
+        }
+
+        [TestMethod]
+        public async Task ExpiredRefreshFailureEvictsStaleSnapshotAndIsNotCached()
+        {
+            List<bool> forceRefreshes = new List<bool>();
+            CosmosException refreshException = new CosmosException(
+                "refresh failed",
+                HttpStatusCode.ServiceUnavailable,
+                0,
+                "activity",
+                requestCharge: 0);
+            TestProvider provider = new TestProvider((_, _, _, forceRefresh) =>
+            {
+                forceRefreshes.Add(forceRefresh);
+                if (forceRefresh && providerCallSequence++ == 0)
+                {
+                    throw refreshException;
+                }
+
+                return Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(new[] { CreateMetadata($"gsi{providerCallSequence}") });
+            });
+            TestClock clock = new TestClock();
+            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider, utcNowProvider: clock.GetUtcNow);
+
+            IEnumerable<ISecondaryIndexMetadata> initial = await cache.GetSecondaryIndexMetadataAsync(
+                CreateSource(),
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+            clock.Advance(SecondaryIndexMetadataCache.SnapshotTimeToLive);
+
+            CosmosException exception =
+                await Assert.ThrowsExceptionAsync<CosmosException>(() =>
+                    cache.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, CancellationToken.None));
+            IEnumerable<ISecondaryIndexMetadata> recovered = await cache.GetSecondaryIndexMetadataAsync(
+                CreateSource(),
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+
+            Assert.AreEqual(refreshException.StatusCode, exception.StatusCode);
+            Assert.AreEqual(refreshException.ActivityId, exception.ActivityId);
+            Assert.AreEqual(3, provider.CallCount);
+            Assert.AreNotSame(initial, recovered);
+            CollectionAssert.AreEqual(new[] { false, true, false }, forceRefreshes);
+        }
+
+        [TestMethod]
+        public async Task FailedRefreshDoesNotRemoveSnapshotPopulatedAfterInvalidation()
+        {
+            TaskCompletionSource<bool> refreshStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> releaseRefresh = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TestProvider provider = new TestProvider(async (_, _, _, forceRefresh) =>
+            {
+                if (forceRefresh)
+                {
+                    refreshStarted.SetResult(true);
+                    await releaseRefresh.Task;
+                    throw new InvalidOperationException("refresh failed");
+                }
+
+                return new[] { CreateMetadata($"gsi{providerCallSequence++}") };
+            });
+            TestClock clock = new TestClock();
+            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider, utcNowProvider: clock.GetUtcNow);
+            ContainerProperties source = CreateSource();
+
+            await cache.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
+            clock.Advance(SecondaryIndexMetadataCache.SnapshotTimeToLive);
+            Task<IEnumerable<ISecondaryIndexMetadata>> failedRefresh = cache.GetSecondaryIndexMetadataAsync(
+                source,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+            await refreshStarted.Task;
+
+            cache.Invalidate(source.ResourceId);
+            IEnumerable<ISecondaryIndexMetadata> replacement = await cache.GetSecondaryIndexMetadataAsync(
+                source,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+            releaseRefresh.SetResult(true);
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(async () => await failedRefresh);
+            IEnumerable<ISecondaryIndexMetadata> cached = await cache.GetSecondaryIndexMetadataAsync(
+                source,
+                NoOpTrace.Singleton,
+                CancellationToken.None);
+
+            Assert.AreSame(replacement, cached);
+            Assert.AreEqual("gsi1", cached.Single().Rid);
+            Assert.AreEqual(3, provider.CallCount);
+        }
+
+        [TestMethod]
+        public async Task InvalidationReplacesWholeSnapshot()
         {
             ContainerProperties source = CreateSource();
             ContainerProperties updatedSource = CreateSource();
@@ -57,21 +257,17 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
             IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
             IEnumerable<ISecondaryIndexMetadata> cached = await cache.GetSecondaryIndexMetadataAsync(updatedSource, NoOpTrace.Singleton, CancellationToken.None);
-            IEnumerable<ISecondaryIndexMetadata> refreshed = await cache.GetSecondaryIndexMetadataAsync(updatedSource, NoOpTrace.Singleton, CancellationToken.None, forceRefresh: true);
 
             cache.Invalidate(source.ResourceId);
             IEnumerable<ISecondaryIndexMetadata> repopulated = await cache.GetSecondaryIndexMetadataAsync(updatedSource, NoOpTrace.Singleton, CancellationToken.None);
 
             Assert.AreSame(first, cached);
-            Assert.AreNotSame(first, refreshed);
-            Assert.AreNotSame(refreshed, repopulated);
-            Assert.AreEqual(3, provider.CallCount);
+            Assert.AreNotSame(first, repopulated);
+            Assert.AreEqual(2, provider.CallCount);
             Assert.AreEqual("gsi0", first.ElementAt(0).Rid);
-            Assert.AreEqual("gsi1", refreshed.ElementAt(0).Rid);
-            Assert.AreEqual("gsi2", repopulated.ElementAt(0).Rid);
+            Assert.AreEqual("gsi1", repopulated.ElementAt(0).Rid);
             Assert.AreSame(source, discoveredSources[0]);
             Assert.AreSame(updatedSource, discoveredSources[1]);
-            Assert.AreSame(updatedSource, discoveredSources[2]);
         }
 
         [TestMethod]
@@ -168,20 +364,6 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         }
 
         [TestMethod]
-        public async Task NullProviderResultIsReturnedAndNotReused()
-        {
-            TestProvider provider = new TestProvider((_, _, _) => Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(null));
-            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
-
-            IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, CancellationToken.None);
-            IEnumerable<ISecondaryIndexMetadata> second = await cache.GetSecondaryIndexMetadataAsync(CreateSource(), NoOpTrace.Singleton, CancellationToken.None);
-
-            Assert.IsNull(first);
-            Assert.IsNull(second);
-            Assert.AreEqual(2, provider.CallCount);
-        }
-
-        [TestMethod]
         public async Task CallerCancellationIsForwarded()
         {
             TestProvider provider = new TestProvider((_, _, cancellationToken) =>
@@ -230,23 +412,51 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
 
         private sealed class TestProvider : ISecondaryIndexMetadataProvider
         {
-            private readonly Func<ContainerProperties, ITrace, CancellationToken, Task<IReadOnlyList<ISecondaryIndexMetadata>>> callback;
+            private readonly Func<ContainerProperties, ITrace, CancellationToken, bool, Task<IReadOnlyList<ISecondaryIndexMetadata>>> callback;
+            private int callCount;
 
             public TestProvider(Func<ContainerProperties, ITrace, CancellationToken, Task<IReadOnlyList<ISecondaryIndexMetadata>>> callback)
+                : this((source, trace, cancellationToken, _) => callback(source, trace, cancellationToken))
+            {
+            }
+
+            public TestProvider(Func<ContainerProperties, ITrace, CancellationToken, bool, Task<IReadOnlyList<ISecondaryIndexMetadata>>> callback)
             {
                 this.callback = callback;
             }
 
-            public int CallCount { get; private set; }
+            public int CallCount => Volatile.Read(ref this.callCount);
 
-            public Task<IEnumerable<ISecondaryIndexMetadata>> GetSecondaryIndexMetadataAsync(
+            public async Task<IEnumerable<ISecondaryIndexMetadata>> GetSecondaryIndexMetadataAsync(
                 ContainerProperties source,
+                bool forceRefresh,
                 ITrace trace,
                 CancellationToken cancellationToken)
             {
-                this.CallCount++;
-                return this.callback(source, trace, cancellationToken).ContinueWith(t => (IEnumerable<ISecondaryIndexMetadata>)t.Result, cancellationToken);
+                Interlocked.Increment(ref this.callCount);
+                return await this.callback(source, trace, cancellationToken, forceRefresh);
             }
         }
+
+        private sealed class TestClock
+        {
+            public TestClock()
+            {
+                this.UtcNow = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            }
+
+            private DateTime UtcNow { get; set; }
+
+            public DateTime GetUtcNow()
+            {
+                return this.UtcNow;
+            }
+
+            public void Advance(TimeSpan duration)
+            {
+                this.UtcNow += duration;
+            }
+        }
+
     }
 }

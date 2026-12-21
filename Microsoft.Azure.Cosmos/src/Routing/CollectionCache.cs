@@ -250,7 +250,8 @@ namespace Microsoft.Azure.Cosmos.Common
             string resourceId,
             ITrace trace,
             IClientSideRequestStatistics clientSideRequestStatistics,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool forceRefresh = false)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -268,7 +269,8 @@ namespace Microsoft.Azure.Cosmos.Common
                              (string currentKey, DateTime currentValue) => currentTime);
                     return collection;
                 },
-                cancellationToken);
+                cancellationToken,
+                forceRefresh);
         }
 
         internal virtual async Task<ContainerProperties> ResolveByNameAsync(
