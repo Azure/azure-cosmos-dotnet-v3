@@ -18,7 +18,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// <summary>
         /// Ut8JsonReader/Writer
         /// </summary>
-        /// <remarks>Available with .NET8.0 package only.</remarks>
+        /// <remarks>Available in the .NET 10 and .NET 11 assets only.</remarks>
         Stream,
 #endif
     }

@@ -26,7 +26,7 @@ and **Stream** (pooled, ArrayPool-backed) JSON processors across different docum
 ### Parameters
 
 - **DocumentSizeInKb**: `1`, `10`, `100` — embedded JSON test documents
-- **Processor**: `Newtonsoft` (baseline), `Stream` (pooled/ArrayPool-backed, requires .NET 8+)
+- **Processor**: `Newtonsoft` (baseline), `Stream` (pooled/ArrayPool-backed, available on both benchmark targets)
 
 ## Running the Benchmarks
 
@@ -34,14 +34,16 @@ and **Stream** (pooled, ArrayPool-backed) JSON processors across different docum
 cd Microsoft.Azure.Cosmos.Encryption.Custom\tests\Microsoft.Azure.Cosmos.Encryption.Custom.Performance.Tests
 
 # Run all benchmarks (both processors; ShortRun for faster iteration)
-dotnet run -c Release --framework net8.0 -- --job Short
+dotnet run -c Release --framework net10.0 -- --job Short
 
 # Full MediumRun (default, tighter confidence intervals)
-dotnet run -c Release --framework net8.0
+dotnet run -c Release --framework net10.0
 
 # Filter to specific benchmarks
-dotnet run -c Release --framework net8.0 -- --filter "*Encrypt*"
+dotnet run -c Release --framework net10.0 -- --filter "*Encrypt*"
 ```
+
+Use `--framework net11.0` to run the same benchmarks on .NET 11.
 
 ## Reading the Results
 
@@ -97,7 +99,7 @@ times are materially more representative.
 - The `EncryptToProvidedStream` benchmark only works with the `Stream` processor. When run with
   `Newtonsoft`, it reports `NA` (this is a product limitation — Newtonsoft's adapter does not
   implement write-into-provided-stream). `DecryptToProvidedStream` works with both processors.
-- The `Stream` processor requires **.NET 8 or newer** (`net8.0+` target).
+- The `Stream` processor is available in the `net10.0` and `net11.0` library assets, not `netstandard2.0`.
 
 ## Latest Results
 
