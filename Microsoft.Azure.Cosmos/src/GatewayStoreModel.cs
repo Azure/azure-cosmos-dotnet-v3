@@ -83,9 +83,9 @@ namespace Microsoft.Azure.Cosmos
                 this.endpointManager);
             try
             {
-                if (request.ResourceType.Equals(ResourceType.Document) &&
-                this.endpointManager.TryGetLocationForGatewayDiagnostics(request.RequestContext.LocationEndpointToRoute, out string regionName))
+                if (request.ResourceType.Equals(ResourceType.Document))
                 {
+                    this.endpointManager.TryGetLocationForGatewayDiagnostics(request.RequestContext.LocationEndpointToRoute, out string regionName);
                     request.RequestContext.RegionName = regionName;
                 }
 
