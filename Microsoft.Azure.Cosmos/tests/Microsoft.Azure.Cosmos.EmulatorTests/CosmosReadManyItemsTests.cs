@@ -956,10 +956,8 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             // in parallel (Task.Run + Task.WhenAll). When the fast path fails on one PP and
             // the query path succeeds on another, the behavior we want to pin is:
             //
-            //   * Both paths actually dispatch (CancelCancellationToken in
-            //     GeneratePointReadResponseForPartitionAsync's failure branch creates a
-            //     linked CTS and cancels only that linked source -- it does NOT cancel the
-            //     sibling query task), so counters reliably show ReadCount==1, QueryCount==1.
+            //   * Let the query succeed before failing the point read. Otherwise cancellation
+            //     can prevent the query from reaching the handler at all.
             //   * CombineFeedResponseFromQueryResponses<T> calls EnsureSuccessStatusCode
             //     on each per-partition response; the failed one throws regardless of
             //     iteration order, surfacing the fast-path failure as a CosmosException.
@@ -970,7 +968,8 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             const int distinctiveSubStatus = 1007;
             FailingReadStatusCodeHandler failing = new FailingReadStatusCodeHandler(
                 HttpStatusCode.BadRequest,
-                distinctiveSubStatus);
+                distinctiveSubStatus,
+                waitForQuery: true);
             CountingReadVsQueryHandler counter = new CountingReadVsQueryHandler();
             CosmosClientBuilder builder = TestCommon.GetDefaultConfiguration();
             // Order matters: counter first so it sees every request (including ones short-
@@ -1245,25 +1244,42 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         {
             private readonly HttpStatusCode statusCode;
             private readonly int subStatusCode;
+            private readonly TaskCompletionSource<bool> querySucceeded;
 
-            public FailingReadStatusCodeHandler(HttpStatusCode statusCode, int subStatusCode)
+            public FailingReadStatusCodeHandler(HttpStatusCode statusCode, int subStatusCode, bool waitForQuery = false)
             {
                 this.statusCode = statusCode;
                 this.subStatusCode = subStatusCode;
+                if (waitForQuery)
+                {
+                    this.querySucceeded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
             }
 
-            public override Task<ResponseMessage> SendAsync(RequestMessage requestMessage,
-                                                            CancellationToken cancellationToken)
+            public override async Task<ResponseMessage> SendAsync(RequestMessage requestMessage,
+                                                                  CancellationToken cancellationToken)
             {
                 if (requestMessage.ResourceType == Documents.ResourceType.Document
                     && requestMessage.OperationType == Documents.OperationType.Read)
                 {
+                    if (this.querySucceeded != null)
+                    {
+                        Assert.IsTrue(await this.querySucceeded.Task.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken));
+                    }
+
                     ResponseMessage failure = new ResponseMessage(this.statusCode, requestMessage, errorMessage: null);
                     failure.Headers.SubStatusCode = (Documents.SubStatusCodes)this.subStatusCode;
-                    return Task.FromResult(failure);
+                    return failure;
                 }
 
-                return base.SendAsync(requestMessage, cancellationToken);
+                ResponseMessage response = await base.SendAsync(requestMessage, cancellationToken);
+                if (requestMessage.ResourceType == Documents.ResourceType.Document
+                    && requestMessage.OperationType == Documents.OperationType.Query)
+                {
+                    this.querySucceeded?.TrySetResult(response.IsSuccessStatusCode);
+                }
+
+                return response;
             }
         }
 
