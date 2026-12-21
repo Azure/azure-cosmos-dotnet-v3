@@ -819,7 +819,7 @@ namespace Microsoft.Azure.Documents
                     readMode: readMode,
                     checkMinLSN: false,
                     forceReadAll: !hasConvergedOnLSN,
-                    leaseNotFoundThreshold: readQuorum));
+                    leaseNotFoundThreshold: readQuorum)); // After LSN convergence, one replica can confirm GCLSN. Keep the secondary 410/1022 threshold at read quorum so it doesn't drop to one with replicaCountToRead.
                 barrierRequestStopWatch.Stop();
                 IList<ReferenceCountedDisposable<StoreResult>> responses = disposableResponses.Value;
                 // Check if all replicas returned 429

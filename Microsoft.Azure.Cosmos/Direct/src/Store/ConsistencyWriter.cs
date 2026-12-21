@@ -54,6 +54,9 @@ Sequence of steps:
         private const int maxNumberOfWriteBarrierReadRetries = 30;
         private const int delayBetweenWriteBarrierCallsInMs = 30;
 
+        // Zero lets the writer confirm lease loss on the primary instead of stopping in StoreReader.
+        private const int writeBarrierLeaseNotFoundThreshold = 0;
+
         private const int maxShortBarrierRetriesForMultiRegion = 4;
         private const int shortbarrierRetryIntervalInMsForMultiRegion = 10;
 
@@ -568,7 +571,7 @@ Sequence of steps:
                     readMode: ReadMode.Strong,
                     checkMinLSN: false,
                     forceReadAll: false,
-                    leaseNotFoundThreshold: 0);
+                    leaseNotFoundThreshold: ConsistencyWriter.writeBarrierLeaseNotFoundThreshold);
 
                 if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
                 {
@@ -690,7 +693,7 @@ Sequence of steps:
                     readMode: ReadMode.Strong,
                     checkMinLSN: false,
                     forceReadAll: false,
-                    leaseNotFoundThreshold: 0);
+                    leaseNotFoundThreshold: ConsistencyWriter.writeBarrierLeaseNotFoundThreshold);
                 barrierRequestStopWatch.Stop();
 
                 // Pivot to primary-only if any 410/1022 seen
