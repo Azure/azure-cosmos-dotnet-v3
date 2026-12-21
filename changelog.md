@@ -19,11 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
+- [6320](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6320) Distributed Transactions (preview): Added request options that apply to an entire transaction. Set `DistributedReadTransactionRequestOptions.IfExists` to `true` to allow missing items in a read transaction; those items return HTTP 204 instead of failing the transaction. Set `IfMatchEtag` and `IfNoneMatchEtag` on individual operations; transaction-level ETags are rejected before sending the request.
 - [6150](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6150) Query: Adds `COMBINEDSCORE` support to rank full-text search results by a weighted sum of scores.
 
 - [6196](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6196) Added preview APIs to prepare feed-range ownership once and perform repeated synchronous partition-key lookups. `Container.CreateFeedRangeOwnershipContextAsync` captures and validates caller-supplied ranges and partition-key metadata without changing the source order. `Container.GetFeedRangeForPartitionKey` reuses that context on the same container instance, returning the original owning range or null without repeating preparation or accessing metadata. Create a new context when the assignment or metadata changes; lookups do not refresh physical partition ownership.
 - [6233](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6233) Query: Updates Linux x64 and ARM64 native query planning to Microsoft.Azure.Cosmos.QueryPlanInterop 1.0.1 and adds opt-in Windows ARM64 support. Set `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=true` before process startup to enable native planning on Linux or Windows ARM64. The existing Linux-only `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX` flag remains supported when `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` is unset; `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` takes precedence if both are set. Windows x64 continues to use ServiceInterop, and unavailable native libraries fallback to gateway planning.
 #### Breaking Changes
+
+- [6320](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6320) Distributed Transactions (preview): Renamed per-item request options from `DistributedTransactionRequestOptions` to `DistributedTransactionItemRequestOptions`. Update references to the renamed type; its properties and behavior are unchanged.
+- [6320](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6320) Distributed Transactions (preview): Custom implementations and test doubles derived from `DistributedTransaction` must also override the new abstract overload `ExecuteTransactionAsync(DistributedTransactionRequestOptions, CancellationToken)`.
 
 #### Bugs Fixed
 

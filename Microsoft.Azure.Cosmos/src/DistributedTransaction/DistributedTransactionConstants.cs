@@ -32,6 +32,8 @@ namespace Microsoft.Azure.Cosmos
         /// </summary>
         internal const string IsDtxCrossRegionRedirect = "x-ms-cosmos-internal-is-dtx-cross-region-redirect";
 
+        internal const string IfExists = "x-ms-cosmos-if-exists";
+
         internal static bool IsDistributedTransactionRequest(OperationType operationType, ResourceType resourceType)
         {
             return (operationType == OperationType.CommitDistributedTransaction

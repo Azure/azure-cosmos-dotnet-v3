@@ -24,7 +24,7 @@ namespace Microsoft.Azure.Cosmos
             string container,
             PartitionKey partitionKey,
             string id = null,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
         {
             this.OperationType = operationType;
             this.OperationIndex = operationIndex;
@@ -51,7 +51,7 @@ namespace Microsoft.Azure.Cosmos
 
         public string DatabaseResourceId { get; internal set; }
 
-        internal DistributedTransactionRequestOptions RequestOptions { get; private set; }
+        internal DistributedTransactionItemRequestOptions RequestOptions { get; private set; }
 
         internal string PartitionKeyJson { get; set; }
 
@@ -71,7 +71,7 @@ namespace Microsoft.Azure.Cosmos
 
         internal virtual void CaptureRequestOptions()
         {
-            this.RequestOptions = (DistributedTransactionRequestOptions)this.RequestOptions?.ShallowCopy();
+            this.RequestOptions = (DistributedTransactionItemRequestOptions)this.RequestOptions?.ShallowCopy();
         }
 
         internal virtual async Task MaterializeResourceAsync(CosmosSerializerCore serializerCore, CancellationToken cancellationToken)
@@ -93,7 +93,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null)
+            DistributedTransactionItemRequestOptions requestOptions = null)
             : base(operationType, operationIndex, database, container, partitionKey, id, requestOptions)
         {
             this.Resource = resource;

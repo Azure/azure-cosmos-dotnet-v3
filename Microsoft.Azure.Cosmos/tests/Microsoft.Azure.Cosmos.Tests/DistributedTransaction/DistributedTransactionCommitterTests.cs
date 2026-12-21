@@ -1569,9 +1569,12 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             Assert.AreEqual((true, true), attempts[0].Tracker.RecordDispatch("East US"));
         }
 
-        [TestMethod]
+        [DataTestMethod]
+        [DataRow("none")]
+        [DataRow("fixed")]
+        [DataRow("changing")]
         [Description("Exercises the production retry-policy wrapper and gateway HTTP transport, recording URI, token, DTX headers, 449 suppression, and payload across inner failover, same-token outer replay, and post-abort rotation.")]
-        public async Task ExecuteTransactionAsync_ThroughProductionGatewayPipeline_RecordsCompleteDispatchSequence()
+        public async Task ExecuteTransactionAsync_ThroughProductionGatewayPipeline_RecordsCompleteDispatchSequence(string customToken)
         {
             Uri accountEndpoint = new Uri("https://account.documents.azure.com/");
             Uri eastEndpoint = new Uri("https://account-eastus.documents.azure.com/");
@@ -1595,6 +1598,8 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 },
             };
             List<(Uri Uri, Guid Token, string IsRetry, string IsCrossRegionRedirect, string NoRetryOn449, byte[] Payload)> dispatches = new();
+            List<Guid> publishedTokens = new();
+            Guid fixedToken = Guid.NewGuid();
             RecordingHttpMessageHandler recordingHandler = new RecordingHttpMessageHandler(async request =>
             {
                 if (request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath == "/")
@@ -1609,6 +1614,11 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 }
 
                 int sendIndex = dispatches.Count;
+                if (customToken != "none")
+                {
+                    Assert.AreEqual("custom", GetRequiredHeader(request, "x-ms-test-envelope"));
+                }
+
                 dispatches.Add((
                     request.RequestUri,
                     Guid.Parse(GetRequiredHeader(request, HttpConstants.HttpHeaders.IdempotencyToken)),
@@ -1664,40 +1674,21 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 },
                 documentClient);
 
-            Mock<CosmosClientContext> mockContext = this.CreateMockClientContext();
-            mockContext
-                .Setup(context => context.ProcessResourceOperationStreamAsync(
-                    It.IsAny<string>(),
-                    It.IsAny<ResourceType>(),
-                    It.IsAny<OperationType>(),
-                    It.IsAny<RequestOptions>(),
-                    It.IsAny<ContainerInternal>(),
-                    It.IsAny<Cosmos.PartitionKey?>(),
-                    It.IsAny<string>(),
-                    It.IsAny<Stream>(),
-                    It.IsAny<Action<RequestMessage>>(),
-                    It.IsAny<ITrace>(),
-                    It.IsAny<CancellationToken>()))
-                .Returns<string, ResourceType, OperationType, RequestOptions, ContainerInternal, Cosmos.PartitionKey?, string, Stream, Action<RequestMessage>, ITrace, CancellationToken>(
-                    (resourceUri, resourceType, operationType, requestOptions, container, partitionKey, itemId, stream, enricher, trace, cancellationToken) =>
-                        client.ClientContext.ProcessResourceOperationStreamAsync(
-                            resourceUri,
-                            resourceType,
-                            operationType,
-                            requestOptions,
-                            container,
-                            partitionKey,
-                            itemId,
-                            stream,
-                            enricher,
-                            trace,
-                            cancellationToken));
-
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 CreateTestOperations(),
-                mockContext.Object,
+                this.CreateGatewayTestContext(client),
                 OperationType.CommitDistributedTransaction,
-                TimeSpan.Zero);
+                TimeSpan.Zero,
+                onDispatch: publishedTokens.Add,
+                requestOptions: customToken == "none" ? null : new DistributedTransactionRequestOptions
+                {
+                    AddRequestHeaders = headers =>
+                    {
+                        headers["x-ms-test-envelope"] = "custom";
+                        headers[HttpConstants.HttpHeaders.IdempotencyToken] =
+                            (customToken == "fixed" ? fixedToken : Guid.NewGuid()).ToString();
+                    },
+                });
 
             using (DistributedTransactionResponse response = await committer.ExecuteTransactionAsync(
                 NoOpTrace.Singleton,
@@ -1707,6 +1698,10 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             }
 
             Assert.AreEqual(4, dispatches.Count);
+            CollectionAssert.AreEqual(
+                new[] { publishedTokens[0], publishedTokens[0], publishedTokens[1], publishedTokens[2] },
+                dispatches.Select(dispatch => dispatch.Token).ToArray(),
+                "Custom headers must not replace the SDK-managed token for any dispatch.");
             CollectionAssert.AreEqual(
                 new[]
                 {
@@ -1737,6 +1732,105 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             {
                 CollectionAssert.AreEqual(dispatches[0].Payload, dispatch.Payload);
             }
+        }
+
+        [DataTestMethod]
+        [DataRow(true, false, HttpStatusCode.NotFound, new int[] { 424, 404 })]
+        [DataRow(true, true, HttpStatusCode.MultiStatus, new int[] { 200, 204 })]
+        [DataRow(false, false, HttpStatusCode.OK, new int[] { 200 })]
+        [DataRow(false, true, HttpStatusCode.OK, new int[] { 200 })]
+        public async Task ExecuteTransactionAsync_EnvelopeOptions_ReachGatewayTransport(
+            bool read,
+            bool ifExists,
+            HttpStatusCode transactionStatus,
+            int[] operationStatuses)
+        {
+            Uri endpoint = new Uri("https://account.documents.azure.com/");
+            AccountProperties accountProperties = new AccountProperties
+            {
+                Consistency = new AccountConsistency { DefaultConsistencyLevel = Cosmos.ConsistencyLevel.Session },
+                ReadLocationsInternal = new System.Collections.ObjectModel.Collection<AccountRegion>
+                {
+                    new AccountRegion { Name = "East US", Endpoint = endpoint.ToString() },
+                },
+                WriteLocationsInternal = new System.Collections.ObjectModel.Collection<AccountRegion>
+                {
+                    new AccountRegion { Name = "East US", Endpoint = endpoint.ToString() },
+                },
+            };
+            int dispatches = 0;
+            RecordingHttpMessageHandler recordingHandler = new RecordingHttpMessageHandler(request =>
+            {
+                if (request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath == "/")
+                {
+                    Assert.IsFalse(request.Headers.Contains("x-ms-cosmos-if-exists"), "Account metadata requests must not carry the read-DTX policy.");
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            Newtonsoft.Json.JsonConvert.SerializeObject(accountProperties),
+                            Encoding.UTF8,
+                            "application/json"),
+                    });
+                }
+
+                dispatches++;
+                Assert.AreEqual("/operations/dtc", request.RequestUri.AbsolutePath);
+                Assert.AreEqual("envelope", GetRequiredHeader(request, "x-ms-test-envelope"));
+                if (read)
+                {
+                    Assert.AreEqual(ifExists ? "true" : "false", GetRequiredHeader(request, "x-ms-cosmos-if-exists"));
+                }
+                else
+                {
+                    Assert.IsFalse(request.Headers.Contains("x-ms-cosmos-if-exists"));
+                }
+
+                return Task.FromResult(CreateHttpResponse(
+                    transactionStatus,
+                    SubStatusCodes.Unknown,
+                    BuildDtcResponseJson(operationStatuses.Select(status => (status, (string)null)).ToArray())));
+            });
+            using DocumentClient documentClient = new DocumentClient(
+                endpoint,
+                MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey,
+                recordingHandler,
+                new ConnectionPolicy { ConnectionMode = ConnectionMode.Gateway });
+            await documentClient.EnsureValidClientAsync(NoOpTrace.Singleton);
+            using CosmosClient client = new CosmosClient(
+                endpoint.ToString(),
+                MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey,
+                new CosmosClientOptions { ConnectionMode = ConnectionMode.Gateway },
+                documentClient);
+
+            List<DistributedTransactionOperation> operations = operationStatuses
+                .Select((_, index) => new DistributedTransactionOperation(
+                    read ? OperationType.Read : OperationType.Delete,
+                    index, DatabaseName, ContainerName, new PartitionKey("pk"), id: $"item-{index}"))
+                .ToList();
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                operations,
+                this.CreateGatewayTestContext(client),
+                read ? OperationType.Read : OperationType.CommitDistributedTransaction,
+                requestOptions: new DistributedReadTransactionRequestOptions
+                {
+                    IfExists = ifExists,
+                    AddRequestHeaders = headers =>
+                    {
+                        headers["x-ms-test-envelope"] = "envelope";
+                        if (read)
+                        {
+                            headers["x-ms-cosmos-if-exists"] = ifExists ? "false" : "true";
+                        }
+                    },
+                });
+
+            using DistributedTransactionResponse response = await committer.ExecuteTransactionAsync(
+                NoOpTrace.Singleton, CancellationToken.None);
+
+            Assert.AreEqual(!read || ifExists, response.IsSuccessStatusCode);
+            Assert.AreEqual(transactionStatus, response.StatusCode);
+            CollectionAssert.AreEqual(operationStatuses, response.Select(result => (int)result.StatusCode).ToArray());
+            Assert.AreEqual(1, dispatches);
         }
 
         /// <summary>
@@ -2447,7 +2541,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         // ─── Per-operation session token tests ────────────────────────────────
 
         [TestMethod]
-        [Description("A SessionToken set on DistributedTransactionRequestOptions is propagated to the operation's SessionToken field and serialized in the request body JSON.")]
+        [Description("A SessionToken set on DistributedTransactionItemRequestOptions is propagated to the operation's SessionToken field and serialized in the request body JSON.")]
         public async Task ExecuteTransactionAsync_PerOperationSessionToken_IsSerializedInRequestBody()
         {
             const string expectedToken = "0:1#9#4=8#5=7";
@@ -2485,7 +2579,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     ContainerName,
                     new PartitionKey("pk1"),
                     id: "doc1",
-                    requestOptions: new DistributedTransactionRequestOptions { SessionToken = expectedToken })
+                    requestOptions: new DistributedTransactionItemRequestOptions { SessionToken = expectedToken })
             };
 
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(operations, mockContext.Object, OperationType.CommitDistributedTransaction);
@@ -2539,7 +2633,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         [DataRow("", DisplayName = "Empty string session token")]
         [DataRow(" ", DisplayName = "Single space session token")]
         [DataRow("   ", DisplayName = "Multi-space session token")]
-        [Description("A whitespace-only or empty SessionToken on DistributedTransactionRequestOptions must be treated as absent and must not appear in the serialized request body.")]
+        [Description("A whitespace-only or empty SessionToken on DistributedTransactionItemRequestOptions must be treated as absent and must not appear in the serialized request body.")]
         public async Task ExecuteTransactionAsync_WhitespaceOrEmptyPerOperationSessionToken_OmitsFieldFromRequestBody(string sessionToken)
         {
             byte[] capturedBody = null;
@@ -2576,7 +2670,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     ContainerName,
                     new PartitionKey("pk1"),
                     id: "doc1",
-                    requestOptions: new DistributedTransactionRequestOptions { SessionToken = sessionToken })
+                    requestOptions: new DistributedTransactionItemRequestOptions { SessionToken = sessionToken })
             };
 
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(operations, mockContext.Object, OperationType.CommitDistributedTransaction);
@@ -2625,11 +2719,11 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 new DistributedTransactionOperation(
                     OperationType.Create, 0, DatabaseName, ContainerName,
                     new PartitionKey("pk1"), id: "doc1",
-                    requestOptions: new DistributedTransactionRequestOptions { SessionToken = token1 }),
+                    requestOptions: new DistributedTransactionItemRequestOptions { SessionToken = token1 }),
                 new DistributedTransactionOperation(
                     OperationType.Create, 1, DatabaseName, "container2",
                     new PartitionKey("pk2"), id: "doc2",
-                    requestOptions: new DistributedTransactionRequestOptions { SessionToken = token2 }),
+                    requestOptions: new DistributedTransactionItemRequestOptions { SessionToken = token2 }),
             };
 
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(operations, mockContext.Object, OperationType.CommitDistributedTransaction);
@@ -2945,6 +3039,21 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         }
 
         // ─── Retry test helpers ────────────────────────────────────────────────
+
+        private CosmosClientContext CreateGatewayTestContext(CosmosClient client)
+        {
+            Mock<CosmosClientContext> mockContext = this.CreateMockClientContext();
+            mockContext
+                .Setup(context => context.ProcessResourceOperationStreamAsync(
+                    It.IsAny<string>(), It.IsAny<ResourceType>(), It.IsAny<OperationType>(),
+                    It.IsAny<RequestOptions>(), It.IsAny<ContainerInternal>(), It.IsAny<PartitionKey?>(),
+                    It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<Action<RequestMessage>>(),
+                    It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .Returns<string, ResourceType, OperationType, RequestOptions, ContainerInternal, PartitionKey?, string, Stream, Action<RequestMessage>, ITrace, CancellationToken>(
+                    client.ClientContext.ProcessResourceOperationStreamAsync);
+
+            return mockContext.Object;
+        }
 
         private Mock<CosmosClientContext> CreateMockClientContext()
         {

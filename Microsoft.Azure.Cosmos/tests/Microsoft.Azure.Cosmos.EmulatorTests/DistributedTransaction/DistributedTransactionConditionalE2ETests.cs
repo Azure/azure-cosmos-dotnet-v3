@@ -141,7 +141,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 .CreateDistributedReadTransaction()
                 .ReadItem(this.container, new PartitionKey(pk1), id1)
                 .ReadItem(this.container, new PartitionKey(pk2), id2,
-                    new DistributedTransactionRequestOptions { IfNoneMatchEtag = item2ETag })
+                    new DistributedTransactionItemRequestOptions { IfNoneMatchEtag = item2ETag })
                 .ExecuteTransactionAsync(CancellationToken.None);
 
             // Envelope should be 207 MultiStatus when any op is non-2xx (304),
@@ -186,7 +186,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             DistributedTransactionResponse response = await this.client
                 .CreateDistributedReadTransaction()
                 .ReadItem(this.container, new PartitionKey(pk), id,
-                    new DistributedTransactionRequestOptions { IfNoneMatchEtag = originalETag })
+                    new DistributedTransactionItemRequestOptions { IfNoneMatchEtag = originalETag })
                 .ExecuteTransactionAsync(CancellationToken.None);
 
             Assert.IsTrue(response.IsSuccessStatusCode,
@@ -228,9 +228,9 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             DistributedTransactionResponse response = await this.client
                 .CreateDistributedReadTransaction()
                 .ReadItem(this.container, new PartitionKey(pk1), id1,
-                    new DistributedTransactionRequestOptions { IfNoneMatchEtag = resp1.ETag })
+                    new DistributedTransactionItemRequestOptions { IfNoneMatchEtag = resp1.ETag })
                 .ReadItem(this.container, new PartitionKey(pk2), id2,
-                    new DistributedTransactionRequestOptions { IfNoneMatchEtag = resp2.ETag })
+                    new DistributedTransactionItemRequestOptions { IfNoneMatchEtag = resp2.ETag })
                 .ExecuteTransactionAsync(CancellationToken.None);
 
             Assert.AreEqual(2, response.Count);
@@ -313,7 +313,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 .CreateDistributedWriteTransaction()
                 .ReplaceItem(this.container, new PartitionKey(pk), id,
                     new { id, pk, value = "dtx-replace" },
-                    new DistributedTransactionRequestOptions { IfMatchEtag = originalETag })
+                    new DistributedTransactionItemRequestOptions { IfMatchEtag = originalETag })
                 .ExecuteTransactionAsync(CancellationToken.None);
 
             Assert.AreEqual(HttpStatusCode.PreconditionFailed, response.StatusCode,
@@ -348,7 +348,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 .CreateDistributedWriteTransaction()
                 .ReplaceItem(this.container, new PartitionKey(pk), id,
                     new { id, pk, value = "dtx-replaced" },
-                    new DistributedTransactionRequestOptions { IfMatchEtag = currentETag })
+                    new DistributedTransactionItemRequestOptions { IfMatchEtag = currentETag })
                 .ExecuteTransactionAsync(CancellationToken.None);
 
             Assert.IsTrue(response.IsSuccessStatusCode,
@@ -379,7 +379,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             DistributedTransactionResponse response = await this.client
                 .CreateDistributedReadTransaction()
                 .ReadItem(this.container, new PartitionKey(pk), id,
-                    new DistributedTransactionRequestOptions { IfNoneMatchEtag = matchingETag })
+                    new DistributedTransactionItemRequestOptions { IfNoneMatchEtag = matchingETag })
                 .ExecuteTransactionAsync(CancellationToken.None);
 
             Assert.IsTrue(response.Count > 0,
@@ -432,7 +432,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             DistributedTransactionResponse response = await this.client
                 .CreateDistributedReadTransaction()
                 .ReadItem(this.container, new PartitionKey(pk), id,
-                    new DistributedTransactionRequestOptions
+                    new DistributedTransactionItemRequestOptions
                     {
                         IfMatchEtag = "\"stale-bogus-etag\"",
                         IfNoneMatchEtag = currentETag
@@ -470,7 +470,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 .CreateDistributedWriteTransaction()
                 .ReplaceItem(this.container, new PartitionKey(pk), id,
                     new { id, pk, value = "replaced-with-both" },
-                    new DistributedTransactionRequestOptions
+                    new DistributedTransactionItemRequestOptions
                     {
                         IfMatchEtag = currentETag,
                         IfNoneMatchEtag = currentETag
@@ -513,7 +513,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 .CreateDistributedWriteTransaction()
                 .ReplaceItem(this.container, new PartitionKey(pk), id,
                     new { id, pk, value = "should-not-write" },
-                    new DistributedTransactionRequestOptions
+                    new DistributedTransactionItemRequestOptions
                     {
                         IfMatchEtag = originalETag,
                         IfNoneMatchEtag = originalETag
