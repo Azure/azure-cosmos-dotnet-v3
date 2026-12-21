@@ -20,16 +20,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
     {
         private RentArrayBufferWriter bufferWriter;
         private int position;
-        private bool disposed;
 
         public ReadOnlyBufferWriterStream(RentArrayBufferWriter bufferWriter)
         {
             this.bufferWriter = bufferWriter ?? throw new ArgumentNullException(nameof(bufferWriter));
         }
 
-        public override bool CanRead => !this.disposed;
+        public override bool CanRead => Volatile.Read(ref this.bufferWriter) != null;
 
-        public override bool CanSeek => !this.disposed;
+        public override bool CanSeek => this.CanRead;
 
         public override bool CanWrite => false;
 
@@ -257,11 +256,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
         protected override void Dispose(bool disposing)
         {
-            if (!this.disposed && disposing)
+            if (disposing)
             {
-                this.bufferWriter.Dispose();
-                this.bufferWriter = null;
-                this.disposed = true;
+                Interlocked.Exchange(ref this.bufferWriter, null)?.Dispose();
             }
 
             base.Dispose(disposing);
@@ -269,7 +266,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
         private void EnsureNotDisposed()
         {
-            if (this.disposed)
+            if (!this.CanRead)
             {
                 throw new ObjectDisposedException(nameof(ReadOnlyBufferWriterStream));
             }

@@ -141,13 +141,13 @@ internal class RentArrayBufferWriter : IBufferWriter<byte>, IDisposable
     // Returns the rented buffer back to the pool
     public void Dispose()
     {
-        if (this.rentedBuffer == null)
+        byte[] buffer = Interlocked.Exchange(ref this.rentedBuffer, null);
+        if (buffer == null)
         {
             return;
         }
 
-        ArrayPool<byte>.Shared.Return(this.rentedBuffer, clearArray: true);
-        this.rentedBuffer = null;
+        ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         this.written = 0;
     }
 

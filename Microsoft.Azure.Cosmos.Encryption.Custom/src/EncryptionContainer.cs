@@ -567,9 +567,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             PartitionKey partitionKey)
         {
             return new EncryptionTransactionalBatch(
-                this.container.CreateTransactionalBatch(partitionKey),
+                () => this.container.CreateTransactionalBatch(partitionKey),
                 this.Encryptor,
-                this.CosmosSerializer);
+                this.CosmosSerializer,
+                this.DefaultJsonProcessor);
         }
 
         public override Task<ContainerResponse> DeleteContainerAsync(
@@ -1017,7 +1018,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
 #if NET8_0_OR_GREATER
         /// <summary>
-        /// Sets <c>JsonProcessor.Stream</c> as the default for subsequent encryption operations on this container.
+        /// Sets <c>JsonProcessor.Stream</c> as the default for reads, feeds, and batch results.
         /// </summary>
         /// <remarks>
         /// <para>
@@ -1025,6 +1026,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// before any encryption-aware operation (read/query/change-feed) is issued on the container instance.
         /// Per-call <c>RequestOptions.Properties["encryption-json-processor"]</c> overrides remain effective
         /// after this call and can route individual operations back through the Newtonsoft path.
+        /// Encrypted batch writes use Newtonsoft unless their operation options explicitly select streaming.
+        /// Batch results all use the processor selected by the execution options or this container default.
         /// </para>
         /// <para>
         /// Mutating the default while iterators are in flight has undefined behavior — per-operation
