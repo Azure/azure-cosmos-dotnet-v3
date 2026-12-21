@@ -82,6 +82,53 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             Assert.IsTrue(changeFeedIteratorCore.HasMoreResults);
         }
 
+        [DataTestMethod]
+        [DataRow("garbage")]
+        [DataRow("{\"V\":3,\"Rid\":\"rid\",\"Continuation\":[]}")]
+        public async Task ChangeFeedIteratorCore_OnMalformedContinuation_HasNoMoreResults(string continuationToken)
+        {
+            IDocumentContainer documentContainer = await CreateDocumentContainerAsync(numItems: 0);
+            ChangeFeedIteratorCore changeFeedIteratorCore = new ChangeFeedIteratorCore(
+                documentContainer,
+                ChangeFeedMode.Incremental,
+                new ChangeFeedRequestOptions(),
+                ChangeFeedStartFrom.ContinuationToken(continuationToken),
+                this.MockClientContext(),
+                container: null);
+
+            using ResponseMessage responseMessage = await changeFeedIteratorCore.ReadNextAsync();
+            Assert.AreEqual(HttpStatusCode.BadRequest, responseMessage.StatusCode);
+            Assert.IsFalse(changeFeedIteratorCore.HasMoreResults);
+            Assert.IsNull(responseMessage.Headers.ContinuationToken);
+        }
+
+        [TestMethod]
+        public async Task ChangeFeedIteratorCore_OnValidContinuation_HasMoreResults()
+        {
+            IDocumentContainer documentContainer = await CreateDocumentContainerAsync(numItems: 1);
+            string continuationToken = VersionedAndRidCheckedCompositeToken.ToCosmosElement(
+                new VersionedAndRidCheckedCompositeToken(
+                    VersionedAndRidCheckedCompositeToken.Version.V2,
+                    ChangeFeedCrossFeedRangeState.CreateFromBeginning(FeedRangeEpk.FullRange).ToCosmosElement(),
+                    await documentContainer.GetResourceIdentifierAsync(NoOpTrace.Singleton, cancellationToken: default))).ToString();
+            ChangeFeedIteratorCore changeFeedIteratorCore = new ChangeFeedIteratorCore(
+                documentContainer,
+                ChangeFeedMode.Incremental,
+                new ChangeFeedRequestOptions(),
+                ChangeFeedStartFrom.ContinuationToken(continuationToken),
+                this.MockClientContext(),
+                container: null);
+
+            using ResponseMessage successResponse = await changeFeedIteratorCore.ReadNextAsync();
+            Assert.AreEqual(HttpStatusCode.OK, successResponse.StatusCode);
+            Assert.IsTrue(changeFeedIteratorCore.HasMoreResults);
+
+            using ResponseMessage notModifiedResponse = await changeFeedIteratorCore.ReadNextAsync();
+            Assert.AreEqual(HttpStatusCode.NotModified, notModifiedResponse.StatusCode);
+            Assert.IsTrue(changeFeedIteratorCore.HasMoreResults);
+            Assert.IsNotNull(notModifiedResponse.Headers.ContinuationToken);
+        }
+
         [TestMethod]
         public async Task ChangeFeedIteratorCore_ReadNextAsync()
         {
