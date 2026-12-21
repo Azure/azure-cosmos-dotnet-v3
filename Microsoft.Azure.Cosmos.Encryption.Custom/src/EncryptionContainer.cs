@@ -919,13 +919,17 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     Stream changes,
                     CancellationToken cancellationToken) =>
                 {
+                    JsonProcessor processor = this.DefaultJsonProcessor;
                     Stream decryptedChanges = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
                         changes,
                         this.Encryptor,
-                        this.DefaultJsonProcessor,
+                        processor,
                         cancellationToken);
-
-                    // Call the original passed in delegate
+#if NET8_0_OR_GREATER
+                    using Stream ownedChanges = processor == JsonProcessor.Stream && !ReferenceEquals(changes, decryptedChanges)
+                        ? decryptedChanges
+                        : null;
+#endif
                     await onChangesDelegate(context, decryptedChanges, cancellationToken);
                 });
         }
@@ -942,13 +946,17 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     Func<Task> tryCheckpointAsync,
                     CancellationToken cancellationToken) =>
                 {
+                    JsonProcessor processor = this.DefaultJsonProcessor;
                     Stream decryptedChanges = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
                         changes,
                         this.Encryptor,
-                        this.DefaultJsonProcessor,
+                        processor,
                         cancellationToken);
-
-                    // Call the original passed in delegate
+#if NET8_0_OR_GREATER
+                    using Stream ownedChanges = processor == JsonProcessor.Stream && !ReferenceEquals(changes, decryptedChanges)
+                        ? decryptedChanges
+                        : null;
+#endif
                     await onChangesDelegate(context, decryptedChanges, tryCheckpointAsync, cancellationToken);
                 });
         }
@@ -1062,13 +1070,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 readManyRequestOptions,
                 cancellationToken);
 
-            Stream decryptedContent = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
-                responseMessage.Content,
+            return await EncryptionProcessor.DecryptFeedResponseAsync(
+                responseMessage,
                 this.Encryptor,
                 readManyRequestOptions.GetJsonProcessor(this.DefaultJsonProcessor),
                 cancellationToken);
-
-            return new DecryptedResponseMessage(responseMessage, decryptedContent);
         }
 
         private void SetDecryptableItemIfContentAvailable(
