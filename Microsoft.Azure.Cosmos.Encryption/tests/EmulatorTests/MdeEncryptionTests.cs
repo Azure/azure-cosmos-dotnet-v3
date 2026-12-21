@@ -421,25 +421,32 @@ namespace Microsoft.Azure.Cosmos.Encryption.EmulatorTests
         }
 
         [DataTestMethod]
-        [DataRow("A256KW", "RSA-OAEP-256")]
-        [DataRow("RSA-OAEP-256", "A256KW")]
-        public async Task EncryptionRewrapClientEncryptionKeyAcrossAlgorithms(string sourceAlgorithm, string targetAlgorithm)
+        [DataRow("A256KW", "RSA-OAEP-256", false)]
+        [DataRow("RSA-OAEP-256", "A256KW", false)]
+        [DataRow("RSA-OAEP", "RSA-OAEP-256", true)]
+        public async Task EncryptionRewrapClientEncryptionKeyAcrossAlgorithms(string sourceAlgorithm, string targetAlgorithm, bool reuseKey)
         {
+            const string versionedRsaKeyUri = "https://example.vault.azure.net/keys/test-rsa/0123456789abcdef0123456789abcdef";
             string cekId = Guid.NewGuid().ToString();
             string resolverName = TestKeyEncryptionKeyResolver.Id;
-            EncryptionKeyWrapMetadata sourceMetadata = new EncryptionKeyWrapMetadata(resolverName, "source", metadata1.Value, sourceAlgorithm);
-            EncryptionKeyWrapMetadata targetMetadata = new EncryptionKeyWrapMetadata(resolverName, "target", metadata2.Value, targetAlgorithm);
+            EncryptionKeyWrapMetadata sourceMetadata = new EncryptionKeyWrapMetadata(resolverName, "source", reuseKey ? versionedRsaKeyUri : metadata1.Value, sourceAlgorithm);
+            EncryptionKeyWrapMetadata targetMetadata = new EncryptionKeyWrapMetadata(
+                resolverName, reuseKey ? sourceMetadata.Name : "target", reuseKey ? sourceMetadata.Value : metadata2.Value, targetAlgorithm);
             TestKeyEncryptionKeyResolver testResolver = new TestKeyEncryptionKeyResolver();
             Mock<IKeyEncryptionKeyResolver> resolver = new Mock<IKeyEncryptionKeyResolver>(MockBehavior.Strict);
-            foreach (EncryptionKeyWrapMetadata metadata in new[] { sourceMetadata, targetMetadata })
+            foreach (IGrouping<string, EncryptionKeyWrapMetadata> metadataByUri in new[] { sourceMetadata, targetMetadata }.GroupBy(metadata => metadata.Value))
             {
-                IKeyEncryptionKey testKey = testResolver.Resolve(metadata.Value);
+                IKeyEncryptionKey testKey = testResolver.Resolve(metadataByUri.Key);
                 Mock<IKeyEncryptionKey> key = new Mock<IKeyEncryptionKey>(MockBehavior.Strict);
-                key.Setup(k => k.WrapKey(metadata.Algorithm, It.IsAny<ReadOnlyMemory<byte>>(), CancellationToken.None))
-                    .Returns((string algorithm, ReadOnlyMemory<byte> value, CancellationToken token) => testKey.WrapKey(algorithm, value, token));
-                key.Setup(k => k.UnwrapKey(metadata.Algorithm, It.IsAny<ReadOnlyMemory<byte>>(), CancellationToken.None))
-                    .Returns((string algorithm, ReadOnlyMemory<byte> value, CancellationToken token) => testKey.UnwrapKey(algorithm, value, token));
-                resolver.Setup(r => r.Resolve(metadata.Value, CancellationToken.None)).Returns(key.Object);
+                foreach (EncryptionKeyWrapMetadata metadata in metadataByUri)
+                {
+                    key.Setup(k => k.WrapKey(metadata.Algorithm, It.IsAny<ReadOnlyMemory<byte>>(), CancellationToken.None))
+                        .Returns((string algorithm, ReadOnlyMemory<byte> value, CancellationToken token) => testKey.WrapKey(algorithm, value, token));
+                    key.Setup(k => k.UnwrapKey(metadata.Algorithm, It.IsAny<ReadOnlyMemory<byte>>(), CancellationToken.None))
+                        .Returns((string algorithm, ReadOnlyMemory<byte> value, CancellationToken token) => testKey.UnwrapKey(algorithm, value, token));
+                }
+
+                resolver.Setup(r => r.Resolve(metadataByUri.Key, CancellationToken.None)).Returns(key.Object);
             }
 
             using CosmosClient writer = TestCommon.CreateCosmosClient().WithEncryption(resolver.Object, resolverName);
@@ -474,6 +481,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.EmulatorTests
             Assert.AreEqual(targetMetadata, keyResponse.Resource.EncryptionKeyWrapMetadata);
             ItemResponse<TestDoc> response = await readerDatabase.GetContainer(container.Id).ReadItemAsync<TestDoc>(doc.Id, partitionKey);
             Assert.AreEqual(doc.Sensitive_StringFormat, response.Resource.Sensitive_StringFormat);
+            Mock.Get(resolver.Object.Resolve(targetMetadata.Value)).Verify(
+                key => key.UnwrapKey(targetAlgorithm, It.IsAny<ReadOnlyMemory<byte>>(), CancellationToken.None), Times.Once);
         }
 
         [TestMethod]

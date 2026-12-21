@@ -52,7 +52,9 @@ namespace Microsoft.Azure.Cosmos.Encryption
 
         public Data.Encryption.Cryptography.EncryptionType EncryptionType { get; }
 
-        public async Task<AeadAes256CbcHmac256EncryptionAlgorithm> BuildEncryptionAlgorithmForSettingAsync(CancellationToken cancellationToken)
+        public async Task<AeadAes256CbcHmac256EncryptionAlgorithm> BuildEncryptionAlgorithmForSettingAsync(
+            bool allowMissingWrapAlgorithm,
+            CancellationToken cancellationToken)
         {
             // Return the injected algorithm if provided (test-only path)
             if (this.injectedAlgorithm != null)
@@ -76,6 +78,7 @@ namespace Microsoft.Azure.Cosmos.Encryption
                 protectedDataEncryptionKey = await this.BuildProtectedDataEncryptionKeyAsync(
                     clientEncryptionKeyProperties,
                     this.ClientEncryptionKeyId,
+                    allowMissingWrapAlgorithm,
                     cancellationToken);
             }
             catch (RequestFailedException ex) when (ex.Status == (int)HttpStatusCode.Forbidden)
@@ -98,7 +101,8 @@ namespace Microsoft.Azure.Cosmos.Encryption
                     protectedDataEncryptionKey = await this.BuildProtectedDataEncryptionKeyAsync(
                         clientEncryptionKeyProperties,
                         this.ClientEncryptionKeyId,
-                        cancellationToken);
+                        allowMissingWrapAlgorithm: false,
+                        cancellationToken: cancellationToken);
                 }
                 catch (RequestFailedException exOnRetry) when (exOnRetry.Status == (int)HttpStatusCode.Forbidden)
                 {
@@ -168,7 +172,8 @@ namespace Microsoft.Azure.Cosmos.Encryption
             ProtectedDataEncryptionKey protectedDataEncryptionKey = await this.BuildProtectedDataEncryptionKeyAsync(
                 clientEncryptionKeyProperties,
                 this.ClientEncryptionKeyId,
-                cancellationToken);
+                allowMissingWrapAlgorithm: false,
+                cancellationToken: cancellationToken);
 
             return protectedDataEncryptionKey;
         }
@@ -176,17 +181,24 @@ namespace Microsoft.Azure.Cosmos.Encryption
         private async Task<ProtectedDataEncryptionKey> BuildProtectedDataEncryptionKeyAsync(
             ClientEncryptionKeyProperties clientEncryptionKeyProperties,
             string keyId,
+            bool allowMissingWrapAlgorithm,
             CancellationToken cancellationToken)
         {
             if (await EncryptionCosmosClient.EncryptionKeyCacheSemaphore.WaitAsync(-1, cancellationToken))
             {
                 try
                 {
+                    // Legacy clients unwrapped with RSA-OAEP even when restored metadata omitted the algorithm.
+                    EncryptionKeyWrapMetadata metadata = clientEncryptionKeyProperties.EncryptionKeyWrapMetadata;
+                    KeyEncryptionKeyAlgorithm wrapAlgorithm = allowMissingWrapAlgorithm && string.IsNullOrEmpty(metadata.Algorithm)
+                        ? KeyEncryptionKeyAlgorithm.RSA_OAEP
+                        : EncryptionKeyStoreProviderImpl.ParseWrapAlgorithm(metadata.Algorithm);
+
                     KeyEncryptionKey keyEncryptionKey = KeyEncryptionKey.GetOrCreate(
-                        clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Name,
-                        clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Value,
+                        metadata.Name,
+                        metadata.Value,
                         this.encryptionContainer.EncryptionCosmosClient.EncryptionKeyStoreProviderImpl,
-                        encryptionAlgorithm: EncryptionKeyStoreProviderImpl.ParseWrapAlgorithm(clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Algorithm));
+                        encryptionAlgorithm: wrapAlgorithm);
 
                     ProtectedDataEncryptionKey protectedDataEncryptionKey = ProtectedDataEncryptionKey.GetOrCreate(
                         keyId,
