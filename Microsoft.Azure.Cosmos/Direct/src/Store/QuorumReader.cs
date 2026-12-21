@@ -823,7 +823,9 @@ namespace Microsoft.Azure.Documents
                     isReadBarrierSatisfied: barrierResponses => IsReadBarrierSatisfied(
                         barrierResponses, readQuorum, readBarrierLsn, targetGlobalCommittedLSN, hasConvergedOnLSN)));
                 IList<ReferenceCountedDisposable<StoreResult>> responses = disposableResponses.Value;
-                if (IsReadBarrierSatisfied(responses, readQuorum, readBarrierLsn, targetGlobalCommittedLSN, hasConvergedOnLSN))
+                (bool isSatisfied, bool hasLocalQuorum, long maxGlobalCommittedLsn) progress = GetReadBarrierProgress(
+                    responses, readQuorum, readBarrierLsn, targetGlobalCommittedLSN, hasConvergedOnLSN);
+                if (progress.isSatisfied)
                 {
                     return (true, null);
                 }
@@ -841,30 +843,8 @@ namespace Microsoft.Azure.Documents
                         return (false, responses.First().Target.ToResponse());  // Yield early if all replicas return 429
                     }
                 }
-
-
-                int readBarrierLsnReachedCount = 0;
-                long maxGlobalCommittedLsnInResponses = 0;
-                foreach (ReferenceCountedDisposable<StoreResult> response in responses)
-                {
-                    if (!IsSuccessfulBarrierResponse(response.Target))
-                    {
-                        continue;
-                    }
-
-                    maxGlobalCommittedLsnInResponses = Math.Max(maxGlobalCommittedLsnInResponses, response.Target.GlobalCommittedLSN);
-                    if (!hasConvergedOnLSN && response.Target.LSN >= readBarrierLsn)
-                    {
-                        readBarrierLsnReachedCount++;
-                    }
-                }
-
-                if (!hasConvergedOnLSN && readBarrierLsnReachedCount >= readQuorum)
-                {
-                    hasConvergedOnLSN = true;
-                }
-
-                maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, maxGlobalCommittedLsnInResponses);
+                hasConvergedOnLSN = progress.hasLocalQuorum;
+                maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, progress.maxGlobalCommittedLsn);
 
                 //pivot to primary if any 410/1022 seen
                 if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
@@ -927,6 +907,17 @@ namespace Microsoft.Azure.Documents
             long targetGlobalCommittedLsn,
             bool hasConvergedOnLsn = false)
         {
+            return GetReadBarrierProgress(
+                responses, readQuorum, readBarrierLsn, targetGlobalCommittedLsn, hasConvergedOnLsn).isSatisfied;
+        }
+
+        private static (bool isSatisfied, bool hasLocalQuorum, long maxGlobalCommittedLsn) GetReadBarrierProgress(
+            IList<ReferenceCountedDisposable<StoreResult>> responses,
+            int readQuorum,
+            long readBarrierLsn,
+            long targetGlobalCommittedLsn,
+            bool hasConvergedOnLsn)
+        {
             int replicasAtTarget = 0;
             long maxGlobalCommittedLsn = -1;
             foreach (ReferenceCountedDisposable<StoreResult> response in responses)
@@ -945,8 +936,9 @@ namespace Microsoft.Azure.Documents
                 maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, result.GlobalCommittedLSN);
             }
 
-            return (hasConvergedOnLsn || replicasAtTarget >= readQuorum) &&
-                (targetGlobalCommittedLsn <= 0 || maxGlobalCommittedLsn >= targetGlobalCommittedLsn);
+            bool hasLocalQuorum = hasConvergedOnLsn || replicasAtTarget >= readQuorum;
+            return (hasLocalQuorum && (targetGlobalCommittedLsn <= 0 || maxGlobalCommittedLsn >= targetGlobalCommittedLsn),
+                hasLocalQuorum, maxGlobalCommittedLsn);
         }
 
         private static bool IsSuccessfulBarrierResponse(StoreResult result)

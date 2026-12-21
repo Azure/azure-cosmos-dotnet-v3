@@ -2008,19 +2008,40 @@ namespace Microsoft.Azure.Documents
         };
 
         [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task ReadBarrier_QuorumDoesNotWaitForRedundantReplica(bool useOldBarrier)
+        [DataRow(false, (int)ReadMode.Strong, 100L, 100L)]
+        [DataRow(true, (int)ReadMode.Strong, 100L, 100L)]
+        [DataRow(false, (int)ReadMode.BoundedStaleness, 100L, 100L)]
+        [DataRow(true, (int)ReadMode.BoundedStaleness, 100L, 100L)]
+        [DataRow(false, (int)ReadMode.BoundedStaleness, -1L, -1L)]
+        [DataRow(true, (int)ReadMode.BoundedStaleness, -1L, -1L)]
+        [DataRow(false, (int)ReadMode.BoundedStaleness, 0L, 95L)]
+        [DataRow(true, (int)ReadMode.BoundedStaleness, 0L, 95L)]
+        public async Task ReadBarrier_QuorumDoesNotWaitForRedundantReplica(
+            bool useOldBarrier,
+            int readMode,
+            long globalTarget,
+            long globalEvidence)
         {
             TaskCompletionSource<StoreResponse> redundant = new TaskCompletionSource<StoreResponse>();
             using DocumentServiceRequest request = CreateBarrierQuorumRequest();
             QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
-                GetBarrierReplicaIndex(uri) == 2
-                    ? redundant.Task
-                    : Task.FromResult(CreateBarrierQuorumResponse()));
+            {
+                if (GetBarrierReplicaIndex(uri) == 2)
+                {
+                    return redundant.Task;
+                }
+
+                StoreResponse response = CreateBarrierQuorumResponse(globalCommittedLsn: globalEvidence);
+                if (globalEvidence < 0)
+                {
+                    response.Headers.Remove(WFConstants.BackendHeaders.GlobalCommittedLSN);
+                }
+
+                return Task.FromResult(response);
+            });
 
             Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(
-                reader, request, useOldBarrier);
+                reader, request, useOldBarrier, globalCommittedLsn: globalTarget, readMode: (ReadMode)readMode);
             try
             {
                 Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess,
@@ -2035,17 +2056,27 @@ namespace Microsoft.Azure.Documents
         }
 
         [DataTestMethod]
-        [DataRow("SSS")]
-        [DataRow("SSL")]
-        [DataRow("SSE")]
-        [DataRow("SLL")]
-        [DataRow("SLE")]
-        [DataRow("SEE")]
-        [DataRow("LLL")]
-        [DataRow("LLE")]
-        [DataRow("LEE")]
-        [DataRow("EEE")]
-        public async Task ReadBarrier_AllOutcomeAssignmentsAndCompletionOrders(string outcomes)
+        [DataRow("SSS", (int)ReadMode.Strong)]
+        [DataRow("SSL", (int)ReadMode.Strong)]
+        [DataRow("SSE", (int)ReadMode.Strong)]
+        [DataRow("SLL", (int)ReadMode.Strong)]
+        [DataRow("SLE", (int)ReadMode.Strong)]
+        [DataRow("SEE", (int)ReadMode.Strong)]
+        [DataRow("LLL", (int)ReadMode.Strong)]
+        [DataRow("LLE", (int)ReadMode.Strong)]
+        [DataRow("LEE", (int)ReadMode.Strong)]
+        [DataRow("EEE", (int)ReadMode.Strong)]
+        [DataRow("SSS", (int)ReadMode.BoundedStaleness)]
+        [DataRow("SSL", (int)ReadMode.BoundedStaleness)]
+        [DataRow("SSE", (int)ReadMode.BoundedStaleness)]
+        [DataRow("SLL", (int)ReadMode.BoundedStaleness)]
+        [DataRow("SLE", (int)ReadMode.BoundedStaleness)]
+        [DataRow("SEE", (int)ReadMode.BoundedStaleness)]
+        [DataRow("LLL", (int)ReadMode.BoundedStaleness)]
+        [DataRow("LLE", (int)ReadMode.BoundedStaleness)]
+        [DataRow("LEE", (int)ReadMode.BoundedStaleness)]
+        [DataRow("EEE", (int)ReadMode.BoundedStaleness)]
+        public async Task ReadBarrier_AllOutcomeAssignmentsAndCompletionOrders(string outcomes, int readMode)
         {
             IEnumerable<string> assignments = BarrierCompletionOrders
                 .Select(order => new string(order.Select(index => outcomes[index]).ToArray()))
@@ -2062,10 +2093,10 @@ namespace Microsoft.Azure.Documents
                         (uri, _) => replicas[GetBarrierReplicaIndex(uri)].Task,
                         value => storeReader = value);
                     Task<IList<ReferenceCountedDisposable<StoreResult>>> read = storeReader.ReadMultipleReplicaAsync(
-                        request, false, 2, true, false, ReadMode.Strong, forceReadAll: true,
+                        request, false, 2, true, false, (ReadMode)readMode, forceReadAll: true,
                         isReadBarrierSatisfied: HasBarrierQuorumForTesting);
                     IList<ReferenceCountedDisposable<StoreResult>> responses = null;
-                    string scenario = $"{assignment}; completion order {string.Join(",", order)}";
+                    string scenario = $"{(ReadMode)readMode}; {assignment}; completion order {string.Join(",", order)}";
                     try
                     {
                         int successes = 0;
@@ -2160,20 +2191,34 @@ namespace Microsoft.Azure.Documents
         }
 
         [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task ReadBarrier_LocalQuorumWaitsForThirdReplicasGlobalEvidence(bool useOldBarrier)
+        [DataRow(false, false, (int)ReadMode.Strong)]
+        [DataRow(true, false, (int)ReadMode.Strong)]
+        [DataRow(false, true, (int)ReadMode.Strong)]
+        [DataRow(true, true, (int)ReadMode.Strong)]
+        [DataRow(false, false, (int)ReadMode.BoundedStaleness)]
+        [DataRow(true, false, (int)ReadMode.BoundedStaleness)]
+        [DataRow(false, true, (int)ReadMode.BoundedStaleness)]
+        [DataRow(true, true, (int)ReadMode.BoundedStaleness)]
+        public async Task ReadBarrier_LocalAndGlobalEvidenceCanArriveInEitherOrder(
+            bool useOldBarrier,
+            bool globalEvidenceFirst,
+            int readMode)
         {
             TaskCompletionSource<StoreResponse> third = new TaskCompletionSource<StoreResponse>();
             using DocumentServiceRequest request = CreateBarrierQuorumRequest();
             QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
                 GetBarrierReplicaIndex(uri) == 2 ? third.Task :
-                Task.FromResult(CreateBarrierQuorumResponse(globalCommittedLsn: 95)));
-            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+                Task.FromResult(globalEvidenceFirst && GetBarrierReplicaIndex(uri) == 0
+                    ? CreateBarrierQuorumResponse(lsn: 99)
+                    : CreateBarrierQuorumResponse(globalCommittedLsn: 95)));
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(
+                reader, request, useOldBarrier, readMode: (ReadMode)readMode);
             try
             {
-                Assert.IsFalse(barrier.IsCompleted, "Local convergence is not global commitment.");
-                third.SetResult(CreateBarrierQuorumResponse(lsn: 99));
+                Assert.IsFalse(barrier.IsCompleted, "Neither local quorum nor global evidence is sufficient on its own.");
+                third.SetResult(globalEvidenceFirst
+                    ? CreateBarrierQuorumResponse(lsn: 101, globalCommittedLsn: 95)
+                    : CreateBarrierQuorumResponse(lsn: 99));
                 Assert.IsTrue((await barrier).isSuccess);
             }
             finally
@@ -2184,16 +2229,23 @@ namespace Microsoft.Azure.Documents
         }
 
         [DataTestMethod]
-        [DataRow(false, true)]
-        [DataRow(true, true)]
-        [DataRow(false, false)]
-        [DataRow(true, false)]
-        public async Task ReadBarrier_IncompleteProofPreservesTopologyFailure(bool useOldBarrier, bool localQuorum)
+        [DataRow(false, true, false)]
+        [DataRow(true, true, false)]
+        [DataRow(false, false, false)]
+        [DataRow(true, false, false)]
+        [DataRow(false, false, true)]
+        [DataRow(true, false, true)]
+        public async Task ReadBarrier_IncompleteProofPreservesTopologyFailure(
+            bool useOldBarrier,
+            bool localQuorum,
+            bool leaseFailure)
         {
             PartitionKeyRangeIsSplittingException expected = new PartitionKeyRangeIsSplittingException();
             using DocumentServiceRequest request = CreateBarrierQuorumRequest();
             QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
-                GetBarrierReplicaIndex(uri) == 2
+                leaseFailure && GetBarrierReplicaIndex(uri) == 0
+                    ? Task.FromException<StoreResponse>(new LeaseNotFoundException())
+                    : GetBarrierReplicaIndex(uri) == 2
                     ? Task.FromException<StoreResponse>(expected)
                     : Task.FromResult(CreateBarrierQuorumResponse(
                         localQuorum ? 100 : 99, localQuorum ? 95 : 100)));
@@ -2243,16 +2295,33 @@ namespace Microsoft.Azure.Documents
         }
 
         [DataTestMethod]
-        [DataRow(false, false)]
-        [DataRow(false, true)]
-        [DataRow(true, false)]
-        [DataRow(true, true)]
-        public async Task ReadBarrier_RedundantReplicaHasIndependentRequestAndCleanup(bool useOldBarrier, bool lateFailure)
+        [DataRow(false, false, false)]
+        [DataRow(false, true, false)]
+        [DataRow(true, false, false)]
+        [DataRow(true, true, false)]
+        [DataRow(false, false, true)]
+        [DataRow(true, false, true)]
+        public async Task ReadBarrier_RedundantReplicaHasIndependentRequestAndCleanup(
+            bool useOldBarrier,
+            bool lateFailure,
+            bool completedBeforeQuorum)
         {
             using DocumentServiceRequest request = CreateBarrierQuorumRequest();
             request.Headers["test-snapshot"] = "original";
             request.RequestContext.RegionName = "original-region";
             TaskCompletionSource<StoreResponse> third = new TaskCompletionSource<StoreResponse>();
+            StoreResponse redundantResponse = null;
+            if (!lateFailure)
+            {
+                redundantResponse = CreateBarrierQuorumResponse();
+                redundantResponse.Headers[HttpConstants.HttpHeaders.RequestCharge] = "3.5";
+                redundantResponse.ResponseBody = new BarrierResponseStream();
+                if (completedBeforeQuorum)
+                {
+                    third.SetResult(redundantResponse);
+                }
+            }
+
             Dictionary<int, DocumentServiceRequest> requests = new Dictionary<int, DocumentServiceRequest>();
             QuorumReader reader = CreateOrderedBarrierReader((uri, replicaRequest) =>
             {
@@ -2285,12 +2354,9 @@ namespace Microsoft.Azure.Documents
                 }
                 else
                 {
-                    StoreResponse response = CreateBarrierQuorumResponse();
-                    response.Headers[HttpConstants.HttpHeaders.RequestCharge] = "3.5";
-                    response.ResponseBody = new BarrierResponseStream();
-                    third.SetResult(response);
-                    await ((BarrierResponseStream)response.ResponseBody).Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                    Assert.AreEqual(1, ((BarrierResponseStream)response.ResponseBody).DisposeCount);
+                    third.TrySetResult(redundantResponse);
+                    await ((BarrierResponseStream)redundantResponse.ResponseBody).Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.AreEqual(1, ((BarrierResponseStream)redundantResponse.ResponseBody).DisposeCount);
                 }
 
                 Assert.AreEqual(3.5, request.RequestContext.RequestChargeTracker.TotalRequestCharge);
@@ -2298,7 +2364,7 @@ namespace Microsoft.Azure.Documents
             }
             finally
             {
-                third.TrySetResult(CreateBarrierQuorumResponse());
+                third.TrySetResult(redundantResponse ?? CreateBarrierQuorumResponse());
             }
         }
 
@@ -2653,19 +2719,30 @@ namespace Microsoft.Azure.Documents
         }
 
         [DataTestMethod]
-        [DataRow(false, false)]
-        [DataRow(false, true)]
-        [DataRow(true, false)]
-        [DataRow(true, true)]
-        public async Task ReadBarrier_TwoFailedReplicasCannotProduceSuccess(bool useOldBarrier, bool canceled)
+        [DataRow(false, false, 2)]
+        [DataRow(false, true, 2)]
+        [DataRow(true, false, 2)]
+        [DataRow(true, true, 2)]
+        [DataRow(false, true, 1)]
+        [DataRow(true, true, 1)]
+        public async Task ReadBarrier_FailuresCannotReplaceMissingVotes(
+            bool useOldBarrier,
+            bool canceled,
+            int failedReplicaCount)
         {
             using DocumentServiceRequest request = CreateBarrierQuorumRequest();
             QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
-                GetBarrierReplicaIndex(uri) == 2 ? Task.FromResult(CreateBarrierQuorumResponse()) :
+                GetBarrierReplicaIndex(uri) >= failedReplicaCount
+                    ? Task.FromResult(CreateBarrierQuorumResponse(GetBarrierReplicaIndex(uri) == 2 ? 100 : 99)) :
                 canceled ? Task.FromCanceled<StoreResponse>(new CancellationToken(true)) :
                 Task.FromException<StoreResponse>(new PartitionKeyRangeIsSplittingException()));
 
-            if (canceled)
+            if (failedReplicaCount == 1)
+            {
+                Assert.IsFalse((await InvokeReadBarrier(reader, request, useOldBarrier)).isSuccess,
+                    "One cancellation, one lagging reply and one vote must retain normal insufficient-proof behavior.");
+            }
+            else if (canceled)
             {
                 await Assert.ThrowsExceptionAsync<OperationCanceledException>(
                     () => InvokeReadBarrier(reader, request, useOldBarrier));
@@ -2696,14 +2773,21 @@ namespace Microsoft.Azure.Documents
         }
 
         [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task ReadBarrier_ThrottledMetadataCannotReplaceSuccessfulVotes(bool useOldBarrier)
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(false, true)]
+        [DataRow(true, true)]
+        public async Task ReadBarrier_UnsuccessfulMetadataCannotReplaceSuccessfulVotes(bool useOldBarrier, bool ordinaryFailure)
         {
             using DocumentServiceRequest request = CreateBarrierQuorumRequest();
             request.UseStatusCodeFor429 = true;
             QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
             {
+                if (ordinaryFailure && GetBarrierReplicaIndex(uri) == 1)
+                {
+                    return Task.FromException<StoreResponse>(new GoneException());
+                }
+
                 StoreResponse response = CreateBarrierQuorumResponse();
                 if (GetBarrierReplicaIndex(uri) != 2)
                 {
@@ -2716,17 +2800,37 @@ namespace Microsoft.Azure.Documents
             Assert.IsFalse((await InvokeReadBarrier(reader, request, useOldBarrier, globalCommittedLsn: -1)).isSuccess);
         }
 
-        [TestMethod]
-        public async Task ReadBarrier_PublicReadPreservesSelectedResponseOwnership()
+        [DataTestMethod]
+        [DataRow((int)ReadMode.Strong, (int)OperationType.Read)]
+        [DataRow((int)ReadMode.Strong, (int)OperationType.ReadFeed)]
+        [DataRow((int)ReadMode.Strong, (int)OperationType.Query)]
+        [DataRow((int)ReadMode.Strong, (int)OperationType.SqlQuery)]
+        [DataRow((int)ReadMode.Strong, (int)OperationType.Head)]
+        [DataRow((int)ReadMode.Strong, (int)OperationType.HeadFeed)]
+        [DataRow((int)ReadMode.BoundedStaleness, (int)OperationType.Read)]
+        [DataRow((int)ReadMode.BoundedStaleness, (int)OperationType.ReadFeed)]
+        [DataRow((int)ReadMode.BoundedStaleness, (int)OperationType.Query)]
+        [DataRow((int)ReadMode.BoundedStaleness, (int)OperationType.SqlQuery)]
+        [DataRow((int)ReadMode.BoundedStaleness, (int)OperationType.Head)]
+        [DataRow((int)ReadMode.BoundedStaleness, (int)OperationType.HeadFeed)]
+        public async Task ReadBarrier_PublicReadPreservesSelectedResponseOwnership(int readMode, int operationType)
         {
-            using DocumentServiceRequest request = GetRequestEntity();
-            request.RequestContext.OriginalRequestConsistencyLevel = ConsistencyLevel.Strong;
+            using DocumentServiceRequest template = GetRequestEntity();
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                (OperationType)operationType, ResourceType.Document, AuthorizationTokenType.SystemAll);
+            request.RequestContext = template.RequestContext;
+            request.ResourceId = template.ResourceId;
+            ConsistencyLevel consistency = (ReadMode)readMode == ReadMode.Strong
+                ? ConsistencyLevel.Strong : ConsistencyLevel.BoundedStaleness;
+            request.Headers[HttpConstants.HttpHeaders.ConsistencyLevel] = consistency.ToString();
+            request.RequestContext.OriginalRequestConsistencyLevel = consistency;
             using BarrierResponseStream selectedBody = new BarrierResponseStream();
             TaskCompletionSource<StoreResponse> redundant = new TaskCompletionSource<StoreResponse>();
+            int barrierRequests = 0;
             QuorumReader reader = CreateOrderedBarrierReader((uri, operation) =>
             {
                 int index = GetBarrierReplicaIndex(uri);
-                if (operation.OperationType == OperationType.Read)
+                if (operation.OperationType == (OperationType)operationType && operation.ResourceType == ResourceType.Document)
                 {
                     StoreResponse response = CreateBarrierQuorumResponse(index == 0 ? 100 : 90, 95);
                     if (index == 0)
@@ -2737,15 +2841,17 @@ namespace Microsoft.Azure.Documents
                     return Task.FromResult(response);
                 }
 
+                Interlocked.Increment(ref barrierRequests);
                 return index == 2 ? redundant.Task : Task.FromResult(CreateBarrierQuorumResponse());
             });
 
-            Task<StoreResponse> read = reader.ReadStrongAsync(request, 2, ReadMode.Strong);
+            Task<StoreResponse> read = reader.ReadStrongAsync(request, 2, (ReadMode)readMode);
             try
             {
                 StoreResponse response = await read.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.AreSame(selectedBody, response.ResponseBody);
                 Assert.AreEqual(0, selectedBody.DisposeCount);
+                Assert.AreEqual(3, barrierRequests, "Each operation must execute replica barriers, not bypass them.");
                 Assert.IsFalse(redundant.Task.IsCompleted);
             }
             finally
@@ -2755,20 +2861,32 @@ namespace Microsoft.Azure.Documents
             }
         }
 
-        [TestMethod]
-        public async Task ReadBarrier_OrdinaryReadRetainsFatalExceptionBehavior()
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_NonBarrierCollectorsStillWaitAndPreserveFatalErrors(bool writeBarrier)
         {
-            using DocumentServiceRequest request = GetRequestEntity();
+            using DocumentServiceRequest request = writeBarrier ? CreateBarrierQuorumRequest() : GetRequestEntity();
+            TaskCompletionSource<StoreResponse> third = new TaskCompletionSource<StoreResponse>();
             StoreReader storeReader = null;
             CreateOrderedBarrierReader(
                 (uri, _) => GetBarrierReplicaIndex(uri) == 2
-                    ? Task.FromException<StoreResponse>(new PartitionKeyRangeIsSplittingException())
+                    ? third.Task
                     : Task.FromResult(CreateBarrierQuorumResponse()),
                 value => storeReader = value);
 
-            await Assert.ThrowsExceptionAsync<PartitionKeyRangeIsSplittingException>(
-                () => storeReader.ReadMultipleReplicaAsync(
-                    request, false, 2, true, false, ReadMode.Strong, forceReadAll: true));
+            Task<IList<ReferenceCountedDisposable<StoreResult>>> read = storeReader.ReadMultipleReplicaAsync(
+                request, false, 2, true, false, writeBarrier ? ReadMode.Any : ReadMode.Strong, forceReadAll: true);
+            try
+            {
+                Assert.IsFalse(read.IsCompleted, "Without a read-barrier predicate, aggregation must still await every reply.");
+            }
+            finally
+            {
+                third.TrySetException(new PartitionKeyRangeIsSplittingException());
+            }
+
+            await Assert.ThrowsExceptionAsync<PartitionKeyRangeIsSplittingException>(() => read);
         }
 
         [TestMethod]
@@ -2800,19 +2918,24 @@ namespace Microsoft.Azure.Documents
         }
 
         [DataTestMethod]
-        [DataRow(false, 1, true)]
-        [DataRow(true, 1, true)]
-        [DataRow(false, 2, true)]
-        [DataRow(true, 2, true)]
-        [DataRow(false, 3, false)]
-        [DataRow(true, 3, false)]
+        [DataRow(false, 1, true, 4)]
+        [DataRow(true, 1, true, 4)]
+        [DataRow(false, 2, true, 4)]
+        [DataRow(true, 2, true, 4)]
+        [DataRow(false, 3, false, 4)]
+        [DataRow(true, 3, false, 4)]
+        [DataRow(false, 2, false, 3)]
+        [DataRow(true, 2, false, 3)]
+        [DataRow(false, 1, false, 2)]
+        [DataRow(true, 1, false, 2)]
         public async Task ReadBarrier_ConfiguredQuorumAndPrimaryEligibility(
             bool useOldBarrier,
             int readQuorum,
-            bool includePrimary)
+            bool includePrimary,
+            int replicaCount)
         {
             using DocumentServiceRequest request = CreateBarrierQuorumRequest();
-            TaskCompletionSource<StoreResponse>[] replicas = Enumerable.Range(0, includePrimary ? 4 : 3)
+            TaskCompletionSource<StoreResponse>[] replicas = Enumerable.Range(0, replicaCount - (includePrimary ? 0 : 1))
                 .Select(_ => new TaskCompletionSource<StoreResponse>()).ToArray();
             int calls = 0;
             QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
@@ -2822,7 +2945,7 @@ namespace Microsoft.Azure.Documents
                 Assert.IsTrue(includePrimary || !isPrimary);
                 int replica = isPrimary ? 0 : GetBarrierReplicaIndex(uri) + (includePrimary ? 1 : 0);
                 return replicas[replica].Task;
-            });
+            }, replicaCount: replicaCount);
             Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(
                 reader, request, useOldBarrier, readQuorum: readQuorum, allowPrimary: includePrimary);
             try
@@ -2845,6 +2968,92 @@ namespace Microsoft.Azure.Documents
                 foreach (TaskCompletionSource<StoreResponse> replica in replicas)
                 {
                     replica.TrySetResult(CreateBarrierQuorumResponse());
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow((int)OperationType.Read, false, false)]
+        [DataRow((int)OperationType.Head, true, false)]
+        [DataRow((int)OperationType.Head, false, true)]
+        public async Task ReadBarrier_CollectorRejectsUnsupportedRequestCombinations(
+            int operationType,
+            bool useSessionToken,
+            bool checkMinLsn)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest((OperationType)operationType);
+            StoreReader storeReader = null;
+            int transportCalls = 0;
+            CreateOrderedBarrierReader((_, _) =>
+            {
+                transportCalls++;
+                return Task.FromResult(CreateBarrierQuorumResponse());
+            }, value => storeReader = value);
+
+            await Assert.ThrowsExceptionAsync<ArgumentException>(() => storeReader.ReadMultipleReplicaAsync(
+                request, false, 2, true, useSessionToken, ReadMode.Strong, checkMinLSN: checkMinLsn,
+                forceReadAll: true, isReadBarrierSatisfied: HasBarrierQuorumForTesting));
+            Assert.AreEqual(0, transportCalls, "Unsupported barrier collection must fail before contacting replicas.");
+        }
+
+        [DataTestMethod]
+        [DataRow((int)OperationType.Head)]
+        [DataRow((int)OperationType.HeadFeed)]
+        public async Task ReadBarrier_CollectorSupportsBothGeneratedBarrierOperations(int operationType)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest((OperationType)operationType);
+            StoreReader storeReader = null;
+            CreateOrderedBarrierReader((_, _) => Task.FromResult(CreateBarrierQuorumResponse()),
+                value => storeReader = value);
+
+            IList<ReferenceCountedDisposable<StoreResult>> responses = await storeReader.ReadMultipleReplicaAsync(
+                request, false, 2, true, false, ReadMode.Strong, forceReadAll: true,
+                isReadBarrierSatisfied: HasBarrierQuorumForTesting);
+            try
+            {
+                Assert.IsTrue(HasBarrierQuorumForTesting(responses));
+            }
+            finally
+            {
+                foreach (ReferenceCountedDisposable<StoreResult> response in responses)
+                {
+                    response.Dispose();
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(1)]
+        [DataRow(2)]
+        public async Task ReadBarrier_InsufficientSecondaryAddressesRefreshWithoutInventingVotes(int replicaCount)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            request.RequestContext.PerformLocalRefreshOnGoneException = true;
+            Mock<IAddressResolver> resolver = new Mock<IAddressResolver>();
+            StoreReader storeReader = null;
+            int transportCalls = 0;
+            CreateOrderedBarrierReader((_, _) =>
+            {
+                transportCalls++;
+                return Task.FromResult(CreateBarrierQuorumResponse());
+            }, value => storeReader = value, addressResolver: resolver, replicaCount: replicaCount);
+
+            IList<ReferenceCountedDisposable<StoreResult>> responses = await storeReader.ReadMultipleReplicaAsync(
+                request, false, 2, true, false, ReadMode.Strong, forceReadAll: true,
+                isReadBarrierSatisfied: HasBarrierQuorumForTesting);
+            try
+            {
+                Assert.AreEqual(0, responses.Count);
+                Assert.AreEqual(0, transportCalls, "Missing replicas cannot be replaced by votes from primary or repeated requests.");
+                Assert.IsTrue(request.RequestContext.ForceRefreshAddressCache);
+                resolver.Verify(value => value.ResolveAsync(It.IsAny<DocumentServiceRequest>(), false, CancellationToken.None), Times.Once);
+                resolver.Verify(value => value.ResolveAsync(It.IsAny<DocumentServiceRequest>(), true, CancellationToken.None), Times.Once);
+            }
+            finally
+            {
+                foreach (ReferenceCountedDisposable<StoreResult> response in responses)
+                {
+                    response.Dispose();
                 }
             }
         }
@@ -2974,17 +3183,27 @@ namespace Microsoft.Azure.Documents
             CollectionAssert.AreEqual(sufficientReplica == 0 ? new[] { 2, 1, 1 } : new[] { 2, 2, 2 }, calls);
         }
 
-        [TestMethod]
-        public async Task ReadBarrier_Audit_GlobalOnlyAll429EvaluatesEveryEligibleReplica()
+        [DataTestMethod]
+        [DataRow(false, false, (int)ReadMode.Strong)]
+        [DataRow(true, false, (int)ReadMode.Strong)]
+        [DataRow(false, true, (int)ReadMode.Strong)]
+        [DataRow(false, false, (int)ReadMode.BoundedStaleness)]
+        [DataRow(true, false, (int)ReadMode.BoundedStaleness)]
+        [DataRow(false, true, (int)ReadMode.BoundedStaleness)]
+        public async Task ReadBarrier_All429EvaluatesEveryEligibleReplicaBeforeYielding(
+            bool useOldBarrier,
+            bool globalOnly,
+            int readMode)
         {
             using DocumentServiceRequest request = CreateBarrierQuorumRequest();
             int[] calls = new int[3];
             QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
             {
                 int replica = GetBarrierReplicaIndex(uri);
+                calls[replica]++;
                 StoreResponse response = CreateBarrierQuorumResponse(
-                    globalCommittedLsn: ++calls[replica] == 1 ? 95 : 100);
-                if (calls[replica] > 1)
+                    globalCommittedLsn: globalOnly && calls[replica] == 1 ? 95 : 100);
+                if (!globalOnly || calls[replica] > 1)
                 {
                     response.Status = (int)StatusCodes.TooManyRequests;
                 }
@@ -2992,10 +3211,12 @@ namespace Microsoft.Azure.Documents
                 return Task.FromResult(response);
             }, enableBarrierEarlyYieldOn429: true);
 
-            (bool isSuccess, StoreResponse throttledResponse) = await InvokeReadBarrier(reader, request, useOldBarrier: false);
+            (bool isSuccess, StoreResponse throttledResponse) = await InvokeReadBarrier(
+                reader, request, useOldBarrier, readMode: (ReadMode)readMode);
             Assert.IsFalse(isSuccess);
             Assert.AreEqual((int)StatusCodes.TooManyRequests, throttledResponse.Status);
-            CollectionAssert.AreEqual(new[] { 2, 2, 2 }, calls);
+            int expectedCalls = globalOnly ? 2 : 1;
+            CollectionAssert.AreEqual(new[] { expectedCalls, expectedCalls, expectedCalls }, calls);
         }
 
         [DataTestMethod]
@@ -3259,11 +3480,11 @@ namespace Microsoft.Azure.Documents
             return (bool)method.Invoke(null, new object[] { responses, 2, 100L, 100L, false });
         }
 
-        private static DocumentServiceRequest CreateBarrierQuorumRequest()
+        private static DocumentServiceRequest CreateBarrierQuorumRequest(OperationType operationType = OperationType.Head)
         {
             DocumentServiceRequest request = DocumentServiceRequest.Create(
-                OperationType.Head,
-                ResourceType.Collection,
+                operationType,
+                operationType == OperationType.HeadFeed ? ResourceType.Database : ResourceType.Collection,
                 AuthorizationTokenType.SystemAll);
             using DocumentServiceRequest read = GetRequestEntity();
             request.RequestContext = read.RequestContext;
@@ -3275,7 +3496,8 @@ namespace Microsoft.Azure.Documents
             Func<Uri, DocumentServiceRequest, Task<StoreResponse>> handler,
             Action<StoreReader> storeReaderCreated = null,
             bool enableBarrierEarlyYieldOn429 = false,
-            Mock<IAddressResolver> addressResolver = null)
+            Mock<IAddressResolver> addressResolver = null,
+            int replicaCount = 4)
         {
             Mock<IAddressEnumerator> enumerator = new Mock<IAddressEnumerator>();
             enumerator.Setup(value => value.GetTransportAddresses(
@@ -3289,7 +3511,8 @@ namespace Microsoft.Azure.Documents
                 enableBarrierEarlyYieldOn429: enableBarrierEarlyYieldOn429,
                 addressEnumerator: enumerator.Object,
                 storeReaderCreated: storeReaderCreated,
-                addressResolver: addressResolver);
+                addressResolver: addressResolver,
+                replicaCount: replicaCount);
         }
 
         private static int GetBarrierReplicaIndex(Uri uri)
@@ -3329,14 +3552,15 @@ namespace Microsoft.Azure.Documents
             bool useOldBarrier,
             long globalCommittedLsn = 100,
             int readQuorum = 2,
-            bool allowPrimary = false)
+            bool allowPrimary = false,
+            ReadMode readMode = ReadMode.Strong)
         {
             MethodInfo method = typeof(QuorumReader).GetMethod(
                 useOldBarrier ? "WaitForReadBarrierOldAsync" : "WaitForReadBarrierNewAsync",
                 BindingFlags.Instance | BindingFlags.NonPublic);
             return (Task<(bool isSuccess, StoreResponse throttledResponse)>)method.Invoke(
                 reader,
-                new object[] { request, allowPrimary, readQuorum, 100L, globalCommittedLsn, ReadMode.Strong });
+                new object[] { request, allowPrimary, readQuorum, 100L, globalCommittedLsn, readMode });
         }
 
         private sealed class BarrierResponseStream : MemoryStream
@@ -3365,7 +3589,8 @@ namespace Microsoft.Azure.Documents
            bool enableBarrierEarlyYieldOn429 = false,
            IAddressEnumerator addressEnumerator = null,
            Action<StoreReader> storeReaderCreated = null,
-           Mock<IAddressResolver> addressResolver = null)
+           Mock<IAddressResolver> addressResolver = null,
+           int replicaCount = 4)
         {
             Mock<TransportClient> mockTransportClient = new Mock<TransportClient>();
             mockTransportClient
@@ -3375,12 +3600,11 @@ namespace Microsoft.Azure.Documents
                 .Setup(x => x.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), It.IsAny<DocumentServiceRequest>()))
                 .Returns<TransportAddressUri, DocumentServiceRequest>((x, y) => invokeResourceOperationAsyncHandler(x.Uri, y));
 
-            const int totalReplicaCount = 4;
-            AddressInformation[] addressInformation = new AddressInformation[totalReplicaCount];
+            AddressInformation[] addressInformation = new AddressInformation[replicaCount];
 
             // construct URIs that look like the actual uri
             // rntbd://yt1prdddc01-docdb-1.documents.azure.com:14003/apps/ce8ab332-f59e-4ce7-a68e-db7e7cfaa128/services/68cc0b50-04c6-4716-bc31-2dfefd29e3ee/partitions/5604283d-0907-4bf4-9357-4fa9e62de7b5/replicas/131170760736528207s/
-            for (int i = 0; i < totalReplicaCount; i++)
+            for (int i = 0; i < replicaCount; i++)
             {
                 addressInformation[i] = new AddressInformation(
                     physicalUri:
