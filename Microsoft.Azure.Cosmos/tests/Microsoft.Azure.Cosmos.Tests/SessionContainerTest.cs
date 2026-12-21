@@ -24,6 +24,42 @@ namespace Microsoft.Azure.Cosmos
     [TestClass]
     public class SessionContainerTest
     {
+        [TestMethod]
+        public void SetSessionTokenMergesVersionChangeAndRejectsRegionMismatchAtomically()
+        {
+            string rid = ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString();
+            const string name = "dbs/db/colls/c1";
+            SessionContainer versionChange = new SessionContainer("localhost");
+            versionChange.SetSessionToken(rid, name, new RequestNameValueCollection
+            {
+                { HttpConstants.HttpHeaders.SessionToken, "0:1#100#1=20" }
+            });
+            versionChange.SetSessionToken(rid, name, new RequestNameValueCollection
+            {
+                { HttpConstants.HttpHeaders.SessionToken, "0:2#90#1=20#2=5" }
+            });
+
+            bool falseProgressMergeDisabled = string.Equals(
+                Environment.GetEnvironmentVariable("AZURE_COSMOS_SESSION_TOKEN_FALSE_PROGRESS_MERGE_DISABLED"),
+                "true",
+                StringComparison.OrdinalIgnoreCase);
+            Assert.AreEqual(
+                falseProgressMergeDisabled ? "0:2#100#1=20#2=5" : "0:2#90#1=20#2=5",
+                versionChange.GetSessionToken(name));
+
+            SessionContainer regionMismatch = new SessionContainer("localhost");
+            regionMismatch.SetSessionToken(rid, name, new RequestNameValueCollection
+            {
+                { HttpConstants.HttpHeaders.SessionToken, "0:1#100#1=20" }
+            });
+            Assert.ThrowsException<InternalServerErrorException>(() => regionMismatch.SetSessionToken(
+                rid, name, new RequestNameValueCollection
+                {
+                    { HttpConstants.HttpHeaders.SessionToken, "0:1#101#1=20#2=5" }
+                }));
+            Assert.AreEqual("0:1#100#1=20", regionMismatch.GetSessionToken(name));
+        }
+
         /// <summary>
         /// Simple test for <see cref="SessionContainer"/> class.
         /// </summary>

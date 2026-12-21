@@ -32,6 +32,47 @@ namespace Microsoft.Azure.Cosmos
     [TestClass]
     public class GatewayStoreModelTest
     {
+        [DataTestMethod]
+        [DataRow("2", true)]
+        [DataRow("1", false)]
+        public async Task ProcessMessage_PartitionMoved_RefreshesRoutingCache(string servedRange, bool moved)
+        {
+            const string collectionRid = "OVJwAOcMtA0=";
+            Mock<IDocumentClientInternal> documentClient = new Mock<IDocumentClientInternal>();
+            documentClient.Setup(client => client.ServiceEndpoint).Returns(new Uri("https://foo"));
+            using GlobalEndpointManager endpoints = new GlobalEndpointManager(documentClient.Object, new ConnectionPolicy());
+            Mock<PartitionKeyRangeCache> cache = new Mock<PartitionKeyRangeCache>(null, null, null, null, false, false, null);
+            cache.Setup(c => c.TryGetPartitionKeyRangeByIdAsync(
+                collectionRid, servedRange, It.IsAny<ITrace>(), true))
+                .ReturnsAsync(new PartitionKeyRange { Id = servedRange });
+            using GatewayStoreModel store = new GatewayStoreModel(
+                endpoints, new SessionContainer("test"), ConsistencyLevel.Session, DocumentClientEventSource.Instance, null,
+                MockCosmosUtil.CreateMockCosmosHttpClientFromFunc(request =>
+                {
+                    HttpResponseMessage response = new HttpResponseMessage(HttpStatusCode.OK);
+                    response.Headers.Add(HttpConstants.HttpHeaders.PartitionKeyRangeId, servedRange);
+                    response.Headers.Add(HttpConstants.HttpHeaders.SessionToken, servedRange + ":1#20");
+                    return Task.FromResult(response);
+                }),
+                GlobalPartitionEndpointManagerNoOp.Instance);
+            store.SetCaches(cache.Object, null);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Read, ResourceType.Document,
+                "dbs/OVJwAA==/colls/OVJwAOcMtA0=/docs/OVJwAOcMtA0BAAAAAAAAAA==/",
+                AuthorizationTokenType.PrimaryMasterKey,
+                new RequestNameValueCollection { { HttpConstants.HttpHeaders.SessionToken, "1:1#10" } });
+            request.RequestContext.ResolvedCollectionRid = collectionRid;
+            request.RequestContext.ResolvedPartitionKeyRange = new PartitionKeyRange { Id = "1" };
+            using (new ActivityScope(Guid.NewGuid()))
+            {
+                DocumentServiceResponse response = await store.ProcessMessageAsync(request);
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            }
+
+            cache.Verify(c => c.TryGetPartitionKeyRangeByIdAsync(
+                collectionRid, servedRange, It.IsAny<ITrace>(), true), moved ? Times.Once() : Times.Never());
+        }
+
         private class TestTraceListener : TraceListener
         {
             public Action<string> Callback { get; set; }
@@ -833,6 +874,50 @@ namespace Microsoft.Azure.Cosmos
             await this.GatewayStoreModel_Exception_UpdateSessionTokenOnKnownException(new PreconditionFailedException("test", headers, new Uri("http://one.com")));
         }
 
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task CollectionDeleteClearsOnlyDeletedCollectionSessionTokens(bool nameBased)
+        {
+            string deletedRid = ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString();
+            string retainedRid = ResourceId.NewDocumentCollectionId(42, 130).DocumentCollectionId.ToString();
+            const string deletedName = "dbs/db/colls/c1";
+            const string retainedName = "dbs/db/colls/c2";
+            const string token = "0:1#100#1=20";
+            SessionContainer sessionContainer = new SessionContainer(string.Empty);
+            sessionContainer.SetSessionToken(deletedRid, deletedName, new RequestNameValueCollection { { HttpConstants.HttpHeaders.SessionToken, token } });
+            sessionContainer.SetSessionToken(retainedRid, retainedName, new RequestNameValueCollection { { HttpConstants.HttpHeaders.SessionToken, token } });
+            int sends = 0;
+            using HttpMessageHandler handler = new MockMessageHandler(request =>
+            {
+                sends++;
+                Assert.AreEqual(HttpMethod.Delete, request.Method);
+                HttpResponseMessage response = new HttpResponseMessage(HttpStatusCode.NoContent);
+                // RID-based deletes must use the request RID, not this deliberately different owner.
+                response.Headers.Add(HttpConstants.HttpHeaders.OwnerId, nameBased ? deletedRid : retainedRid);
+                return Task.FromResult(response);
+            });
+            Mock<IDocumentClientInternal> documentClient = new Mock<IDocumentClientInternal>();
+            documentClient.Setup(c => c.ServiceEndpoint).Returns(new Uri("https://foo"));
+            using GlobalEndpointManager endpoints = new GlobalEndpointManager(documentClient.Object, new ConnectionPolicy());
+            using GatewayStoreModel gateway = new GatewayStoreModel(
+                endpoints, sessionContainer, ConsistencyLevel.Eventual, DocumentClientEventSource.Instance, null,
+                MockCosmosUtil.CreateCosmosHttpClient(() => new HttpClient(handler)),
+                GlobalPartitionEndpointManagerNoOp.Instance);
+            TestUtils.SetupCachesInGatewayStoreModel(gateway, endpoints);
+            using DocumentServiceRequest delete = nameBased
+                ? DocumentServiceRequest.CreateFromName(OperationType.Delete, deletedName, ResourceType.Collection, AuthorizationTokenType.PrimaryMasterKey)
+                : DocumentServiceRequest.Create(OperationType.Delete, deletedRid, ResourceType.Collection, AuthorizationTokenType.PrimaryMasterKey);
+
+            using ActivityScope activity = new ActivityScope(Guid.NewGuid());
+            DocumentServiceResponse result = await gateway.ProcessMessageAsync(delete);
+
+            Assert.AreEqual(HttpStatusCode.NoContent, result.StatusCode);
+            Assert.AreEqual(1, sends);
+            Assert.AreEqual(string.Empty, sessionContainer.GetSessionToken(deletedName));
+            Assert.AreEqual(token, sessionContainer.GetSessionToken(retainedName));
+        }
+
         private async Task GatewayStoreModel_Exception_UpdateSessionTokenOnKnownException(Exception ex)
         {
             const string originalSessionToken = "0:1#100#1=20#2=5#3=30";
@@ -898,6 +983,16 @@ namespace Microsoft.Azure.Cosmos
             await this.GatewayStoreModel_Exception_NotUpdateSessionTokenOnKnownException(new RequestRateTooLargeException("429", headers, new Uri("http://one.com")));
         }
 
+        [TestMethod]
+        public async Task GatewayStoreModel_Exception_NotUpdateSessionTokenOn404_1002()
+        {
+            INameValueCollection headers = new RequestNameValueCollection();
+            headers.Set(HttpConstants.HttpHeaders.SessionToken, "0:1#100#1=20#2=5#3=30");
+            headers.Set(WFConstants.BackendHeaders.SubStatus, ((int)SubStatusCodes.ReadSessionNotAvailable).ToString());
+            await this.GatewayStoreModel_Exception_NotUpdateSessionTokenOnKnownException(
+                new NotFoundException("session unavailable", headers, new Uri("http://one.com")));
+        }
+
         private async Task GatewayStoreModel_Exception_NotUpdateSessionTokenOnKnownException(Exception ex)
         {
             const string originalSessionToken = "0:1#100#1=20#2=5#3=30";
@@ -936,15 +1031,17 @@ namespace Microsoft.Azure.Cosmos
                 {
                     request.UseStatusCodeFor429 = true;
                     request.UseStatusCodeForFailures = true;
+                    DocumentClientException actual = null;
                     try
                     {
-                        DocumentServiceResponse response = await storeModel.ProcessMessageAsync(request);
-                        Assert.Fail("Should had thrown exception");
+                        await storeModel.ProcessMessageAsync(request);
                     }
-                    catch (Exception)
+                    catch (DocumentClientException caught)
                     {
-                        // Expecting exception
+                        actual = caught;
                     }
+
+                    Assert.AreSame(ex, actual);
                     Assert.AreEqual(string.Empty, sessionContainer.GetSessionToken("dbs/OVJwAA==/colls/OVJwAOcMtA0="));
                 }
             }
@@ -1049,7 +1146,7 @@ namespace Microsoft.Azure.Cosmos
             {
                 HttpResponseMessage response = new HttpResponseMessage(httpStatusCode);
                 response.Headers.Add(HttpConstants.HttpHeaders.SessionToken, updatedSessionToken);
-                response.Headers.Add(WFConstants.BackendHeaders.SubStatus, subStatusCode.ToString());
+                response.Headers.Add(WFConstants.BackendHeaders.SubStatus, ((int)subStatusCode).ToString(System.Globalization.CultureInfo.InvariantCulture));
                 return Task.FromResult(response);
             };
 
@@ -1165,7 +1262,7 @@ namespace Microsoft.Azure.Cosmos
             {
                 HttpResponseMessage response = new HttpResponseMessage(httpStatusCode);
                 response.Headers.Add(HttpConstants.HttpHeaders.SessionToken, updatedSessionToken);
-                response.Headers.Add(WFConstants.BackendHeaders.SubStatus, subStatusCode.ToString());
+                response.Headers.Add(WFConstants.BackendHeaders.SubStatus, ((int)subStatusCode).ToString(System.Globalization.CultureInfo.InvariantCulture));
                 return Task.FromResult(response);
             };
 
