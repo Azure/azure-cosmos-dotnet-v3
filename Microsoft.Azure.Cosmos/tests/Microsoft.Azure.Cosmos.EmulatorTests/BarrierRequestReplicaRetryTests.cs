@@ -15,6 +15,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
     using Microsoft.Azure.Cosmos;
     using Microsoft.Azure.Documents;
     using Microsoft.Azure.Documents.Collections;
+    using Microsoft.Azure.Documents.Routing;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using static Microsoft.Azure.Cosmos.SDK.EmulatorTests.TransportClientHelper;
 
@@ -179,20 +180,27 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             }
         }
 
-        [TestMethod]
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(false, true)]
+        [DataRow(true, true)]
         [Owner("aavasthy")]
         [Description("Validates that read barrier requests retry on primary when quorum replica returns 410/1022")]
         [TestCategory("MultiRegion")]
-        public async Task ReadBarrier_QuorumReplicaLeaseNotFound_RetriesOnPrimary()
+        public async Task ReadBarrier_QuorumReplicaLeaseNotFound_RetriesOnPrimary(
+            bool transportException,
+            bool otherReplicasFail)
         {
             ToDoActivity item = ToDoActivity.CreateRandomToDoActivity();
             await this.container.CreateItemAsync(item, new Cosmos.PartitionKey(item.pk));
 
             object stateLock = new object();
+            HashSet<DocumentServiceRequest> primaryRequests = new HashSet<DocumentServiceRequest>();
             int barrierRequestCount = 0;
             int forceRefreshAddressCacheSeenCount = 0;
-            const long targetLsn = 100;
-            bool shouldInterceptRead = true;
+            bool leaseFailureInjected = false;
+            long targetLsn = -1;
             string targetItemId = item.id;
 
             CosmosClientOptions clientOptions = new CosmosClientOptions()
@@ -201,23 +209,37 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 ConsistencyLevel = Cosmos.ConsistencyLevel.Strong,
                 TransportClientHandlerFactory = (transport) => new TransportClientWrapper(
                     transport,
+                    interceptor: (address, _, request) =>
+                    {
+                        if (request.OperationType == OperationType.Head &&
+                            address.AbsolutePath.TrimEnd('/').EndsWith("p", StringComparison.Ordinal))
+                        {
+                            lock (stateLock)
+                            {
+                                primaryRequests.Add(request);
+                            }
+                        }
+                    },
                     interceptorAfterResult: (request, storeResponse) =>
                     {
                         lock (stateLock)
                         {
-                            // Only manipulate the read response for our specific test item when flag is set
                             if (request.OperationType == OperationType.Read &&
                                 storeResponse.StatusCode == HttpStatusCode.OK &&
                                 request.ResourceAddress != null &&
-                                request.ResourceAddress.Contains(targetItemId) &&
-                                shouldInterceptRead)
+                                request.ResourceAddress.Contains(targetItemId))
                             {
-                                shouldInterceptRead = false;
-                                // This triggers barrier in QuorumReader.ReadQuorumAsync
+                                if (targetLsn < 0)
+                                {
+                                    targetLsn = storeResponse.LSN;
+                                    Assert.IsTrue(targetLsn > 0, "The barrier must target a real committed item LSN.");
+                                }
+
                                 storeResponse.Headers.Set(WFConstants.BackendHeaders.NumberOfReadRegions, "2");
                                 storeResponse.Headers.Set(WFConstants.BackendHeaders.LSN, targetLsn.ToString(CultureInfo.InvariantCulture));
+                                storeResponse.Headers.Set(WFConstants.BackendHeaders.LocalLSN, targetLsn.ToString(CultureInfo.InvariantCulture));
                                 storeResponse.Headers.Set(WFConstants.BackendHeaders.ItemLSN, targetLsn.ToString(CultureInfo.InvariantCulture));
-                                storeResponse.Headers.Set(WFConstants.BackendHeaders.GlobalCommittedLSN, "50"); // Behind LSN
+                                storeResponse.Headers.Set(WFConstants.BackendHeaders.GlobalCommittedLSN, (targetLsn - 1).ToString(CultureInfo.InvariantCulture));
                             }
 
                             // Handle barrier (HEAD) requests
@@ -231,19 +253,36 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                                     forceRefreshAddressCacheSeenCount++;
                                 }
 
-                                // First attempt (quorum replica) fails with 410/1022
+                                if (primaryRequests.Contains(request))
+                                {
+                                    return storeResponse;
+                                }
+
+                                // Keep secondary proof incomplete so primary fallback is actually required.
+                                storeResponse.Headers.Set(WFConstants.BackendHeaders.LSN, (targetLsn - 1).ToString(CultureInfo.InvariantCulture));
+                                storeResponse.Headers.Set(WFConstants.BackendHeaders.LocalLSN, (targetLsn - 1).ToString(CultureInfo.InvariantCulture));
+                                storeResponse.Headers.Set(WFConstants.BackendHeaders.GlobalCommittedLSN, (targetLsn - 1).ToString(CultureInfo.InvariantCulture));
                                 if (barrierRequestCount == 1)
                                 {
-                                    DictionaryNameValueCollection headers = new DictionaryNameValueCollection();
-                                    headers.Set(WFConstants.BackendHeaders.SubStatus,
-                                        ((int)SubStatusCodes.LeaseNotFound).ToString(CultureInfo.InvariantCulture));
-
-                                    return new StoreResponse()
+                                    leaseFailureInjected = true;
+                                    if (transportException)
                                     {
-                                        Status = 410,
-                                        Headers = headers,
-                                        ResponseBody = new MemoryStream(Encoding.UTF8.GetBytes("Lease not found"))
-                                    };
+                                        LeaseNotFoundException exception = new LeaseNotFoundException("Lease not found", storeResponse.Headers);
+                                        storeResponse.ResponseBody?.Dispose();
+                                        throw exception;
+                                    }
+
+                                    storeResponse.Headers.Set(WFConstants.BackendHeaders.SubStatus,
+                                        ((int)SubStatusCodes.LeaseNotFound).ToString(CultureInfo.InvariantCulture));
+                                    storeResponse.Status = (int)HttpStatusCode.Gone;
+                                    storeResponse.ResponseBody?.Dispose();
+                                    storeResponse.ResponseBody = new MemoryStream(Encoding.UTF8.GetBytes(
+                                        "{\"code\":\"Gone\",\"message\":\"Lease not found\"}"));
+                                }
+                                else if (otherReplicasFail)
+                                {
+                                    storeResponse.ResponseBody?.Dispose();
+                                    throw new GoneException();
                                 }
                             }
                         }
@@ -255,27 +294,24 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             using CosmosClient client = new CosmosClient(this.connectionString, clientOptions);
             Container testContainer = client.GetContainer(this.database.Id, this.container.Id);
 
+            using CancellationTokenSource cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             try
             {
                 // Act
                 ItemResponse<ToDoActivity> response = await testContainer.ReadItemAsync<ToDoActivity>(
                     item.id,
-                    new Cosmos.PartitionKey(item.pk));
+                    new Cosmos.PartitionKey(item.pk),
+                    cancellationToken: cancellation.Token);
 
                 // Assert
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, "Read should succeed after barrier retry");
 
                 lock (stateLock)
                 {
-                    if (barrierRequestCount > 0)
-                    {
-                        Assert.IsTrue(barrierRequestCount >= 2, $"Should make at least 2 barrier requests (had {barrierRequestCount})");
-                        Assert.IsTrue(forceRefreshAddressCacheSeenCount > 0, "Retry should have ForceRefreshAddressCache=true");
-                    }
-                    else
-                    {
-                        Assert.Inconclusive("Barrier requests were not triggered. This test requires a multi-region Strong consistency account.");
-                    }
+                    Assert.IsTrue(barrierRequestCount > 0, "The read must execute the injected barrier scenario.");
+                    Assert.IsTrue(leaseFailureInjected, "The read must encounter the injected lease failure.");
+                    Assert.IsTrue(primaryRequests.Count > 0, "The read must contact the actual primary replica.");
+                    Assert.IsTrue(forceRefreshAddressCacheSeenCount > 0, "Retry should have ForceRefreshAddressCache=true");
                 }
             }
             catch (CosmosException ex)
@@ -400,59 +436,80 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             }
         }
 
-        [TestMethod]
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
         [Owner("aavasthy")]
         [Description("Validates that read barrier retries on primary when replica returns 410/1022, and if primary fails, SDK updates region list and retries on next available region")]
         [TestCategory("MultiRegion")]
-        public async Task ReadBarrier_ReplicaAndPrimaryFail_RetriesOnNextAvailableRegion()
+        public async Task ReadBarrier_ReplicaAndPrimaryFail_RetriesOnNextAvailableRegion(bool transportException)
         {
             ToDoActivity item = ToDoActivity.CreateRandomToDoActivity();
             await this.container.CreateItemAsync(item, new Cosmos.PartitionKey(item.pk));
+            AccountProperties account = await this.cosmosClient.ReadAccountAsync();
+            List<string> preferredRegions = account.ReadableRegions.Select(region => region.Name).ToList();
+            Assert.IsTrue(preferredRegions.Count >= 2, "Region failover requires at least two readable regions.");
 
             object stateLock = new object();
+            HashSet<DocumentServiceRequest> primaryRequests = new HashSet<DocumentServiceRequest>();
             int barrierRequestCount = 0;
             int primaryBarrierAttempts = 0;
-            Dictionary<string, bool> uniqueRegionsContacted = new Dictionary<string, bool>();
-            List<string> barrierRequestRegions = new List<string>();
-            bool shouldTriggerBarrier = true;
+            HashSet<string> successfulReadRegions = new HashSet<string>();
+            string failingRegion = null;
+            long targetLsn = -1;
             string targetItemId = item.id;
 
             CosmosClientOptions clientOptions = new CosmosClientOptions()
             {
                 ConnectionMode = ConnectionMode.Direct,
                 ConsistencyLevel = Cosmos.ConsistencyLevel.Strong,
+                ApplicationPreferredRegions = preferredRegions,
                 TransportClientHandlerFactory = (transport) => new TransportClientWrapper(
                     transport,
+                    interceptor: (address, _, request) =>
+                    {
+                        if (request.OperationType == OperationType.Head &&
+                            address.AbsolutePath.TrimEnd('/').EndsWith("p", StringComparison.Ordinal))
+                        {
+                            lock (stateLock)
+                            {
+                                primaryRequests.Add(request);
+                            }
+                        }
+                    },
                     interceptorAfterResult: (request, storeResponse) =>
                     {
                         lock (stateLock)
                         {
-                            // Track all regions contacted
                             string currentRegion = request.RequestContext?.LocationEndpointToRoute?.ToString();
-                            if (!string.IsNullOrEmpty(currentRegion))
-                            {
-                                uniqueRegionsContacted[currentRegion] = true;
-                            }
 
                             if (request.OperationType == OperationType.Read &&
                                 storeResponse.StatusCode == HttpStatusCode.OK &&
-                                request.ResourceAddress?.Contains(targetItemId) == true &&
-                                shouldTriggerBarrier)
+                                request.ResourceAddress?.Contains(targetItemId) == true)
                             {
-                                shouldTriggerBarrier = false;
-                                // Force barrier check by setting GlobalCommittedLSN behind LSN
-                                storeResponse.Headers.Set(WFConstants.BackendHeaders.NumberOfReadRegions, "2");
-                                storeResponse.Headers.Set(WFConstants.BackendHeaders.LSN, "100");
-                                storeResponse.Headers.Set(WFConstants.BackendHeaders.ItemLSN, "100");
-                                storeResponse.Headers.Set(WFConstants.BackendHeaders.GlobalCommittedLSN, "50"); // Behind LSN - triggers barrier
+                                if (targetLsn < 0)
+                                {
+                                    targetLsn = storeResponse.LSN;
+                                    Assert.IsTrue(targetLsn > 0, "The barrier must target a real committed item LSN.");
+                                    Assert.IsFalse(string.IsNullOrEmpty(currentRegion), "The failing read region must be known.");
+                                    failingRegion = currentRegion;
+                                }
+
+                                successfulReadRegions.Add(currentRegion);
+                                if (currentRegion == failingRegion)
+                                {
+                                    storeResponse.Headers.Set(WFConstants.BackendHeaders.NumberOfReadRegions, "2");
+                                    storeResponse.Headers.Set(WFConstants.BackendHeaders.LSN, targetLsn.ToString(CultureInfo.InvariantCulture));
+                                    storeResponse.Headers.Set(WFConstants.BackendHeaders.LocalLSN, targetLsn.ToString(CultureInfo.InvariantCulture));
+                                    storeResponse.Headers.Set(WFConstants.BackendHeaders.ItemLSN, targetLsn.ToString(CultureInfo.InvariantCulture));
+                                    storeResponse.Headers.Set(WFConstants.BackendHeaders.GlobalCommittedLSN, (targetLsn - 1).ToString(CultureInfo.InvariantCulture));
+                                }
                             }
 
                             if (request.OperationType == OperationType.Head)
                             {
                                 barrierRequestCount++;
-                                barrierRequestRegions.Add(currentRegion ?? "unknown");
-
-                                bool isPrimaryRetry = request.RequestContext?.ForceRefreshAddressCache == true;
+                                bool isPrimaryRetry = primaryRequests.Contains(request);
                                 if (isPrimaryRetry)
                                 {
                                     primaryBarrierAttempts++;
@@ -460,19 +517,23 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
                                 Console.WriteLine($"Barrier #{barrierRequestCount}: Region={currentRegion}, IsPrimary={isPrimaryRetry}");
 
-                                // Simulate 410/1022 for first few attempts to force region retry
-                                if (barrierRequestCount <= 2)
+                                if (currentRegion == failingRegion)
                                 {
-                                    DictionaryNameValueCollection headers = new DictionaryNameValueCollection();
-                                    headers.Set(WFConstants.BackendHeaders.SubStatus,
-                                        ((int)SubStatusCodes.LeaseNotFound).ToString(CultureInfo.InvariantCulture));
-
-                                    return new StoreResponse()
+                                    if (!isPrimaryRetry && transportException)
                                     {
-                                        Status = 410,
-                                        Headers = headers,
-                                        ResponseBody = new MemoryStream(Encoding.UTF8.GetBytes("Lease not found"))
-                                    };
+                                        LeaseNotFoundException exception = new LeaseNotFoundException("Lease not found", storeResponse.Headers);
+                                        storeResponse.ResponseBody?.Dispose();
+                                        throw exception;
+                                    }
+
+                                    storeResponse.Status = (int)(isPrimaryRetry ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Gone);
+                                    storeResponse.Headers.Set(WFConstants.BackendHeaders.SubStatus,
+                                        ((int)(isPrimaryRetry ? SubStatusCodes.Unknown : SubStatusCodes.LeaseNotFound)).ToString(CultureInfo.InvariantCulture));
+                                    storeResponse.ResponseBody?.Dispose();
+                                    storeResponse.ResponseBody = new MemoryStream(Encoding.UTF8.GetBytes(
+                                        isPrimaryRetry
+                                            ? "{\"code\":\"ServiceUnavailable\",\"message\":\"Primary unavailable\"}"
+                                            : "{\"code\":\"Gone\",\"message\":\"Lease not found\"}"));
                                 }
                             }
                         }
@@ -484,36 +545,22 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             using CosmosClient client = new CosmosClient(this.connectionString, clientOptions);
             Container testContainer = client.GetContainer(this.database.Id, this.container.Id);
 
+            using CancellationTokenSource cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(90));
             // Act
             ItemResponse<ToDoActivity> response = await testContainer.ReadItemAsync<ToDoActivity>(
                 item.id,
-                new Cosmos.PartitionKey(item.pk));
+                new Cosmos.PartitionKey(item.pk),
+                cancellationToken: cancellation.Token);
 
             // Assert
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, "Read should eventually succeed");
 
             lock (stateLock)
             {
-                if (barrierRequestCount > 0)
-                {
-                    // Verify replica failure triggers primary retry
-                    Assert.IsTrue(barrierRequestCount >= 2,
-                        "Should have at least 2 barrier attempts (replica + primary)");
-
-                    Assert.IsTrue(primaryBarrierAttempts >= 1,
-                        "Should retry on primary with ForceRefreshAddressCache=true after replica fails");
-
-                    // 3. Verify region failover behavior
-                    if (uniqueRegionsContacted.Count > 1)
-                    {
-                        Assert.IsTrue(barrierRequestCount >= 3,
-                            "When failing over to new region, should have additional barrier attempts");
-                    }
-                }
-                else
-                {
-                    Assert.Inconclusive("Barrier requests were not triggered. This test requires a multi-region Strong consistency account.");
-                }
+                Assert.IsTrue(barrierRequestCount >= 2, "The read must execute replica and primary barrier attempts.");
+                Assert.IsTrue(primaryBarrierAttempts >= 1, "Should retry on the actual primary after replica failure.");
+                Assert.IsTrue(successfulReadRegions.Any(region => !string.IsNullOrEmpty(region) && region != failingRegion),
+                    "A real item read in the healthy region must complete the failover.");
             }
         }
     }

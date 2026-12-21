@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- Direct mode: Reads using Strong or Bounded Staleness consistency no longer wait for or fail because of a redundant replica once enough successful barrier responses prove the required consistency. Global-commit polling checks remaining replicas, and primary fallback handles lease-not-found errors, rejects error responses, and honors cancellation and retry limits.
+
 #### Other Changes
 
 ### <a name="3.66.0-preview.0"/> [3.66.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.0) - 2026-12-07

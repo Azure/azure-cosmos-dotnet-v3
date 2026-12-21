@@ -9,12 +9,15 @@ namespace Microsoft.Azure.Documents
     using System.Collections.Generic;
     using System.Collections.Specialized;
     using System.Globalization;
+    using System.IO;
     using System.Linq;
     using System.Net;
+    using System.Reflection;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Documents.Client;
     using Microsoft.Azure.Documents.Collections;
+    using Microsoft.Azure.Documents.Routing;
 
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Moq;
@@ -1997,6 +2000,1361 @@ namespace Microsoft.Azure.Documents
             Assert.IsTrue(calls >= 4, "The read must attempt quorum selection and primary fallback.");
         }
 
+        private static readonly int[][] BarrierCompletionOrders =
+        {
+            new[] { 0, 1, 2 }, new[] { 0, 2, 1 },
+            new[] { 1, 0, 2 }, new[] { 1, 2, 0 },
+            new[] { 2, 0, 1 }, new[] { 2, 1, 0 },
+        };
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_QuorumDoesNotWaitForRedundantReplica(bool useOldBarrier)
+        {
+            TaskCompletionSource<StoreResponse> redundant = new TaskCompletionSource<StoreResponse>();
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+                GetBarrierReplicaIndex(uri) == 2
+                    ? redundant.Task
+                    : Task.FromResult(CreateBarrierQuorumResponse()));
+
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(
+                reader, request, useOldBarrier);
+            try
+            {
+                Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess,
+                    "A complete barrier proof must not wait for the redundant third replica.");
+                Assert.IsFalse(redundant.Task.IsCompleted);
+            }
+            finally
+            {
+                redundant.TrySetResult(CreateBarrierQuorumResponse());
+                await barrier;
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("SSS")]
+        [DataRow("SSL")]
+        [DataRow("SSE")]
+        [DataRow("SLL")]
+        [DataRow("SLE")]
+        [DataRow("SEE")]
+        [DataRow("LLL")]
+        [DataRow("LLE")]
+        [DataRow("LEE")]
+        [DataRow("EEE")]
+        public async Task ReadBarrier_AllOutcomeAssignmentsAndCompletionOrders(string outcomes)
+        {
+            IEnumerable<string> assignments = BarrierCompletionOrders
+                .Select(order => new string(order.Select(index => outcomes[index]).ToArray()))
+                .Distinct();
+            foreach (string assignment in assignments)
+            {
+                foreach (int[] order in BarrierCompletionOrders)
+                {
+                    TaskCompletionSource<StoreResponse>[] replicas = Enumerable.Range(0, 3)
+                        .Select(_ => new TaskCompletionSource<StoreResponse>()).ToArray();
+                    using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+                    StoreReader storeReader = null;
+                    CreateOrderedBarrierReader(
+                        (uri, _) => replicas[GetBarrierReplicaIndex(uri)].Task,
+                        value => storeReader = value);
+                    Task<IList<ReferenceCountedDisposable<StoreResult>>> read = storeReader.ReadMultipleReplicaAsync(
+                        request, false, 2, true, false, ReadMode.Strong, forceReadAll: true,
+                        isReadBarrierSatisfied: HasBarrierQuorumForTesting);
+                    IList<ReferenceCountedDisposable<StoreResult>> responses = null;
+                    string scenario = $"{assignment}; completion order {string.Join(",", order)}";
+                    try
+                    {
+                        int successes = 0;
+                        foreach (int index in order)
+                        {
+                            if (assignment[index] == 'E')
+                            {
+                                replicas[index].SetException(new PartitionKeyRangeIsSplittingException());
+                            }
+                            else
+                            {
+                                replicas[index].SetResult(CreateBarrierQuorumResponse(
+                                    assignment[index] == 'S' ? 100 : 99));
+                            }
+
+                            successes += assignment[index] == 'S' ? 1 : 0;
+                            if (successes >= 2)
+                            {
+                                responses = await read.WaitAsync(TimeSpan.FromSeconds(5));
+                                Assert.IsTrue(HasBarrierQuorumForTesting(responses), scenario);
+                            }
+                            else if (replicas.Any(replica => !replica.Task.IsCompleted))
+                            {
+                                Assert.IsFalse(read.IsCompleted, $"A possible quorum failed prematurely: {scenario}.");
+                            }
+                        }
+
+                        bool expectedQuorum = assignment.Count(outcome => outcome == 'S') >= 2;
+                        if (!expectedQuorum && assignment.Contains('E'))
+                        {
+                            await Assert.ThrowsExceptionAsync<PartitionKeyRangeIsSplittingException>(() => read);
+                        }
+                        else
+                        {
+                            responses = await read.WaitAsync(TimeSpan.FromSeconds(5));
+                            Assert.AreEqual(expectedQuorum, HasBarrierQuorumForTesting(responses), scenario);
+                        }
+                    }
+                    finally
+                    {
+                        foreach (TaskCompletionSource<StoreResponse> replica in replicas)
+                        {
+                            replica.TrySetResult(CreateBarrierQuorumResponse());
+                        }
+
+                        await read.ContinueWith(completed =>
+                        {
+                            if (completed.IsCompletedSuccessfully)
+                            {
+                                foreach (ReferenceCountedDisposable<StoreResult> response in completed.Result)
+                                {
+                                    response.Dispose();
+                                }
+                            }
+                            else
+                            {
+                                _ = completed.Exception;
+                            }
+                        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    }
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_EarlyFailureWaitsForBothSurvivors(bool useOldBarrier)
+        {
+            TaskCompletionSource<StoreResponse>[] replicas = Enumerable.Range(0, 3)
+                .Select(_ => new TaskCompletionSource<StoreResponse>()).ToArray();
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            QuorumReader reader = CreateOrderedBarrierReader(
+                (uri, _) => replicas[GetBarrierReplicaIndex(uri)].Task);
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            try
+            {
+                replicas[0].SetException(new PartitionKeyRangeIsSplittingException());
+                Assert.IsFalse(barrier.IsCompleted);
+                replicas[1].SetResult(CreateBarrierQuorumResponse());
+                Assert.IsFalse(barrier.IsCompleted);
+                replicas[2].SetResult(CreateBarrierQuorumResponse());
+                Assert.IsTrue((await barrier).isSuccess);
+            }
+            finally
+            {
+                foreach (TaskCompletionSource<StoreResponse> replica in replicas)
+                {
+                    replica.TrySetResult(CreateBarrierQuorumResponse());
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_LocalQuorumWaitsForThirdReplicasGlobalEvidence(bool useOldBarrier)
+        {
+            TaskCompletionSource<StoreResponse> third = new TaskCompletionSource<StoreResponse>();
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+                GetBarrierReplicaIndex(uri) == 2 ? third.Task :
+                Task.FromResult(CreateBarrierQuorumResponse(globalCommittedLsn: 95)));
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            try
+            {
+                Assert.IsFalse(barrier.IsCompleted, "Local convergence is not global commitment.");
+                third.SetResult(CreateBarrierQuorumResponse(lsn: 99));
+                Assert.IsTrue((await barrier).isSuccess);
+            }
+            finally
+            {
+                third.TrySetResult(CreateBarrierQuorumResponse());
+                await barrier;
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, true)]
+        [DataRow(true, true)]
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        public async Task ReadBarrier_IncompleteProofPreservesTopologyFailure(bool useOldBarrier, bool localQuorum)
+        {
+            PartitionKeyRangeIsSplittingException expected = new PartitionKeyRangeIsSplittingException();
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+                GetBarrierReplicaIndex(uri) == 2
+                    ? Task.FromException<StoreResponse>(expected)
+                    : Task.FromResult(CreateBarrierQuorumResponse(
+                        localQuorum ? 100 : 99, localQuorum ? 95 : 100)));
+
+            PartitionKeyRangeIsSplittingException actual = await Assert.ThrowsExceptionAsync<PartitionKeyRangeIsSplittingException>(
+                () => InvokeReadBarrier(reader, request, useOldBarrier));
+            Assert.AreSame(expected, actual);
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task ReadBarrier_CompletedProofHonorsCancellationAndDeadline(bool useOldBarrier, bool cancel)
+        {
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            request.RequestContext.TimeoutHelper = new TimeoutHelper(TimeSpan.FromMinutes(1), cancellation.Token);
+            TaskCompletionSource<StoreResponse> first = new TaskCompletionSource<StoreResponse>();
+            TaskCompletionSource<StoreResponse> second = new TaskCompletionSource<StoreResponse>();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+                GetBarrierReplicaIndex(uri) == 0 ? first.Task : second.Task);
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+
+            if (cancel)
+            {
+                cancellation.Cancel();
+            }
+            else
+            {
+                request.RequestContext.TimeoutHelper = new TimeoutHelper(TimeSpan.FromTicks(-1));
+            }
+
+            first.SetResult(CreateBarrierQuorumResponse());
+            second.SetResult(CreateBarrierQuorumResponse());
+
+            if (cancel)
+            {
+                await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => barrier);
+            }
+            else
+            {
+                GoneException exception = await Assert.ThrowsExceptionAsync<GoneException>(() => barrier);
+                Assert.AreEqual(SubStatusCodes.Server_ReadBarrierFailed, exception.GetSubStatus());
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task ReadBarrier_RedundantReplicaHasIndependentRequestAndCleanup(bool useOldBarrier, bool lateFailure)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            request.Headers["test-snapshot"] = "original";
+            request.RequestContext.RegionName = "original-region";
+            TaskCompletionSource<StoreResponse> third = new TaskCompletionSource<StoreResponse>();
+            Dictionary<int, DocumentServiceRequest> requests = new Dictionary<int, DocumentServiceRequest>();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, replicaRequest) =>
+            {
+                int index = GetBarrierReplicaIndex(uri);
+                requests.Add(index, replicaRequest);
+                return index == 2 ? third.Task : Task.FromResult(CreateBarrierQuorumResponse());
+            });
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            try
+            {
+                Assert.IsTrue((await barrier).isSuccess);
+                Assert.AreEqual(3, requests.Count);
+                foreach (DocumentServiceRequest replicaRequest in requests.Values)
+                {
+                    Assert.AreNotSame(request, replicaRequest);
+                    Assert.AreNotSame(request.Headers, replicaRequest.Headers);
+                    Assert.AreNotSame(request.RequestContext, replicaRequest.RequestContext);
+                    Assert.AreEqual("original-region", replicaRequest.RequestContext.RegionName);
+                }
+
+                request.Headers["test-snapshot"] = "changed";
+                request.RequestContext.RegionName = "changed-region";
+                Assert.AreEqual("original", requests[2].Headers["test-snapshot"]);
+                Assert.AreEqual("original-region", requests[2].RequestContext.RegionName);
+                if (lateFailure)
+                {
+                    GoneException exception = new GoneException();
+                    exception.Headers[HttpConstants.HttpHeaders.RequestCharge] = "3.5";
+                    third.SetException(exception);
+                }
+                else
+                {
+                    StoreResponse response = CreateBarrierQuorumResponse();
+                    response.Headers[HttpConstants.HttpHeaders.RequestCharge] = "3.5";
+                    response.ResponseBody = new BarrierResponseStream();
+                    third.SetResult(response);
+                    await ((BarrierResponseStream)response.ResponseBody).Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.AreEqual(1, ((BarrierResponseStream)response.ResponseBody).DisposeCount);
+                }
+
+                Assert.AreEqual(3.5, request.RequestContext.RequestChargeTracker.TotalRequestCharge);
+                Assert.IsTrue((await barrier).isSuccess, "Late completion must not change the decision.");
+            }
+            finally
+            {
+                third.TrySetResult(CreateBarrierQuorumResponse());
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false, false, DisplayName = "New barrier: early Gone exception")]
+        [DataRow(false, false, true, DisplayName = "New barrier: late Gone exception")]
+        [DataRow(false, true, false, DisplayName = "New barrier: early Gone response")]
+        [DataRow(false, true, true, DisplayName = "New barrier: late Gone response")]
+        [DataRow(true, false, false, DisplayName = "Legacy barrier: early Gone exception")]
+        [DataRow(true, false, true, DisplayName = "Legacy barrier: late Gone exception")]
+        [DataRow(true, true, false, DisplayName = "Legacy barrier: early Gone response")]
+        [DataRow(true, true, true, DisplayName = "Legacy barrier: late Gone response")]
+        public async Task ReadBarrier_GoneRefreshDoesNotDelayOrChangeProof(bool useOldBarrier, bool exceptionless, bool late)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            request.Headers["test-refresh-snapshot"] = "original";
+            TaskCompletionSource<StoreResponse>[] replicas = Enumerable.Range(0, 3)
+                .Select(_ => new TaskCompletionSource<StoreResponse>()).ToArray();
+            Mock<IAddressResolver> resolver = new Mock<IAddressResolver>();
+            QuorumReader reader = CreateOrderedBarrierReader(
+                (uri, _) => replicas[GetBarrierReplicaIndex(uri)].Task, addressResolver: resolver);
+            TaskCompletionSource<DocumentServiceRequest> refreshStarted = new TaskCompletionSource<DocumentServiceRequest>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<PartitionAddressInformation> refresh = new TaskCompletionSource<PartitionAddressInformation>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            resolver.Setup(value => value.ResolveAsync(It.IsAny<DocumentServiceRequest>(), true, CancellationToken.None))
+                .Returns<DocumentServiceRequest, bool, CancellationToken>((snapshot, _, _) =>
+                {
+                    refreshStarted.TrySetResult(snapshot);
+                    return refresh.Task;
+                });
+            StoreResponse goneResponse = exceptionless ? CreateBarrierGoneResponse() : null;
+            GoneException goneException = new GoneException();
+            goneException.Headers[HttpConstants.HttpHeaders.RequestCharge] = "3.5";
+            void CompleteGone()
+            {
+                if (exceptionless)
+                {
+                    replicas[2].TrySetResult(goneResponse);
+                }
+                else
+                {
+                    replicas[2].TrySetException(goneException);
+                }
+            }
+
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            try
+            {
+                if (!late)
+                {
+                    CompleteGone();
+                }
+
+                replicas[0].SetResult(CreateBarrierQuorumResponse());
+                replicas[1].SetResult(CreateBarrierQuorumResponse());
+                Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess);
+                if (late)
+                {
+                    Assert.IsFalse(refreshStarted.Task.IsCompleted, "No Gone response has arrived yet.");
+                    request.Headers["test-refresh-snapshot"] = "changed";
+                    CompleteGone();
+                }
+
+                DocumentServiceRequest refreshRequest = await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.AreNotSame(request, refreshRequest);
+                Assert.AreEqual("original", refreshRequest.Headers["test-refresh-snapshot"],
+                    "A late refresh must use its retained snapshot, not the completed caller's mutable request.");
+                Assert.IsTrue(request.RequestContext.PerformedBackgroundAddressRefresh);
+                Assert.IsFalse(refresh.Task.IsCompleted, "Neither proof nor cleanup may await address resolution.");
+                resolver.Verify(value => value.ResolveAsync(It.IsAny<DocumentServiceRequest>(), true, CancellationToken.None), Times.Once);
+                if (exceptionless)
+                {
+                    await ((BarrierResponseStream)goneResponse.ResponseBody).Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.AreEqual(1, ((BarrierResponseStream)goneResponse.ResponseBody).DisposeCount);
+                }
+                else
+                {
+                    Assert.AreEqual(3.5, request.RequestContext.RequestChargeTracker.TotalRequestCharge);
+                }
+
+                Assert.IsTrue((await barrier).isSuccess);
+            }
+            finally
+            {
+                CompleteGone();
+                refresh.TrySetCanceled();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, BarrierRefreshState.ConcurrentLateGone)]
+        [DataRow(true, BarrierRefreshState.ConcurrentLateGone)]
+        [DataRow(false, BarrierRefreshState.ForegroundGone)]
+        [DataRow(true, BarrierRefreshState.ForegroundGone)]
+        [DataRow(false, BarrierRefreshState.AlreadyRefreshed)]
+        [DataRow(true, BarrierRefreshState.AlreadyRefreshed)]
+        public async Task ReadBarrier_GoneRefreshIsCoalesced(bool useOldBarrier, BarrierRefreshState state)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            request.RequestContext.PerformedBackgroundAddressRefresh = state == BarrierRefreshState.AlreadyRefreshed;
+            TaskCompletionSource<StoreResponse>[] replicas = Enumerable.Range(0, 3)
+                .Select(_ => new TaskCompletionSource<StoreResponse>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+            StoreResponse[] goneResponses = { CreateBarrierGoneResponse(), CreateBarrierGoneResponse() };
+            Mock<IAddressResolver> resolver = new Mock<IAddressResolver>();
+            QuorumReader reader = CreateOrderedBarrierReader(
+                (uri, _) => replicas[GetBarrierReplicaIndex(uri)].Task, addressResolver: resolver);
+            TaskCompletionSource<bool> refreshStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<PartitionAddressInformation> refresh = new TaskCompletionSource<PartitionAddressInformation>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            resolver.Setup(value => value.ResolveAsync(It.IsAny<DocumentServiceRequest>(), true, CancellationToken.None))
+                .Returns<DocumentServiceRequest, bool, CancellationToken>((_, _, _) =>
+                {
+                    refreshStarted.TrySetResult(true);
+                    return refresh.Task;
+                });
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(
+                reader, request, useOldBarrier, readQuorum: 1);
+            try
+            {
+                if (state == BarrierRefreshState.ForegroundGone)
+                {
+                    replicas[1].SetResult(goneResponses[0]);
+                    await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+
+                replicas[0].SetResult(CreateBarrierQuorumResponse());
+                Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess);
+                await Task.WhenAll(
+                    Task.Run(() => replicas[1].TrySetResult(goneResponses[0])),
+                    Task.Run(() => replicas[2].TrySetResult(goneResponses[1])));
+                foreach (StoreResponse response in goneResponses)
+                {
+                    await ((BarrierResponseStream)response.ResponseBody).Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.AreEqual(1, ((BarrierResponseStream)response.ResponseBody).DisposeCount);
+                }
+
+                resolver.Verify(value => value.ResolveAsync(It.IsAny<DocumentServiceRequest>(), true, CancellationToken.None),
+                    state == BarrierRefreshState.AlreadyRefreshed ? Times.Never() : Times.Once());
+                Assert.IsTrue(request.RequestContext.PerformedBackgroundAddressRefresh);
+                Assert.IsTrue((await barrier).isSuccess);
+            }
+            finally
+            {
+                replicas[1].TrySetResult(goneResponses[0]);
+                replicas[2].TrySetResult(goneResponses[1]);
+                refresh.TrySetCanceled();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_LateNameCacheStaleDoesNotRefreshAddresses(bool useOldBarrier)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            TaskCompletionSource<StoreResponse> redundant = new TaskCompletionSource<StoreResponse>();
+            Mock<IAddressResolver> resolver = new Mock<IAddressResolver>();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+                GetBarrierReplicaIndex(uri) == 2 ? redundant.Task : Task.FromResult(CreateBarrierQuorumResponse()),
+                addressResolver: resolver);
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            StoreResponse goneResponse = CreateBarrierGoneResponse(SubStatusCodes.NameCacheIsStale);
+            try
+            {
+                Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess);
+                redundant.SetResult(goneResponse);
+                await ((BarrierResponseStream)goneResponse.ResponseBody).Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                resolver.Verify(value => value.ResolveAsync(It.IsAny<DocumentServiceRequest>(), true, CancellationToken.None), Times.Never);
+                Assert.IsFalse(request.RequestContext.PerformedBackgroundAddressRefresh);
+            }
+            finally
+            {
+                redundant.TrySetResult(goneResponse);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task ReadBarrier_LateFatalGonePreservesRefreshExclusion(bool useOldBarrier, bool validationFailure)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            TaskCompletionSource<StoreResponse> redundant = new TaskCompletionSource<StoreResponse>();
+            BarrierResponseStream snapshotBody = new BarrierResponseStream();
+            Mock<IAddressResolver> resolver = new Mock<IAddressResolver>();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, snapshot) =>
+            {
+                if (GetBarrierReplicaIndex(uri) == 2)
+                {
+                    // Request disposal marks completion of the entire late-response observer.
+                    snapshot.Body = snapshotBody;
+                    return redundant.Task;
+                }
+
+                return Task.FromResult(CreateBarrierQuorumResponse());
+            }, addressResolver: resolver);
+            DocumentClientException exception = validationFailure
+                ? new GoneException()
+                : new PartitionKeyRangeIsSplittingException();
+            if (validationFailure)
+            {
+                exception.Headers[HttpConstants.HttpHeaders.RequestValidationFailure] = "1";
+            }
+
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            try
+            {
+                Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess);
+                redundant.SetException(exception);
+                await snapshotBody.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                resolver.Verify(value => value.ResolveAsync(It.IsAny<DocumentServiceRequest>(), true, CancellationToken.None), Times.Never);
+                Assert.IsFalse(request.RequestContext.PerformedBackgroundAddressRefresh);
+                Assert.IsTrue((await barrier).isSuccess);
+            }
+            finally
+            {
+                redundant.TrySetException(exception);
+            }
+        }
+
+        public enum BarrierRefreshState
+        {
+            ConcurrentLateGone,
+            ForegroundGone,
+            AlreadyRefreshed,
+        }
+
+        [TestMethod]
+        public async Task ReadBarrier_GlobalOnlyTimeoutBetweenReplicasRetainsBarrierSubstatus()
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            int calls = 0;
+            QuorumReader reader = CreateOrderedBarrierReader((_, _) =>
+            {
+                if (++calls <= 3)
+                {
+                    return Task.FromResult(CreateBarrierQuorumResponse(globalCommittedLsn: 95));
+                }
+
+                request.RequestContext.TimeoutHelper = new TimeoutHelper(TimeSpan.FromTicks(-1));
+                return Task.FromResult(CreateBarrierQuorumResponse(lsn: -1, globalCommittedLsn: 95));
+            });
+
+            GoneException exception = await Assert.ThrowsExceptionAsync<GoneException>(
+                () => InvokeReadBarrier(reader, request, useOldBarrier: false));
+            Assert.AreEqual(SubStatusCodes.Server_ReadBarrierFailed, exception.GetSubStatus());
+            Assert.AreEqual(4, calls, "The expired barrier must not start another replica request.");
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_MalformedResponseWithoutProofThrowsAndDisposesBody(bool useOldBarrier)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            using BarrierResponseStream body = new BarrierResponseStream();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                StoreResponse response = CreateBarrierQuorumResponse(lsn: 99);
+                if (GetBarrierReplicaIndex(uri) == 0)
+                {
+                    response.Headers[WFConstants.BackendHeaders.GlobalCommittedLSN] = "not-an-lsn";
+                    response.ResponseBody = body;
+                }
+
+                return Task.FromResult(response);
+            });
+
+            await Assert.ThrowsExceptionAsync<FormatException>(() => InvokeReadBarrier(reader, request, useOldBarrier));
+            Assert.AreEqual(1, body.DisposeCount);
+        }
+
+        [DataTestMethod]
+        [DataRow(false, ReplicaFailureKind.Splitting, 0)]
+        [DataRow(false, ReplicaFailureKind.Splitting, 1)]
+        [DataRow(false, ReplicaFailureKind.Splitting, 2)]
+        [DataRow(true, ReplicaFailureKind.Splitting, 0)]
+        [DataRow(true, ReplicaFailureKind.Splitting, 1)]
+        [DataRow(true, ReplicaFailureKind.Splitting, 2)]
+        [DataRow(false, ReplicaFailureKind.Gone, 0)]
+        [DataRow(true, ReplicaFailureKind.Gone, 0)]
+        [DataRow(false, ReplicaFailureKind.LeaseNotFound, 0)]
+        [DataRow(false, ReplicaFailureKind.LeaseNotFound, 1)]
+        [DataRow(false, ReplicaFailureKind.LeaseNotFound, 2)]
+        [DataRow(true, ReplicaFailureKind.LeaseNotFound, 0)]
+        [DataRow(true, ReplicaFailureKind.LeaseNotFound, 1)]
+        [DataRow(true, ReplicaFailureKind.LeaseNotFound, 2)]
+        [DataRow(false, ReplicaFailureKind.CanceledTask, 0)]
+        [DataRow(true, ReplicaFailureKind.CanceledTask, 0)]
+        [DataRow(false, ReplicaFailureKind.OperationCanceled, 0)]
+        [DataRow(true, ReplicaFailureKind.OperationCanceled, 0)]
+        [DataRow(false, ReplicaFailureKind.RangeGone, 0)]
+        [DataRow(true, ReplicaFailureKind.RangeGone, 0)]
+        [DataRow(false, ReplicaFailureKind.Migrating, 0)]
+        [DataRow(true, ReplicaFailureKind.Migrating, 0)]
+        [DataRow(false, ReplicaFailureKind.RequestValidation, 0)]
+        [DataRow(true, ReplicaFailureKind.RequestValidation, 0)]
+        [DataRow(false, ReplicaFailureKind.MalformedGlobalLsn, 0)]
+        [DataRow(true, ReplicaFailureKind.MalformedGlobalLsn, 0)]
+        [DataRow(false, ReplicaFailureKind.Unexpected, 0)]
+        [DataRow(true, ReplicaFailureKind.Unexpected, 0)]
+        public async Task ReadBarrier_RedundantReplicaFailureKindsCannotInvalidateQuorum(
+            bool useOldBarrier,
+            ReplicaFailureKind failureKind,
+            int failedReplica)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                if (GetBarrierReplicaIndex(uri) != failedReplica)
+                {
+                    return Task.FromResult(CreateBarrierQuorumResponse());
+                }
+
+                switch (failureKind)
+                {
+                    case ReplicaFailureKind.Splitting:
+                        return Task.FromException<StoreResponse>(new PartitionKeyRangeIsSplittingException());
+                    case ReplicaFailureKind.Gone:
+                        return Task.FromException<StoreResponse>(new GoneException());
+                    case ReplicaFailureKind.LeaseNotFound:
+                        return Task.FromException<StoreResponse>(new LeaseNotFoundException());
+                    case ReplicaFailureKind.CanceledTask:
+                        return Task.FromCanceled<StoreResponse>(new CancellationToken(true));
+                    case ReplicaFailureKind.OperationCanceled:
+                        return Task.FromException<StoreResponse>(new OperationCanceledException());
+                    case ReplicaFailureKind.RangeGone:
+                        return Task.FromException<StoreResponse>(new PartitionKeyRangeGoneException());
+                    case ReplicaFailureKind.Migrating:
+                        return Task.FromException<StoreResponse>(new PartitionIsMigratingException());
+                    case ReplicaFailureKind.RequestValidation:
+                        BadRequestException validation = new BadRequestException("Invalid replica request.");
+                        validation.Headers[HttpConstants.HttpHeaders.RequestValidationFailure] = "1";
+                        return Task.FromException<StoreResponse>(validation);
+                    case ReplicaFailureKind.MalformedGlobalLsn:
+                        StoreResponse malformed = CreateBarrierQuorumResponse();
+                        malformed.Headers[WFConstants.BackendHeaders.GlobalCommittedLSN] = "not-an-lsn";
+                        return Task.FromResult(malformed);
+                    case ReplicaFailureKind.Unexpected:
+                        return Task.FromException<StoreResponse>(new InvalidOperationException("Replica failure."));
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(failureKind));
+                }
+            });
+
+            (bool isSuccess, StoreResponse throttledResponse) = await InvokeReadBarrier(reader, request, useOldBarrier);
+            Assert.IsTrue(isSuccess);
+            Assert.IsNull(throttledResponse);
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task ReadBarrier_TwoFailedReplicasCannotProduceSuccess(bool useOldBarrier, bool canceled)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+                GetBarrierReplicaIndex(uri) == 2 ? Task.FromResult(CreateBarrierQuorumResponse()) :
+                canceled ? Task.FromCanceled<StoreResponse>(new CancellationToken(true)) :
+                Task.FromException<StoreResponse>(new PartitionKeyRangeIsSplittingException()));
+
+            if (canceled)
+            {
+                await Assert.ThrowsExceptionAsync<OperationCanceledException>(
+                    () => InvokeReadBarrier(reader, request, useOldBarrier));
+            }
+            else
+            {
+                await Assert.ThrowsExceptionAsync<PartitionKeyRangeIsSplittingException>(
+                    () => InvokeReadBarrier(reader, request, useOldBarrier));
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_DoesNotCombineInsufficientVotesAcrossAttempts(bool useOldBarrier)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            int calls = 0;
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                int round = Interlocked.Increment(ref calls) - 1;
+                bool atTarget = GetBarrierReplicaIndex(uri) == round / 3 % 3;
+                return Task.FromResult(CreateBarrierQuorumResponse(atTarget ? 100 : 99));
+            });
+
+            Assert.IsFalse((await InvokeReadBarrier(reader, request, useOldBarrier, globalCommittedLsn: -1)).isSuccess);
+            Assert.IsTrue(calls > 3, "The test must exercise several insufficient quorum rounds.");
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_ThrottledMetadataCannotReplaceSuccessfulVotes(bool useOldBarrier)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            request.UseStatusCodeFor429 = true;
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                StoreResponse response = CreateBarrierQuorumResponse();
+                if (GetBarrierReplicaIndex(uri) != 2)
+                {
+                    response.Status = (int)StatusCodes.TooManyRequests;
+                }
+
+                return Task.FromResult(response);
+            });
+
+            Assert.IsFalse((await InvokeReadBarrier(reader, request, useOldBarrier, globalCommittedLsn: -1)).isSuccess);
+        }
+
+        [TestMethod]
+        public async Task ReadBarrier_PublicReadPreservesSelectedResponseOwnership()
+        {
+            using DocumentServiceRequest request = GetRequestEntity();
+            request.RequestContext.OriginalRequestConsistencyLevel = ConsistencyLevel.Strong;
+            using BarrierResponseStream selectedBody = new BarrierResponseStream();
+            TaskCompletionSource<StoreResponse> redundant = new TaskCompletionSource<StoreResponse>();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, operation) =>
+            {
+                int index = GetBarrierReplicaIndex(uri);
+                if (operation.OperationType == OperationType.Read)
+                {
+                    StoreResponse response = CreateBarrierQuorumResponse(index == 0 ? 100 : 90, 95);
+                    if (index == 0)
+                    {
+                        response.ResponseBody = selectedBody;
+                    }
+
+                    return Task.FromResult(response);
+                }
+
+                return index == 2 ? redundant.Task : Task.FromResult(CreateBarrierQuorumResponse());
+            });
+
+            Task<StoreResponse> read = reader.ReadStrongAsync(request, 2, ReadMode.Strong);
+            try
+            {
+                StoreResponse response = await read.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.AreSame(selectedBody, response.ResponseBody);
+                Assert.AreEqual(0, selectedBody.DisposeCount);
+                Assert.IsFalse(redundant.Task.IsCompleted);
+            }
+            finally
+            {
+                redundant.TrySetResult(CreateBarrierQuorumResponse());
+                await read;
+            }
+        }
+
+        [TestMethod]
+        public async Task ReadBarrier_OrdinaryReadRetainsFatalExceptionBehavior()
+        {
+            using DocumentServiceRequest request = GetRequestEntity();
+            StoreReader storeReader = null;
+            CreateOrderedBarrierReader(
+                (uri, _) => GetBarrierReplicaIndex(uri) == 2
+                    ? Task.FromException<StoreResponse>(new PartitionKeyRangeIsSplittingException())
+                    : Task.FromResult(CreateBarrierQuorumResponse()),
+                value => storeReader = value);
+
+            await Assert.ThrowsExceptionAsync<PartitionKeyRangeIsSplittingException>(
+                () => storeReader.ReadMultipleReplicaAsync(
+                    request, false, 2, true, false, ReadMode.Strong, forceReadAll: true));
+        }
+
+        [TestMethod]
+        public async Task ReadBarrier_OrdinaryReadStillExcludesLeaseNotFoundFailures()
+        {
+            using DocumentServiceRequest request = GetRequestEntity();
+            StoreReader storeReader = null;
+            CreateOrderedBarrierReader(
+                (uri, _) => GetBarrierReplicaIndex(uri) == 0
+                    ? Task.FromException<StoreResponse>(new LeaseNotFoundException())
+                    : Task.FromResult(CreateBarrierQuorumResponse()),
+                value => storeReader = value);
+
+            IList<ReferenceCountedDisposable<StoreResult>> responses = await storeReader.ReadMultipleReplicaAsync(
+                request, false, 2, true, false, ReadMode.Strong, forceReadAll: true);
+            try
+            {
+                Assert.AreEqual(2, responses.Count);
+                Assert.IsTrue(responses.All(response => response.Target.IsValid && response.Target.Exception == null),
+                    "Non-barrier reads must retain the existing valid-response filter.");
+            }
+            finally
+            {
+                foreach (ReferenceCountedDisposable<StoreResult> response in responses)
+                {
+                    response.Dispose();
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, 1, true)]
+        [DataRow(true, 1, true)]
+        [DataRow(false, 2, true)]
+        [DataRow(true, 2, true)]
+        [DataRow(false, 3, false)]
+        [DataRow(true, 3, false)]
+        public async Task ReadBarrier_ConfiguredQuorumAndPrimaryEligibility(
+            bool useOldBarrier,
+            int readQuorum,
+            bool includePrimary)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            TaskCompletionSource<StoreResponse>[] replicas = Enumerable.Range(0, includePrimary ? 4 : 3)
+                .Select(_ => new TaskCompletionSource<StoreResponse>()).ToArray();
+            int calls = 0;
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                calls++;
+                bool isPrimary = uri.AbsoluteUri.EndsWith("/0p/", StringComparison.Ordinal);
+                Assert.IsTrue(includePrimary || !isPrimary);
+                int replica = isPrimary ? 0 : GetBarrierReplicaIndex(uri) + (includePrimary ? 1 : 0);
+                return replicas[replica].Task;
+            });
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(
+                reader, request, useOldBarrier, readQuorum: readQuorum, allowPrimary: includePrimary);
+            try
+            {
+                Assert.AreEqual(replicas.Length, calls);
+                for (int replica = 0; replica < readQuorum; replica++)
+                {
+                    replicas[replica].SetResult(CreateBarrierQuorumResponse(lsn: 100 + replica));
+                    if (replica + 1 < readQuorum)
+                    {
+                        Assert.IsFalse(barrier.IsCompleted, "Fewer than the configured quorum must not succeed.");
+                    }
+                }
+
+                Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess,
+                    "The configured quorum must not wait for redundant replicas.");
+            }
+            finally
+            {
+                foreach (TaskCompletionSource<StoreResponse> replica in replicas)
+                {
+                    replica.TrySetResult(CreateBarrierQuorumResponse());
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, 0, true)]
+        [DataRow(false, 1, true)]
+        [DataRow(false, 2, true)]
+        [DataRow(true, 0, true)]
+        [DataRow(true, 1, true)]
+        [DataRow(true, 2, true)]
+        [DataRow(false, 0, false)]
+        [DataRow(true, 0, false)]
+        public async Task ReadBarrier_Audit_InvalidSessionTokenPreservesProofOrThrows(
+            bool useOldBarrier,
+            int malformedReplica,
+            bool hasCompleteProof)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            using BarrierResponseStream malformedBody = new BarrierResponseStream();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                StoreResponse response = CreateBarrierQuorumResponse(lsn: hasCompleteProof ? 100 : 99);
+                if (GetBarrierReplicaIndex(uri) == malformedReplica)
+                {
+                    response.Headers[HttpConstants.HttpHeaders.SessionToken] = "not-a-session-token";
+                    response.ResponseBody = malformedBody;
+                }
+
+                return Task.FromResult(response);
+            });
+
+            if (hasCompleteProof)
+            {
+                Assert.IsTrue((await InvokeReadBarrier(reader, request, useOldBarrier)).isSuccess);
+            }
+            else
+            {
+                await Assert.ThrowsExceptionAsync<BadRequestException>(
+                    () => InvokeReadBarrier(reader, request, useOldBarrier));
+            }
+
+            Assert.AreEqual(1, malformedBody.DisposeCount);
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_Audit_LateInvalidSessionTokenIsCleanedUp(bool useOldBarrier)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            TaskCompletionSource<StoreResponse> pending = new TaskCompletionSource<StoreResponse>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            using BarrierResponseStream body = new BarrierResponseStream();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+                GetBarrierReplicaIndex(uri) == 2 ? pending.Task : Task.FromResult(CreateBarrierQuorumResponse()));
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            try
+            {
+                Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess);
+            }
+            finally
+            {
+                StoreResponse late = CreateBarrierQuorumResponse();
+                late.Headers[HttpConstants.HttpHeaders.SessionToken] = "not-a-session-token";
+                late.ResponseBody = body;
+                pending.TrySetResult(late);
+            }
+
+            await body.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(1, body.DisposeCount);
+            Assert.IsTrue(barrier.Result.isSuccess);
+        }
+
+        [DataTestMethod]
+        [DataRow(0, GlobalOnlyResponseKind.BelowTarget)]
+        [DataRow(2, GlobalOnlyResponseKind.ThrottledResponse)]
+        [DataRow(2, GlobalOnlyResponseKind.ThrottledException)]
+        [DataRow(2, GlobalOnlyResponseKind.Gone)]
+        [DataRow(2, GlobalOnlyResponseKind.BelowTarget)]
+        [DataRow(2, GlobalOnlyResponseKind.LeaseNotFound)]
+        [DataRow(2, GlobalOnlyResponseKind.UnavailableResponse)]
+        [DataRow(2, GlobalOnlyResponseKind.Splitting)]
+        public async Task ReadBarrier_GlobalOnlyPollingRetainsLocalQuorumAndExaminesRemainingReplicas(
+            int sufficientReplica,
+            GlobalOnlyResponseKind insufficientResponse)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            int[] calls = new int[3];
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                int replica = GetBarrierReplicaIndex(uri);
+                if (++calls[replica] == 1)
+                {
+                    return Task.FromResult(CreateBarrierQuorumResponse(globalCommittedLsn: 95));
+                }
+
+                if (replica == sufficientReplica)
+                {
+                    return Task.FromResult(CreateBarrierQuorumResponse(lsn: -1));
+                }
+
+                switch (insufficientResponse)
+                {
+                    case GlobalOnlyResponseKind.ThrottledResponse:
+                    case GlobalOnlyResponseKind.UnavailableResponse:
+                        StoreResponse error = CreateBarrierQuorumResponse();
+                        error.Status = (int)(insufficientResponse == GlobalOnlyResponseKind.ThrottledResponse
+                            ? StatusCodes.TooManyRequests : StatusCodes.ServiceUnavailable);
+                        return Task.FromResult(error);
+                    case GlobalOnlyResponseKind.ThrottledException:
+                        return Task.FromException<StoreResponse>(new RequestRateTooLargeException());
+                    case GlobalOnlyResponseKind.Gone:
+                        return Task.FromException<StoreResponse>(new GoneException());
+                    case GlobalOnlyResponseKind.BelowTarget:
+                        return Task.FromResult(CreateBarrierQuorumResponse(lsn: -1, globalCommittedLsn: 95));
+                    case GlobalOnlyResponseKind.LeaseNotFound:
+                        return Task.FromResult(CreateBarrierLeaseNotFoundResponse());
+                    case GlobalOnlyResponseKind.Splitting:
+                        return Task.FromException<StoreResponse>(new PartitionKeyRangeIsSplittingException());
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(insufficientResponse));
+                }
+            });
+
+            Assert.IsTrue((await InvokeReadBarrier(reader, request, useOldBarrier: false)).isSuccess);
+            CollectionAssert.AreEqual(sufficientReplica == 0 ? new[] { 2, 1, 1 } : new[] { 2, 2, 2 }, calls);
+        }
+
+        [TestMethod]
+        public async Task ReadBarrier_Audit_GlobalOnlyAll429EvaluatesEveryEligibleReplica()
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            int[] calls = new int[3];
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                int replica = GetBarrierReplicaIndex(uri);
+                StoreResponse response = CreateBarrierQuorumResponse(
+                    globalCommittedLsn: ++calls[replica] == 1 ? 95 : 100);
+                if (calls[replica] > 1)
+                {
+                    response.Status = (int)StatusCodes.TooManyRequests;
+                }
+
+                return Task.FromResult(response);
+            }, enableBarrierEarlyYieldOn429: true);
+
+            (bool isSuccess, StoreResponse throttledResponse) = await InvokeReadBarrier(reader, request, useOldBarrier: false);
+            Assert.IsFalse(isSuccess);
+            Assert.AreEqual((int)StatusCodes.TooManyRequests, throttledResponse.Status);
+            CollectionAssert.AreEqual(new[] { 2, 2, 2 }, calls);
+        }
+
+        [DataTestMethod]
+        [DataRow(false, 429, false)]
+        [DataRow(true, 429, false)]
+        [DataRow(false, 404, false)]
+        [DataRow(true, 404, false)]
+        [DataRow(false, 503, false)]
+        [DataRow(true, 503, false)]
+        [DataRow(false, 429, true)]
+        [DataRow(true, 429, true)]
+        public async Task ReadBarrier_Audit_PrimaryErrorMetadataCannotProveSuccess(
+            bool useOldBarrier,
+            int status,
+            bool transportException)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            using BarrierResponseStream body = new BarrierResponseStream();
+            DocumentClientException expectedException = null;
+            int primaryCalls = 0;
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                if (!uri.AbsoluteUri.EndsWith("/0p/", StringComparison.Ordinal))
+                {
+                    return GetBarrierReplicaIndex(uri) == 0
+                        ? Task.FromException<StoreResponse>(new LeaseNotFoundException())
+                        : Task.FromResult(CreateBarrierQuorumResponse(lsn: 99, globalCommittedLsn: 95));
+                }
+
+                primaryCalls++;
+                if (transportException)
+                {
+                    expectedException = new RequestRateTooLargeException();
+                    expectedException.Headers[WFConstants.BackendHeaders.LSN] = "100";
+                    expectedException.Headers[WFConstants.BackendHeaders.LocalLSN] = "100";
+                    expectedException.Headers[WFConstants.BackendHeaders.GlobalCommittedLSN] = "100";
+                    return Task.FromException<StoreResponse>(expectedException);
+                }
+
+                StoreResponse response = CreateBarrierQuorumResponse();
+                response.Status = status;
+                response.ResponseBody = body;
+                return Task.FromResult(response);
+            });
+
+            try
+            {
+                await InvokeReadBarrier(reader, request, useOldBarrier);
+                Assert.Fail("Primary error metadata must not be accepted as barrier proof.");
+            }
+            catch (DocumentClientException exception)
+            {
+                Assert.AreEqual(status, (int)exception.StatusCode);
+                if (transportException)
+                {
+                    Assert.AreSame(expectedException, exception);
+                }
+            }
+
+            Assert.AreEqual(1, primaryCalls);
+            Assert.IsTrue(request.RequestContext.ForceRefreshAddressCache);
+            Assert.AreEqual(transportException ? 0 : 1, body.DisposeCount);
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false, false, false)]
+        [DataRow(true, false, false, false)]
+        [DataRow(false, true, false, false)]
+        [DataRow(true, true, false, false)]
+        [DataRow(false, false, true, false)]
+        [DataRow(true, false, true, false)]
+        [DataRow(false, true, true, false)]
+        [DataRow(true, true, true, false)]
+        [DataRow(false, false, true, true)]
+        [DataRow(true, false, true, true)]
+        [DataRow(false, true, true, true)]
+        [DataRow(true, true, true, true)]
+        public async Task ReadBarrier_Audit_SuccessfulPrimaryFallbackStillSucceeds(
+            bool useOldBarrier,
+            bool transportException,
+            bool otherReplicasFail,
+            bool performLocalRefresh)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            request.RequestContext.PerformLocalRefreshOnGoneException = performLocalRefresh;
+            int primaryCalls = 0;
+            int secondaryCalls = 0;
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                if (uri.AbsoluteUri.EndsWith("/0p/", StringComparison.Ordinal))
+                {
+                    primaryCalls++;
+                    return Task.FromResult(CreateBarrierQuorumResponse());
+                }
+
+                secondaryCalls++;
+                if (GetBarrierReplicaIndex(uri) == 0)
+                {
+                    if (transportException)
+                    {
+                        LeaseNotFoundException lease = new LeaseNotFoundException();
+                        lease.Headers[WFConstants.BackendHeaders.LSN] = "100";
+                        lease.Headers[WFConstants.BackendHeaders.GlobalCommittedLSN] = "100";
+                        return Task.FromException<StoreResponse>(lease);
+                    }
+
+                    return Task.FromResult(CreateBarrierLeaseNotFoundResponse());
+                }
+
+                if (otherReplicasFail)
+                {
+                    return Task.FromException<StoreResponse>(new GoneException());
+                }
+
+                return Task.FromResult(CreateBarrierQuorumResponse(
+                    lsn: GetBarrierReplicaIndex(uri) == 1 ? 100 : 99, globalCommittedLsn: 95));
+            });
+
+            Assert.IsTrue((await InvokeReadBarrier(reader, request, useOldBarrier)).isSuccess);
+            Assert.AreEqual(1, primaryCalls);
+            Assert.AreEqual(3, secondaryCalls,
+                "Lease recovery must reach primary without replacing its evidence in another secondary collection.");
+            Assert.IsTrue(request.RequestContext.ForceRefreshAddressCache);
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_Audit_PrimaryGlobalProofRetainsEstablishedLocalQuorum(bool sameRound)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            int[] calls = new int[3];
+            int primaryCalls = 0;
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                if (uri.AbsoluteUri.EndsWith("/0p/", StringComparison.Ordinal))
+                {
+                    Assert.AreEqual(1, ++primaryCalls, "A sufficient global proof must not be retried.");
+                    return Task.FromResult(CreateBarrierQuorumResponse(lsn: -1));
+                }
+
+                int replica = GetBarrierReplicaIndex(uri);
+                calls[replica]++;
+                return replica == 0 && (sameRound || calls[replica] > 1)
+                    ? Task.FromException<StoreResponse>(new LeaseNotFoundException())
+                    : Task.FromResult(CreateBarrierQuorumResponse(globalCommittedLsn: 95));
+            });
+
+            Assert.IsTrue((await InvokeReadBarrier(reader, request, useOldBarrier: false)).isSuccess);
+            Assert.AreEqual(1, primaryCalls);
+            CollectionAssert.AreEqual(sameRound ? new[] { 1, 1, 1 } : new[] { 2, 2, 2 }, calls);
+        }
+
+        [TestMethod]
+        public async Task ReadBarrier_Audit_InsufficientPrimaryFallbackConsumesRetryBudget()
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            int retryLimit = QuorumReader.GetDefaultBarrierRequestDelays().Length;
+            int primaryCalls = 0;
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+            {
+                if (uri.AbsoluteUri.EndsWith("/0p/", StringComparison.Ordinal))
+                {
+                    Assert.IsTrue(++primaryCalls <= retryLimit, "Primary fallback exceeded the barrier retry limit.");
+                    return Task.FromResult(CreateBarrierQuorumResponse(globalCommittedLsn: 95));
+                }
+
+                return Task.FromException<StoreResponse>(new LeaseNotFoundException());
+            });
+
+            Assert.IsFalse((await InvokeReadBarrier(reader, request, useOldBarrier: false)).isSuccess);
+            Assert.IsTrue(primaryCalls > 1 && primaryCalls <= retryLimit,
+                "Insufficient primary proof must be retried within the configured budget.");
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task ReadBarrier_Audit_PrimaryProofHonorsCancellationAndDeadline(
+            bool useOldBarrier,
+            bool cancel)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            request.RequestContext.TimeoutHelper = new TimeoutHelper(TimeSpan.FromMinutes(1), cancellation.Token);
+            TaskCompletionSource<StoreResponse> primary = new TaskCompletionSource<StoreResponse>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
+                uri.AbsoluteUri.EndsWith("/0p/", StringComparison.Ordinal)
+                    ? primary.Task
+                    : Task.FromException<StoreResponse>(new LeaseNotFoundException()));
+            Task<(bool isSuccess, StoreResponse throttledResponse)> barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            try
+            {
+                Assert.IsFalse(barrier.IsCompleted);
+                if (cancel)
+                {
+                    cancellation.Cancel();
+                }
+                else
+                {
+                    request.RequestContext.TimeoutHelper = new TimeoutHelper(TimeSpan.FromSeconds(-1));
+                }
+
+                primary.SetResult(CreateBarrierQuorumResponse());
+                if (cancel)
+                {
+                    await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => barrier);
+                }
+                else
+                {
+                    GoneException exception = await Assert.ThrowsExceptionAsync<GoneException>(() => barrier);
+                    Assert.AreEqual(SubStatusCodes.Server_ReadBarrierFailed, exception.GetSubStatus());
+                }
+            }
+            finally
+            {
+                primary.TrySetResult(CreateBarrierQuorumResponse());
+            }
+        }
+
+        public enum ReplicaFailureKind
+        {
+            Splitting,
+            Gone,
+            LeaseNotFound,
+            CanceledTask,
+            OperationCanceled,
+            RangeGone,
+            Migrating,
+            RequestValidation,
+            MalformedGlobalLsn,
+            Unexpected,
+        }
+
+        public enum GlobalOnlyResponseKind
+        {
+            ThrottledResponse,
+            ThrottledException,
+            Gone,
+            BelowTarget,
+            LeaseNotFound,
+            UnavailableResponse,
+            Splitting,
+        }
+
+        private static StoreResponse CreateBarrierLeaseNotFoundResponse()
+        {
+            StoreResponse response = CreateBarrierQuorumResponse(lsn: 99, globalCommittedLsn: 95);
+            response.Status = (int)StatusCodes.Gone;
+            response.Headers[WFConstants.BackendHeaders.SubStatus] = ((int)SubStatusCodes.LeaseNotFound).ToString(CultureInfo.InvariantCulture);
+            return response;
+        }
+
+        private static bool HasBarrierQuorumForTesting(IList<ReferenceCountedDisposable<StoreResult>> responses)
+        {
+            MethodInfo method = typeof(QuorumReader).GetMethod(
+                "IsReadBarrierSatisfied", BindingFlags.Static | BindingFlags.NonPublic);
+            return (bool)method.Invoke(null, new object[] { responses, 2, 100L, 100L, false });
+        }
+
+        private static DocumentServiceRequest CreateBarrierQuorumRequest()
+        {
+            DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Head,
+                ResourceType.Collection,
+                AuthorizationTokenType.SystemAll);
+            using DocumentServiceRequest read = GetRequestEntity();
+            request.RequestContext = read.RequestContext;
+            request.ResourceId = read.ResourceId;
+            return request;
+        }
+
+        private static QuorumReader CreateOrderedBarrierReader(
+            Func<Uri, DocumentServiceRequest, Task<StoreResponse>> handler,
+            Action<StoreReader> storeReaderCreated = null,
+            bool enableBarrierEarlyYieldOn429 = false,
+            Mock<IAddressResolver> addressResolver = null)
+        {
+            Mock<IAddressEnumerator> enumerator = new Mock<IAddressEnumerator>();
+            enumerator.Setup(value => value.GetTransportAddresses(
+                    It.IsAny<IReadOnlyList<TransportAddressUri>>(),
+                    It.IsAny<Lazy<ConcurrentDictionary<TransportAddressUri, bool>>>(),
+                    It.IsAny<bool>()))
+                .Returns<IReadOnlyList<TransportAddressUri>, Lazy<ConcurrentDictionary<TransportAddressUri, bool>>, bool>(
+                    (addresses, _, _) => addresses.OrderBy(address => address.Uri.AbsoluteUri, StringComparer.Ordinal));
+            return GetQuorumReader(
+                handler,
+                enableBarrierEarlyYieldOn429: enableBarrierEarlyYieldOn429,
+                addressEnumerator: enumerator.Object,
+                storeReaderCreated: storeReaderCreated,
+                addressResolver: addressResolver);
+        }
+
+        private static int GetBarrierReplicaIndex(Uri uri)
+        {
+            string replica = uri.Segments.Last().TrimEnd('/');
+            Assert.IsTrue(replica.EndsWith("s", StringComparison.Ordinal), "This barrier must exclude primary.");
+            return int.Parse(replica.Substring(0, 1), CultureInfo.InvariantCulture) - 1;
+        }
+
+        private static StoreResponse CreateBarrierQuorumResponse(long lsn = 100, long globalCommittedLsn = 100)
+        {
+            return new StoreResponse
+            {
+                Status = (int)StatusCodes.Ok,
+                Headers = new DictionaryNameValueCollection
+                {
+                    { WFConstants.BackendHeaders.LSN, lsn.ToString(CultureInfo.InvariantCulture) },
+                    { WFConstants.BackendHeaders.LocalLSN, lsn.ToString(CultureInfo.InvariantCulture) },
+                    { WFConstants.BackendHeaders.GlobalCommittedLSN, globalCommittedLsn.ToString(CultureInfo.InvariantCulture) },
+                    { WFConstants.BackendHeaders.ActivityId, Guid.NewGuid().ToString() },
+                },
+            };
+        }
+
+        private static StoreResponse CreateBarrierGoneResponse(SubStatusCodes subStatus = SubStatusCodes.Unknown)
+        {
+            StoreResponse response = CreateBarrierQuorumResponse();
+            response.Status = (int)StatusCodes.Gone;
+            response.Headers[WFConstants.BackendHeaders.SubStatus] = ((int)subStatus).ToString(CultureInfo.InvariantCulture);
+            response.ResponseBody = new BarrierResponseStream();
+            return response;
+        }
+
+        private static Task<(bool isSuccess, StoreResponse throttledResponse)> InvokeReadBarrier(
+            QuorumReader reader,
+            DocumentServiceRequest request,
+            bool useOldBarrier,
+            long globalCommittedLsn = 100,
+            int readQuorum = 2,
+            bool allowPrimary = false)
+        {
+            MethodInfo method = typeof(QuorumReader).GetMethod(
+                useOldBarrier ? "WaitForReadBarrierOldAsync" : "WaitForReadBarrierNewAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            return (Task<(bool isSuccess, StoreResponse throttledResponse)>)method.Invoke(
+                reader,
+                new object[] { request, allowPrimary, readQuorum, 100L, globalCommittedLsn, ReadMode.Strong });
+        }
+
+        private sealed class BarrierResponseStream : MemoryStream
+        {
+            private int disposeCount;
+
+            public TaskCompletionSource<bool> Disposed { get; } = new TaskCompletionSource<bool>();
+
+            public int DisposeCount => Volatile.Read(ref this.disposeCount);
+
+            protected override void Dispose(bool disposing)
+            {
+                Interlocked.Increment(ref this.disposeCount);
+                base.Dispose(disposing);
+                this.Disposed.TrySetResult(true);
+            }
+        }
+
         /// <summary>
         /// Get a store reader mock reading from 4 replicas.
         /// </summary>
@@ -2005,7 +3363,9 @@ namespace Microsoft.Azure.Documents
         private static QuorumReader GetQuorumReader(
            Func<Uri, DocumentServiceRequest, Task<StoreResponse>> invokeResourceOperationAsyncHandler,
            bool enableBarrierEarlyYieldOn429 = false,
-           IAddressEnumerator addressEnumerator = null)
+           IAddressEnumerator addressEnumerator = null,
+           Action<StoreReader> storeReaderCreated = null,
+           Mock<IAddressResolver> addressResolver = null)
         {
             Mock<TransportClient> mockTransportClient = new Mock<TransportClient>();
             mockTransportClient
@@ -2036,7 +3396,7 @@ namespace Microsoft.Azure.Documents
 
             // Address Selector is an internal sealed class that can't be mocked, but its dependency
             // AddressCache can be mocked.
-            Mock<IAddressResolver> mockAddressCache = new Mock<IAddressResolver>();
+            Mock<IAddressResolver> mockAddressCache = addressResolver ?? new Mock<IAddressResolver>();
 
             mockAddressCache
                 .Setup(
@@ -2054,6 +3414,7 @@ namespace Microsoft.Azure.Documents
                 addressEnumerator ?? new AddressEnumerator(),
                 new NullSessionContainer(),
                 enableReplicaValidation: false);
+            storeReaderCreated?.Invoke(storeReader);
 
             return new QuorumReader(mockTransportClient.Object,
                 addressSelector,
