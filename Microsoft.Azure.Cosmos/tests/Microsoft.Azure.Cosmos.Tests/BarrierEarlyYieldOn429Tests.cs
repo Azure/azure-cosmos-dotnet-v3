@@ -493,10 +493,11 @@ namespace Microsoft.Azure.Cosmos.Client.Tests
         {
             foreach (bool enableEarlyYield in new[] { false, true })
             {
-                AddressSelector addressSelector = CreateAddressSelectorWithReplicas(replicaCount: 2);
+                AddressSelector addressSelector = CreateAddressSelectorWithReplicas(replicaCount: 3);
                 Mock<TransportClient> transportClient = CreateTransportClientMock(new[]
                 {
                     CreateStoreResponse(HttpStatusCode.TooManyRequests, lsn: 100, globalCommittedLsn: 100),
+                    CreateStoreResponse(HttpStatusCode.OK, lsn: 100, globalCommittedLsn: 100),
                     CreateStoreResponse(HttpStatusCode.OK, lsn: 100, globalCommittedLsn: 100),
                 });
 
