@@ -146,6 +146,8 @@ namespace Microsoft.Azure.Cosmos
 
         public void Dispose()
         {
+            BatchAsyncBatcher pendingBatcher = null;
+            CancellationToken canceledToken = this.cancellationToken;
             lock (this.dispatchLimiter)
             {
                 if (this.isDisposed)
@@ -167,7 +169,12 @@ namespace Microsoft.Azure.Cosmos
                     this.congestionControlTimer = null;
                     this.congestionControlTask = null;
                 }
+
+                pendingBatcher = this.currentBatcher;
+                this.currentBatcher = null;
             }
+
+            pendingBatcher?.Cancel(canceledToken);
         }
 
         private void ResetTimer()
