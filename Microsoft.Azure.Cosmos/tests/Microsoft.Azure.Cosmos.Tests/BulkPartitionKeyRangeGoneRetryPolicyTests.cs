@@ -18,6 +18,27 @@ namespace Microsoft.Azure.Cosmos.Tests
     [TestClass]
     public class BulkPartitionKeyRangeGoneRetryPolicyTests
     {
+        [DataTestMethod]
+        [DataRow(1002, true)]
+        [DataRow(1007, true)]
+        [DataRow(1008, true)]
+        [DataRow(1000, false)]
+        public async Task GoneSubstatusesForcePartitionKeyRangeRefresh(int substatus, bool expectedRefresh)
+        {
+            ContainerInternal container = GetSplitEnabledContainer();
+            Mock<PartitionKeyRangeCache> cache = Mock.Get(
+                await container.ClientContext.DocumentClient.GetPartitionKeyRangeCacheAsync(NoOpTrace.Singleton));
+            IDocumentClientRetryPolicy policy = new BulkExecutionRetryPolicy(
+                container, OperationType.Read, new ResourceThrottleRetryPolicy(1));
+            using ResponseMessage message = new ResponseMessage(HttpStatusCode.Gone);
+            message.Headers.SubStatusCode = (SubStatusCodes)substatus;
+            ShouldRetryResult result = await policy.ShouldRetryAsync(message, CancellationToken.None);
+            Assert.IsTrue(result.ShouldRetry);
+            cache.Verify(c => c.TryGetOverlappingRangesAsync(
+                It.IsAny<string>(), It.IsAny<Documents.Routing.Range<string>>(), It.IsAny<ITrace>(), true),
+                expectedRefresh ? Times.Once() : Times.Never());
+        }
+
         [TestMethod]
         public async Task NotRetryOnSuccess()
         {
