@@ -64,6 +64,22 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task AddressSelector_IncludePrimaryOnlyFiltersReplicaAddressesAsync(bool includePrimary)
+        {
+            using DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Read);
+            AddressInformation[] addresses = CreateAddressInformation(4);
+            AddressSelector selector = new AddressSelector(this.GetMockAddressCache(addresses).Object, Protocol.Tcp);
+
+            var result = await selector.ResolveAllTransportAddressUriAsync(request, includePrimary, forceRefresh: false);
+
+            Assert.AreEqual(new Uri(addresses[0].PhysicalUri), result.PrimaryUri.Uri);
+            Assert.AreEqual(includePrimary, result.ReplicaAddresses.Contains(result.PrimaryUri));
+            Assert.AreEqual(includePrimary ? 4 : 3, result.ReplicaAddresses.Count);
+        }
+
+        [TestMethod]
         [Owner("askagarw")]
         [DataRow(false, DisplayName = "Store reader gone exception test with replica validation disabled.")]
         [DataRow(true, DisplayName = "Store reader gone exception test with replica validation enabled.")]
