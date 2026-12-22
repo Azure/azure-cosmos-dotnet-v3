@@ -29,7 +29,7 @@ namespace Microsoft.Azure.Documents
 
         [TestMethod]
         [Owner("cosmosdbcomputeteam")]
-        public async Task ValidatesReadMultipleReplicaAsyncExcludesGoneReplicas()
+        public async Task ValidatesReadMultipleReplicaAsyncIncludesGoneReplicasWhenRequiresValidLsnIsFalse()
         {
             // Arrange
             // 1. Create mock transport client that returns different responses for different replicas
@@ -146,10 +146,10 @@ namespace Microsoft.Azure.Documents
             Assert.IsTrue(uriCalled.ContainsKey("rntbd://replica2/"));
             Assert.IsTrue(uriCalled.ContainsKey("rntbd://replica3/"));
 
-            // But the 410 Gone response should not be in the final result list
+            // With requiresValidLsn: false, the 410 Gone response remains in the final result list.
             Assert.IsTrue(responses.Any(r => r.Target.StatusCode == StatusCodes.Ok), "200 OK response should be included.");
             Assert.IsTrue(responses.Any(r => r.Target.StatusCode == StatusCodes.TooManyRequests), "429 Throttled response should be included.");
-            Assert.IsTrue(responses.Any(r => r.Target.StatusCode == StatusCodes.Gone), "410 Gone response should not be included.");
+            Assert.IsTrue(responses.Any(r => r.Target.StatusCode == StatusCodes.Gone), "410 Gone response should be included when requiresValidLsn is false.");
 
 
         }
