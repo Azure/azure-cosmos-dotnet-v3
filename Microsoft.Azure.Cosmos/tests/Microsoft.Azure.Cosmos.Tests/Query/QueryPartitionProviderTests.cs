@@ -2,7 +2,9 @@
 {
     using System;
     using System.Collections.Generic;
+    using System.Diagnostics;
     using System.IO;
+    using System.Runtime.CompilerServices;
     using System.Text;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Query.Core.Monads;
@@ -28,6 +30,82 @@
         public TestContext TestContext { get; set; }
 
         public static IEnumerable<object[]> MultiHashCases => MultiHashQueryPlanTestHelper.Cases();
+
+        [TestMethod]
+        public Task ConstructorFailure_NullConfiguration_FinalizesSafely()
+        {
+            return this.AssertConstructorFailureFinalizesInSubprocessAsync(
+                nameof(ConstructorFailure_NullConfiguration_FinalizesSafely), nullConfiguration: true);
+        }
+
+        [TestMethod]
+        public Task ConstructorFailure_EmptyConfiguration_FinalizesSafely()
+        {
+            return this.AssertConstructorFailureFinalizesInSubprocessAsync(
+                nameof(ConstructorFailure_EmptyConfiguration_FinalizesSafely), nullConfiguration: false);
+        }
+
+        private async Task AssertConstructorFailureFinalizesInSubprocessAsync(string testName, bool nullConfiguration)
+        {
+            const string childTestVariable = "COSMOS_QUERY_PROVIDER_FINALIZER_CHILD_TEST";
+            const string completionMarker = "QueryPartitionProvider constructor failure finalization completed.";
+            if (Environment.GetEnvironmentVariable(childTestVariable) == testName)
+            {
+                AssertConstructorException(nullConfiguration);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                this.TestContext.WriteLine($"{completionMarker} Runtime: {Environment.Version}");
+                return;
+            }
+
+            // A regressed finalizer must terminate only the child testhost, not the main runner.
+            ProcessStartInfo startInfo = new ProcessStartInfo
+            {
+                FileName = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
+                Arguments = $"vstest \"{typeof(QueryPartitionProviderTests).Assembly.Location}\" "
+                    + $"--TestCaseFilter:\"FullyQualifiedName={typeof(QueryPartitionProviderTests).FullName}.{testName}\" "
+                    + "--Logger:\"console;verbosity=detailed\"",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            startInfo.Environment[childTestVariable] = testName;
+            using Process process = Process.Start(startInfo);
+            Task<string> outputTask = process.StandardOutput.ReadToEndAsync();
+            Task<string> errorTask = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(120000))
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+                Assert.Fail($"Finalizer subprocess timed out.\n{await outputTask}\n{await errorTask}");
+            }
+
+            string output = await outputTask;
+            string error = await errorTask;
+            this.TestContext.WriteLine(output);
+            this.TestContext.WriteLine(error);
+            Assert.AreEqual(0, process.ExitCode, $"Finalizer subprocess failed.\n{output}\n{error}");
+            StringAssert.Contains(output, completionMarker, "The child must actually execute construction and finalization.");
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void AssertConstructorException(bool nullConfiguration)
+        {
+            if (nullConfiguration)
+            {
+                ArgumentNullException exception = Assert.ThrowsException<ArgumentNullException>(
+                    () => new QueryPartitionProvider(null));
+                Assert.AreEqual("queryengineConfiguration", exception.ParamName);
+            }
+            else
+            {
+                ArgumentException exception = Assert.ThrowsException<ArgumentException>(
+                    () => new QueryPartitionProvider(new Dictionary<string, object>()));
+                Assert.AreEqual("queryengineConfiguration cannot be empty!", exception.Message);
+                Assert.IsNull(exception.ParamName);
+            }
+        }
 
         [DataTestMethod]
         [DynamicData(nameof(MultiHashCases))]
