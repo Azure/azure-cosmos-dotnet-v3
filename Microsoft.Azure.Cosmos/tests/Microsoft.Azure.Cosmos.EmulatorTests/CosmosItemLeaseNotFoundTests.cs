@@ -63,9 +63,27 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         [TestMethod]
         [TestCategory("MultiRegion")]
         [Timeout(180000)]
-        public async Task LeaseNotFoundAcrossThreeRegionsWithoutHedgingReadBarrierDiagnosticsTest()
+        public Task ReadBarrier_AfterRegionalRetry_SequentialLeaseLossRecoversOnPrimary()
         {
-            (string[] regions, List<FaultInjectionRule> rules, _) = await this.CreateRegionalLeaseRulesAsync(includePrimary: false);
+            return this.VerifySequentialBarrierAfterRegionalRetryAsync(failPrimary: false);
+        }
+
+        [TestMethod]
+        [TestCategory("MultiRegion")]
+        [Timeout(180000)]
+        public Task ReadBarrier_AfterRegionalRetry_SequentialAndPrimaryLeaseLossReturns503WithoutThirdRegion()
+        {
+            return this.VerifySequentialBarrierAfterRegionalRetryAsync(failPrimary: true);
+        }
+
+        private async Task VerifySequentialBarrierAfterRegionalRetryAsync(bool failPrimary)
+        {
+            (string[] regions, List<FaultInjectionRule> rules, int readQuorum) = await this.CreateRegionalLeaseRulesAsync();
+            if (readQuorum != 2 || BarrierRequestHelper.IsOldBarrierRequestHandlingEnabled)
+            {
+                Assert.Inconclusive($"Requires read quorum 2 and sequential GCLSN probes. Quorum: {readQuorum}, legacy barrier: {BarrierRequestHelper.IsOldBarrierRequestHandlingEnabled}.");
+            }
+
             ReadBarrierLeaseScenario scenario = null;
             CosmosClientOptions options = new CosmosClientOptions
             {
@@ -88,36 +106,62 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             ItemResponse<CosmosIntegrationTestObject> warmup = await testContainer.ReadItemAsync<CosmosIntegrationTestObject>("testId", pk);
             Assert.AreEqual(HttpStatusCode.OK, warmup.StatusCode);
 
-            // Only region one fails the point read. The disabled second rule identifies the secondary addresses.
-            Uri[] secondaries = rules[1].GetAddresses().Distinct().ToArray();
-            if (secondaries.Length != 3)
+            // The disabled second rule resolves the primary first, then the three secondaries.
+            Uri[] replicas = rules[1].GetAddresses().Distinct().ToArray();
+            if (replicas.Length != 4)
             {
-                Assert.Inconclusive($"This scenario needs three secondaries so one failure still leaves a quorum. Found {secondaries.Length}.");
+                Assert.Inconclusive($"Expected a primary and three secondaries in {regions[1]}. Found {replicas.Length} replicas.");
             }
 
-            scenario = new ReadBarrierLeaseScenario(regions[1], secondaries);
-            CosmosTraceDiagnostics diagnostics = await ReadWithLeaseFailuresAsync(testContainer, new[] { rules[0] });
-            scenario.VerifyShortCircuit();
+            scenario = new ReadBarrierLeaseScenario(regions[1], replicas[0], failPrimary);
+            CosmosDiagnostics diagnostics;
+            if (failPrimary)
+            {
+                // The first region consumed the only regional retry. The primary's 410/1022 must surface as 503/1022.
+                diagnostics = await ReadWithLeaseFailuresAsync(testContainer, new[] { rules[0] });
+            }
+            else
+            {
+                rules[0].Enable();
+                try
+                {
+                    ItemResponse<CosmosIntegrationTestObject> response = await testContainer.ReadItemAsync<CosmosIntegrationTestObject>("testId", pk);
+                    diagnostics = response.Diagnostics;
+                    Console.WriteLine(diagnostics);
+                    Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+                }
+                catch (CosmosException ex)
+                {
+                    Console.WriteLine(ex.Diagnostics);
+                    throw;
+                }
+                finally
+                {
+                    rules[0].Disable();
+                }
+            }
+
+            Assert.IsTrue(rules[0].GetHitCount() > 0, "The first region must exhaust the single regional retry.");
             Assert.IsFalse(diagnostics.HedgingStarted());
             CollectionAssert.AreEqual(regions.Take(2).ToArray(), diagnostics.GetRequestedRegions().Select(r => r.RegionName).ToArray(),
-                "The single 503 retry must go to the second region only.");
+                "The barrier must finish in the second region without a third-region retry.");
+            scenario.VerifyPrimaryConfirmation(replicas.Skip(1).ToArray());
         }
 
         private sealed class ReadBarrierLeaseScenario
         {
-            private const int SingleFaultRound = 6;
-            private const int QuorumFaultRound = 12;
             private readonly string region;
-            private readonly Uri[] secondaries;
-            private readonly Dictionary<Uri, int> rounds = new Dictionary<Uri, int>();
+            private readonly Uri primary;
+            private readonly bool failPrimary;
+            private readonly List<Uri> probes = new List<Uri>();
             private int successfulReads;
-            private int singleRoundFaults;
-            private int quorumRoundFaults;
+            private bool forcedPrimary;
 
-            internal ReadBarrierLeaseScenario(string region, Uri[] secondaries)
+            internal ReadBarrierLeaseScenario(string region, Uri primary, bool failPrimary)
             {
                 this.region = region;
-                this.secondaries = secondaries;
+                this.primary = primary;
+                this.failPrimary = failPrimary;
             }
 
             private static bool IsBarrier(DocumentServiceRequest request)
@@ -133,24 +177,20 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                     return;
                 }
 
-                // Each nonconverged round fans out to every eligible replica. Count per URI, not per HEAD.
-                lock (this.rounds)
+                lock (this.probes)
                 {
-                    this.rounds.TryGetValue(uri, out int previous);
-                    int round = this.rounds[uri] = previous + 1;
-                    bool singleFault = round == SingleFaultRound && uri == this.secondaries[0];
-                    bool quorumFault = round == QuorumFaultRound && (uri == this.secondaries[1] || uri == this.secondaries[2]);
-                    if (singleFault || quorumFault)
+                    this.probes.Add(uri);
+                    if (uri == this.primary)
                     {
-                        if (singleFault)
+                        this.forcedPrimary = request.RequestContext.ForceRefreshAddressCache;
+                        if (this.failPrimary)
                         {
-                            this.singleRoundFaults++;
+                            throw new Microsoft.Azure.Documents.Routing.LeaseNotFoundException();
                         }
-                        else
-                        {
-                            this.quorumRoundFaults++;
-                        }
-
+                    }
+                    else if (this.probes.Count > 3)
+                    {
+                        // After the initial fan-out, only the primary can confirm global commitment.
                         throw new Microsoft.Azure.Documents.Routing.LeaseNotFoundException();
                     }
                 }
@@ -172,24 +212,26 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 }
                 else if (IsBarrier(request))
                 {
-                    response.Headers.Set(WFConstants.BackendHeaders.LSN, "1");
-                    response.Headers.Set(WFConstants.BackendHeaders.GlobalCommittedLSN, "1");
+                    response.Headers.Set(WFConstants.BackendHeaders.LSN, "2");
+                    response.Headers.Set(WFConstants.BackendHeaders.LocalLSN, "2");
+                    response.Headers.Set(WFConstants.BackendHeaders.GlobalCommittedLSN, this.forcedPrimary ? "2" : "1");
                 }
 
                 return response;
             }
 
-            internal void VerifyShortCircuit()
+            internal void VerifyPrimaryConfirmation(Uri[] secondaries)
             {
                 Assert.IsTrue(this.successfulReads >= 2, "Expected mismatched successful point reads in region two.");
-                CollectionAssert.AreEquivalent(this.secondaries, this.rounds.Keys.ToArray(), "Only secondaries should receive barrier probes.");
-                Assert.AreEqual(1, this.singleRoundFaults, "Expected one secondary lease failure in round 6.");
-                Assert.AreEqual(2, this.quorumRoundFaults, "Expected two distinct secondary lease failures in round 12.");
-                Assert.IsTrue(this.rounds.Values.All(count => count == QuorumFaultRound), "All secondaries must reach round 12 and none should reach round 13.");
+                Assert.AreEqual(5, this.probes.Count, "Expected three initial HEADs, one sequential failure and one primary confirmation.");
+                CollectionAssert.AreEquivalent(secondaries, this.probes.Take(3).ToArray());
+                CollectionAssert.Contains(secondaries, this.probes[3]);
+                Assert.AreEqual(this.primary, this.probes[4]);
+                Assert.IsTrue(this.forcedPrimary, "The primary check must force address resolution.");
             }
         }
 
-        private async Task<(string[] Regions, List<FaultInjectionRule> Rules, int ReadQuorum)> CreateRegionalLeaseRulesAsync(bool includePrimary = true)
+        private async Task<(string[] Regions, List<FaultInjectionRule> Rules, int ReadQuorum)> CreateRegionalLeaseRulesAsync()
         {
             GlobalEndpointManager globalEndpointManager = this.client.DocumentClient.GlobalEndpointManager;
             AccountProperties accountProperties = await globalEndpointManager.GetDatabaseAccountAsync();
@@ -212,7 +254,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                     MultiRegionSetupHelpers.dbName,
                     MultiRegionSetupHelpers.containerName,
                     FeedRange.FromPartitionKey(new PartitionKey("pk")))
-                .WithIncludePrimary(includePrimary)
+                .WithIncludePrimary(true)
                 .Build();
 
             List<FaultInjectionRule> leaseNotFoundRules = preferredRegions.Select(

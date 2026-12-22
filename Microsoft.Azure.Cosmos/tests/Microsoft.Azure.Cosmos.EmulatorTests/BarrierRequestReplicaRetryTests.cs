@@ -407,22 +407,28 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         [Timeout(180000)]
         public Task ReadBarrier_ReplicaAndPrimaryFail_RetriesOnNextAvailableRegion()
         {
-            return this.VerifyReadBarrierRegionalRetryAsync(secondaryFailures: 1, expectPrimaryCheck: true);
+            return this.VerifyReadBarrierRegionalRetryAsync(secondaryFailures: 1);
         }
 
         [TestMethod]
-        [Description("A quorum of secondary 410/1022 responses triggers regional retry without a primary check.")]
+        [Description("Even when two secondaries return 410/1022, the barrier confirms lease loss on the primary before retrying regionally.")]
         [TestCategory("MultiRegion")]
         [Timeout(180000)]
-        public Task ReadBarrier_SecondaryQuorumLeaseNotFound_SkipsPrimaryAndRetriesOnNextAvailableRegion()
+        public Task ReadBarrier_SecondaryQuorumLeaseNotFound_ChecksPrimaryBeforeRegionalRetry()
         {
-            return this.VerifyReadBarrierRegionalRetryAsync(secondaryFailures: 2, expectPrimaryCheck: false);
+            return this.VerifyReadBarrierRegionalRetryAsync(secondaryFailures: 2);
         }
 
-        private async Task VerifyReadBarrierRegionalRetryAsync(int secondaryFailures, bool expectPrimaryCheck)
+        private async Task VerifyReadBarrierRegionalRetryAsync(int secondaryFailures)
         {
             const int secondaryCount = 3; // Four-replica partition with a read quorum of two.
             var endpointManager = this.cosmosClient.DocumentClient.GlobalEndpointManager;
+            AccountProperties account = await endpointManager.GetDatabaseAccountAsync();
+            if (account.ReplicationPolicy.MaxReplicaSetSize != secondaryCount + 1)
+            {
+                Assert.Inconclusive($"Expected four replicas for a read quorum of two. Found {account.ReplicationPolicy.MaxReplicaSetSize}.");
+            }
+
             string writeRegion = endpointManager.GetAvailableWriteEndpointsByLocation().Keys.Single();
             string[] regions = endpointManager.GetAvailableReadEndpointsByLocation().Keys.ToArray();
             string retryRegion = regions.First(region => region != writeRegion);
@@ -463,7 +469,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                                 throw new Microsoft.Azure.Documents.Routing.LeaseNotFoundException();
                             }
 
-                            // A raw failure survives LSN validation so QuorumReader can see it below quorum.
+                            // Return raw failures so the barrier sees them even when it requires a valid LSN.
                             if (failedSecondaries.Count < secondaryFailures && failedSecondaries.Add(uri))
                             {
                                 DictionaryNameValueCollection headers = new DictionaryNameValueCollection();
@@ -507,15 +513,8 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             Assert.AreEqual(secondaryCount, probes.Where(p => p.Address != primary).Select(p => p.Address).Distinct().Count(),
                 "The initial barrier should contact all three secondaries.");
             Assert.AreEqual(probes.Count, probes.Select(p => p.Address).Distinct().Count(), "No replica should be probed twice.");
-            if (expectPrimaryCheck)
-            {
-                Assert.AreEqual(primary, probes.Last().Address, "Expected primary confirmation after one secondary failure.");
-                Assert.IsTrue(probes.Last().ForceRefresh, "The primary check must force address resolution.");
-            }
-            else
-            {
-                Assert.IsFalse(probes.Any(p => p.Address == primary), "A quorum of lease failures must bypass primary confirmation.");
-            }
+            Assert.AreEqual(primary, probes.Last().Address, "The barrier must confirm secondary lease loss on the primary.");
+            Assert.IsTrue(probes.Last().ForceRefresh, "The primary check must force address resolution.");
         }
 
         private async Task WarmUpReadRegionAsync(string id, Cosmos.PartitionKey pk, string[] regions, string retryRegion)

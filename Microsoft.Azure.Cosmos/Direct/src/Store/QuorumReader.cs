@@ -397,60 +397,55 @@ namespace Microsoft.Azure.Documents
                 storeResult = entity.RequestContext.QuorumSelectedStoreResponse.TryAddReference();
             }
 
-            // ReadBarrier required
-            // Use partition-level TRSS to decide whether to include the primary
-            // in the barrier. With 3 or fewer replicas, a single unavailable
-            // secondary would prevent barrier convergence without the primary.
-            int? barrierTrss = entity.RequestContext.ResolvedPartitionTargetReplicaSetSize;
-            bool allowPrimaryForBarrier = barrierTrss.HasValue && barrierTrss.Value <= 3;
-            DocumentServiceRequest barrierRequest = await BarrierRequestHelper.CreateAsync(entity, this.authorizationTokenProvider, readLsn, globalCommittedLSN);
-            (bool isSuccess, StoreResponse throttledResponse) = await this.WaitForReadBarrierAsync(
-                                                barrierRequest,
-                                                allowPrimaryForBarrier,
-                                                readQuorum,
-                                                readLsn,
-                                                globalCommittedLSN,
-                                                readMode);
-            // Handle the throttled response case first
-            if (throttledResponse != null)
+            // Own the selected point-read reference until it is transferred to the quorum result.
+            try
             {
-                // Create a StoreResult that will throw the correct exception
-                using (ReferenceCountedDisposable<StoreResult> throttledStoreResult = StoreResult.CreateStoreResult(
-                    storeResponse: throttledResponse,
-                    responseException: null,
-                    requiresValidLsn: false,
-                    useLocalLSNBasedHeaders: false,
-                    replicaHealthStatuses: null,
-                    storePhysicalAddress: null))
+                // With 3 or fewer replicas, a single unavailable secondary would prevent
+                // barrier convergence without the primary.
+                int? barrierTrss = entity.RequestContext.ResolvedPartitionTargetReplicaSetSize;
+                bool allowPrimaryForBarrier = barrierTrss.HasValue && barrierTrss.Value <= 3;
+                DocumentServiceRequest barrierRequest = await BarrierRequestHelper.CreateAsync(entity, this.authorizationTokenProvider, readLsn, globalCommittedLSN);
+                (bool isSuccess, StoreResponse throttledResponse) = await this.WaitForReadBarrierAsync(
+                    barrierRequest,
+                    allowPrimaryForBarrier,
+                    readQuorum,
+                    readLsn,
+                    globalCommittedLSN,
+                    readMode);
+
+                if (throttledResponse != null)
                 {
+                    using ReferenceCountedDisposable<StoreResult> throttledStoreResult = StoreResult.CreateStoreResult(
+                        storeResponse: throttledResponse,
+                        responseException: null,
+                        requiresValidLsn: false,
+                        useLocalLSNBasedHeaders: false,
+                        replicaHealthStatuses: null,
+                        storePhysicalAddress: null);
+
                     return new ReadQuorumResult(
                         entity.RequestContext.RequestChargeTracker,
                         ReadQuorumResultKind.QuorumThrottled,
                         readLsn,
                         globalCommittedLSN,
-                        throttledStoreResult.TryAddReference(),  // Pass ownership of the throttled result
+                        throttledStoreResult.TryAddReference(),
                         responsesForLogging);
                 }
-            }
 
-            if (!isSuccess)
-            {
-                return new ReadQuorumResult(
+                ReadQuorumResult result = new ReadQuorumResult(
                     entity.RequestContext.RequestChargeTracker,
-                    ReadQuorumResultKind.QuorumSelected,
+                    isSuccess ? ReadQuorumResultKind.QuorumMet : ReadQuorumResultKind.QuorumSelected,
                     readLsn,
                     globalCommittedLSN,
                     storeResult,
                     responsesForLogging);
+                storeResult = null;
+                return result;
             }
-
-            return new ReadQuorumResult(
-                entity.RequestContext.RequestChargeTracker,
-                ReadQuorumResultKind.QuorumMet,
-                readLsn,
-                globalCommittedLSN,
-                storeResult,
-                responsesForLogging);
+            finally
+            {
+                storeResult?.Dispose();
+            }
         }
 
         /// <summary>
@@ -818,8 +813,7 @@ namespace Microsoft.Azure.Documents
                     useSessionToken: false,
                     readMode: readMode,
                     checkMinLSN: false,
-                    forceReadAll: !hasConvergedOnLSN,
-                    leaseNotFoundThreshold: readQuorum)); // After LSN convergence, one replica can confirm GCLSN. Keep the secondary 410/1022 threshold at read quorum so it doesn't drop to one with replicaCountToRead.
+                    forceReadAll: !hasConvergedOnLSN)); // for GCLSN a single replica is sufficient - and requests should be issued sequentially
                 barrierRequestStopWatch.Stop();
                 IList<ReferenceCountedDisposable<StoreResult>> responses = disposableResponses.Value;
                 // Check if all replicas returned 429

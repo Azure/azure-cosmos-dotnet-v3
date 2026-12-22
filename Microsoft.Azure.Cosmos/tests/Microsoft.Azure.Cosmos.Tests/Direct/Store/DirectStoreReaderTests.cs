@@ -228,36 +228,47 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
-        [DataRow(0, 1, nameof(StatusCodes.Gone))] // Write barrier handles the first lease response itself.
-        [DataRow(2, 2, null)] // A read barrier throws after a quorum of lease failures.
-        [DataRow(3, 3, nameof(StatusCodes.Ok))]
-        public async Task Barrier_LeaseNotFound_UsesThresholdRatherThanProbeSizeAsync(int threshold, int calls, string expectedStatus)
+        [DataRow(nameof(OperationType.Head))]
+        [DataRow(nameof(OperationType.HeadFeed))]
+        public async Task Barrier_LeaseNotFound_ReturnsFirstResponseForPrimaryConfirmationAsync(string operation)
         {
-            DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Head);
+            using DocumentServiceRequest request = CreateLeaseReadRequest(Enum.Parse<OperationType>(operation));
             Mock<TransportClient> transport = new Mock<TransportClient>();
-            transport.SetupSequence(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
-                .ReturnsAsync(CreateLeaseNotFoundResponse())
-                .ThrowsAsync(new LeaseNotFoundException())
-                .ReturnsAsync(new StoreResponse { Status = (int)StatusCodes.Ok });
+            transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
+                .ReturnsAsync(CreateLeaseNotFoundResponse());
             StoreReader reader = new StoreReader(transport.Object,
                 new AddressSelector(this.GetMockAddressCache(CreateAddressInformation(4)).Object, Protocol.Tcp),
                 new AddressEnumerator(), new NullSessionContainer(), enableReplicaValidation: false);
 
-            Task<IList<ReferenceCountedDisposable<StoreResult>>> read = reader.ReadMultipleReplicaAsync(
+            using ReferenceCountedDisposable<StoreResult> result = (await reader.ReadMultipleReplicaAsync(
                 request, includePrimary: false, replicaCountToRead: 1, requiresValidLsn: false,
-                useSessionToken: false, readMode: ReadMode.Strong, leaseNotFoundThreshold: threshold);
-            if (expectedStatus == null)
-            {
-                GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => read);
-                Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
-            }
-            else
-            {
-                using ReferenceCountedDisposable<StoreResult> result = (await read).Single();
-                Assert.AreEqual(Enum.Parse<StatusCodes>(expectedStatus), result.Target.StatusCode);
-            }
+                useSessionToken: false, readMode: ReadMode.Strong)).Single();
 
-            transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Exactly(calls));
+            Assert.AreEqual(StatusCodes.Gone, result.Target.StatusCode);
+            Assert.AreEqual(SubStatusCodes.LeaseNotFound, result.Target.SubStatusCode);
+            Assert.IsTrue(request.RequestContext.PerformedBackgroundAddressRefresh);
+            transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Once);
+        }
+
+        [TestMethod]
+        public async Task PrimaryBarrier_CachedLeaseLoss_RefreshesAndRetriesOnceAsync()
+        {
+            using DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Head);
+            request.RequestContext.PerformLocalRefreshOnGoneException = true;
+            Mock<IAddressResolver> resolver = this.GetMockAddressCache(CreateAddressInformation(4));
+            Mock<TransportClient> transport = new Mock<TransportClient>();
+            transport.SetupSequence(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
+                .ThrowsAsync(new LeaseNotFoundException())
+                .ReturnsAsync(new StoreResponse { Status = (int)StatusCodes.Ok });
+            StoreReader reader = new StoreReader(transport.Object, new AddressSelector(resolver.Object, Protocol.Tcp),
+                new AddressEnumerator(), new NullSessionContainer(), enableReplicaValidation: false);
+
+            using ReferenceCountedDisposable<StoreResult> result = await reader.ReadPrimaryAsync(
+                request, requiresValidLsn: true, useSessionToken: false);
+
+            Assert.AreEqual(StatusCodes.Ok, result.Target.StatusCode);
+            resolver.Verify(r => r.ResolveAsync(request, true, It.IsAny<CancellationToken>()), Times.Once);
+            transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Exactly(2));
         }
 
         [TestMethod]
