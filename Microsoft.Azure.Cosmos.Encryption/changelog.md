@@ -3,6 +3,11 @@ Preview features are treated as a separate branch and will not be included in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### Unreleased
+
+#### Features Added
+- You can now wrap client encryption keys with `RSA-OAEP-256` or AES-256 Key Wrap (`A256KW`). Existing keys wrapped with `RSA-OAEP` remain supported.
+
 ### <a name="2.0.5"/> [2.0.5](https://www.nuget.org/packages/Microsoft.Azure.Cosmos.Encryption/2.0.5) - 2025-05-23
 
 #### Added
