@@ -14,12 +14,12 @@ namespace Microsoft.Azure.Cosmos.Timers
     internal sealed class TimerWheelCore : TimerWheel, IDisposable
     {
         private readonly ConcurrentQueue<TimerWheelTimer>[] timers;
-        private readonly int resolutionInTicks;
+        private readonly long resolutionInTicks;
         private readonly int resolutionInMs;
         private readonly int buckets;
         private readonly Timer timer;
         private readonly object timerConcurrencyLock;
-        private bool isDisposed = false;
+        private int isDisposed = 0;
         private bool isRunning = false;
         private int expirationIndex = 0;
 
@@ -40,7 +40,7 @@ namespace Microsoft.Azure.Cosmos.Timers
             }
 
             this.resolutionInMs = (int)resolution;
-            this.resolutionInTicks = (int)TimeSpan.FromMilliseconds(this.resolutionInMs).Ticks;
+            this.resolutionInTicks = TimeSpan.FromMilliseconds(this.resolutionInMs).Ticks;
             this.buckets = buckets;
             this.timers = new ConcurrentQueue<TimerWheelTimer>[buckets];
             for (int i = 0; i < buckets; i++)
@@ -73,14 +73,12 @@ namespace Microsoft.Azure.Cosmos.Timers
 
         public override void Dispose()
         {
-            if (this.isDisposed)
+            if (Interlocked.Exchange(ref this.isDisposed, 1) != 0)
             {
                 return;
             }
 
             this.DisposeAllTimers();
-
-            this.isDisposed = true;
         }
 
         public override TimerWheelTimer CreateTimer(TimeSpan timeout)
@@ -109,10 +107,15 @@ namespace Microsoft.Azure.Cosmos.Timers
         {
             this.ThrowIfDisposed();
             long timerTimeoutInTicks = timer.Timeout.Ticks;
-            int bucket = (int)timerTimeoutInTicks / this.resolutionInTicks;
+            int bucket = (int)(timerTimeoutInTicks / this.resolutionInTicks);
             int index = this.GetIndexForTimeout(bucket);
             ConcurrentQueue<TimerWheelTimer> timerQueue = this.timers[index];
             timerQueue.Enqueue(timer);
+
+            if (Volatile.Read(ref this.isDisposed) != 0)
+            {
+                this.DisposeAllTimers();
+            }
         }
 
         public void OnTimer(object stateInfo)
@@ -181,7 +184,7 @@ namespace Microsoft.Azure.Cosmos.Timers
 
         private void ThrowIfDisposed()
         {
-            if (this.isDisposed)
+            if (Volatile.Read(ref this.isDisposed) != 0)
             {
                 throw new ObjectDisposedException("TimerWheel is disposed.");
             }

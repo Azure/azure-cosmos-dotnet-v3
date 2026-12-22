@@ -103,6 +103,54 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [TestMethod]
+        public void SubscribeForTimeouts_TimeoutExceedingIntMaxTicks_DoesNotOverflow()
+        {
+            // 220s = 2,200,000,000 ticks > int.MaxValue (2,147,483,647).
+            using TimerWheelCore wheel = new TimerWheelCore(TimeSpan.FromSeconds(1), buckets: 300);
+            TimerWheelTimer timer = wheel.CreateTimer(TimeSpan.FromSeconds(220));
+            Task timerTask = timer.StartTimerAsync();
+            Assert.AreEqual(TaskStatus.WaitingForActivation, timerTask.Status);
+            wheel.Dispose();
+            Assert.AreEqual(TaskStatus.Canceled, timerTask.Status);
+        }
+
+        [TestMethod]
+        public async Task ConcurrentSubscribeAndDispose_NeverLeavesTimerHungAsync()
+        {
+            for (int iteration = 0; iteration < 100; iteration++)
+            {
+                TimerWheelCore wheel = new TimerWheelCore(TimeSpan.FromSeconds(5), buckets: 2);
+                TimerWheelTimer timer = wheel.CreateTimer(TimeSpan.FromSeconds(5));
+                using System.Threading.Barrier barrier = new System.Threading.Barrier(2);
+
+                Task subscribeTask = Task.Run(async () =>
+                {
+                    barrier.SignalAndWait();
+                    try
+                    {
+                        await timer.StartTimerAsync();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                    catch (TaskCanceledException)
+                    {
+                    }
+                });
+
+                Task disposeTask = Task.Run(() =>
+                {
+                    barrier.SignalAndWait();
+                    wheel.Dispose();
+                });
+
+                Task all = Task.WhenAll(subscribeTask, disposeTask);
+                Task completed = await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(2)));
+                Assert.AreSame(all, completed, $"TimerWheelCore hung on concurrent SubscribeForTimeouts + Dispose (iteration {iteration}).");
+            }
+        }
+
+        [TestMethod]
         [Timeout(10000)]
         public async Task TimeoutFires()
         {
