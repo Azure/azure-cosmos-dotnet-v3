@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
+- [6150](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6150) Query: Adds `COMBINEDSCORE` support to rank full-text search results by a weighted sum of scores.
+
 - [6196](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6196) Added preview APIs to prepare feed-range ownership once and perform repeated synchronous partition-key lookups. `Container.CreateFeedRangeOwnershipContextAsync` captures and validates caller-supplied ranges and partition-key metadata without changing the source order. `Container.GetFeedRangeForPartitionKey` reuses that context on the same container instance, returning the original owning range or null without repeating preparation or accessing metadata. Create a new context when the assignment or metadata changes; lookups do not refresh physical partition ownership.
 - [6233](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6233) Query: Updates Linux x64 and ARM64 native query planning to Microsoft.Azure.Cosmos.QueryPlanInterop 1.0.1 and adds opt-in Windows ARM64 support. Set `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=true` before process startup to enable native planning on Linux or Windows ARM64. The existing Linux-only `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX` flag remains supported when `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` is unset; `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` takes precedence if both are set. Windows x64 continues to use ServiceInterop, and unavailable native libraries fallback to gateway planning.
 #### Breaking Changes
@@ -30,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Other Changes
 
 - [6081](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6081) Distributed Transactions (preview): Fixes per-operation session tokens being captured from erroneous sub-operations with error codes scoped to 409s, 412s and 404s which don't map to read/write session not available errors.
+- [6082](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6082) Distributed Transactions (preview): Malformed per-operation session tokens now surface as an `InvalidOperationException` instead of being silently discarded, and valid tokens from the same response are recorded only when every capture-eligible token is valid.
 
 ### <a name="3.66.0-preview.0"/> [3.66.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.0) - 2026-12-07
 
