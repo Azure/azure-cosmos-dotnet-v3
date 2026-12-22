@@ -14,7 +14,6 @@ namespace Microsoft.Azure.Documents
     internal sealed class StoreReader
     {
         private const int ReadAnyLeaseNotFoundThreshold = 2;
-
         private readonly TransportClient transportClient;
         private readonly AddressSelector addressSelector;
         private readonly IAddressEnumerator addressEnumerator;
@@ -443,9 +442,11 @@ namespace Microsoft.Azure.Documents
             return new ReadReplicaResult(false, storeResultList.GetValueAndDereference());
         }
 
-        // Read and write barriers have their own primary-confirmation and address-refresh logic.
-        private static bool IsBarrierRequest(DocumentServiceRequest request) =>
-            request.OperationType == OperationType.Head || request.OperationType == OperationType.HeadFeed;
+        // Only collection HEAD probes bypass the lease-loss cutoff.
+        private static bool IsBarrierRequest(DocumentServiceRequest request)
+        {
+            return request.OperationType == OperationType.Head && request.ResourceType == ResourceType.Collection;
+        }
 
         private void StartBackgroundAddressRefreshOnce(DocumentServiceRequest entity)
         {

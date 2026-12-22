@@ -397,55 +397,49 @@ namespace Microsoft.Azure.Documents
                 storeResult = entity.RequestContext.QuorumSelectedStoreResponse.TryAddReference();
             }
 
-            // Own the selected point-read reference until it is transferred to the quorum result.
-            try
+            // ReadBarrier required
+            // Use partition-level TRSS to decide whether to include the primary
+            // in the barrier. With 3 or fewer replicas, a single unavailable
+            // secondary would prevent barrier convergence without the primary.
+            int? barrierTrss = entity.RequestContext.ResolvedPartitionTargetReplicaSetSize;
+            bool allowPrimaryForBarrier = barrierTrss.HasValue && barrierTrss.Value <= 3;
+            DocumentServiceRequest barrierRequest = await BarrierRequestHelper.CreateAsync(entity, this.authorizationTokenProvider, readLsn, globalCommittedLSN);
+            (bool isSuccess, StoreResponse throttledResponse) = await this.WaitForReadBarrierAsync(
+                                                barrierRequest,
+                                                allowPrimaryForBarrier,
+                                                readQuorum,
+                                                readLsn,
+                                                globalCommittedLSN,
+                                                readMode);
+            // Handle the throttled response case first
+            if (throttledResponse != null)
             {
-                // With 3 or fewer replicas, a single unavailable secondary would prevent
-                // barrier convergence without the primary.
-                int? barrierTrss = entity.RequestContext.ResolvedPartitionTargetReplicaSetSize;
-                bool allowPrimaryForBarrier = barrierTrss.HasValue && barrierTrss.Value <= 3;
-                DocumentServiceRequest barrierRequest = await BarrierRequestHelper.CreateAsync(entity, this.authorizationTokenProvider, readLsn, globalCommittedLSN);
-                (bool isSuccess, StoreResponse throttledResponse) = await this.WaitForReadBarrierAsync(
-                    barrierRequest,
-                    allowPrimaryForBarrier,
-                    readQuorum,
-                    readLsn,
-                    globalCommittedLSN,
-                    readMode);
-
-                if (throttledResponse != null)
+                // Create a StoreResult that will throw the correct exception
+                using (ReferenceCountedDisposable<StoreResult> throttledStoreResult = StoreResult.CreateStoreResult(
+                    storeResponse: throttledResponse,
+                    responseException: null,
+                    requiresValidLsn: false,
+                    useLocalLSNBasedHeaders: false,
+                    replicaHealthStatuses: null,
+                    storePhysicalAddress: null))
                 {
-                    using ReferenceCountedDisposable<StoreResult> throttledStoreResult = StoreResult.CreateStoreResult(
-                        storeResponse: throttledResponse,
-                        responseException: null,
-                        requiresValidLsn: false,
-                        useLocalLSNBasedHeaders: false,
-                        replicaHealthStatuses: null,
-                        storePhysicalAddress: null);
-
                     return new ReadQuorumResult(
                         entity.RequestContext.RequestChargeTracker,
                         ReadQuorumResultKind.QuorumThrottled,
                         readLsn,
                         globalCommittedLSN,
-                        throttledStoreResult.TryAddReference(),
+                        throttledStoreResult.TryAddReference(),  // Pass ownership of the throttled result
                         responsesForLogging);
                 }
+            }
 
-                ReadQuorumResult result = new ReadQuorumResult(
-                    entity.RequestContext.RequestChargeTracker,
-                    isSuccess ? ReadQuorumResultKind.QuorumMet : ReadQuorumResultKind.QuorumSelected,
-                    readLsn,
-                    globalCommittedLSN,
-                    storeResult,
-                    responsesForLogging);
-                storeResult = null;
-                return result;
-            }
-            finally
-            {
-                storeResult?.Dispose();
-            }
+            return new ReadQuorumResult(
+                entity.RequestContext.RequestChargeTracker,
+                isSuccess ? ReadQuorumResultKind.QuorumMet : ReadQuorumResultKind.QuorumSelected,
+                readLsn,
+                globalCommittedLSN,
+                storeResult,
+                responsesForLogging);
         }
 
         /// <summary>

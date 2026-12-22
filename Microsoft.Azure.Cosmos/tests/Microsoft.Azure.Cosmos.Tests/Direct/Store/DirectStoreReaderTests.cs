@@ -228,11 +228,16 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
-        [DataRow(nameof(OperationType.Head))]
-        [DataRow(nameof(OperationType.HeadFeed))]
-        public async Task Barrier_LeaseNotFound_ReturnsFirstResponseForPrimaryConfirmationAsync(string operation)
+        [DataRow(nameof(OperationType.Head), nameof(ResourceType.Collection), true)]
+        [DataRow(nameof(OperationType.HeadFeed), nameof(ResourceType.Database), false)]
+        [DataRow(nameof(OperationType.Head), nameof(ResourceType.Database), false)]
+        [DataRow(nameof(OperationType.HeadFeed), nameof(ResourceType.Collection), false)]
+        [DataRow(nameof(OperationType.Head), nameof(ResourceType.Document), false)]
+        [DataRow(nameof(OperationType.HeadFeed), nameof(ResourceType.Document), false)]
+        public async Task Barrier_LeaseNotFound_OnlyBarrierProbesReturnResponseForPrimaryConfirmationAsync(
+            string operation, string resource, bool isBarrier)
         {
-            using DocumentServiceRequest request = CreateLeaseReadRequest(Enum.Parse<OperationType>(operation));
+            using DocumentServiceRequest request = CreateLeaseReadRequest(Enum.Parse<OperationType>(operation), Enum.Parse<ResourceType>(resource));
             Mock<TransportClient> transport = new Mock<TransportClient>();
             transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
                 .ReturnsAsync(CreateLeaseNotFoundResponse());
@@ -240,12 +245,22 @@ namespace Microsoft.Azure.Documents
                 new AddressSelector(this.GetMockAddressCache(CreateAddressInformation(4)).Object, Protocol.Tcp),
                 new AddressEnumerator(), new NullSessionContainer(), enableReplicaValidation: false);
 
-            using ReferenceCountedDisposable<StoreResult> result = (await reader.ReadMultipleReplicaAsync(
+            Task<IList<ReferenceCountedDisposable<StoreResult>>> read = reader.ReadMultipleReplicaAsync(
                 request, includePrimary: false, replicaCountToRead: 1, requiresValidLsn: false,
-                useSessionToken: false, readMode: ReadMode.Strong)).Single();
+                useSessionToken: false, readMode: ReadMode.Strong);
 
-            Assert.AreEqual(StatusCodes.Gone, result.Target.StatusCode);
-            Assert.AreEqual(SubStatusCodes.LeaseNotFound, result.Target.SubStatusCode);
+            if (isBarrier)
+            {
+                using ReferenceCountedDisposable<StoreResult> result = (await read).Single();
+                Assert.AreEqual(StatusCodes.Gone, result.Target.StatusCode);
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, result.Target.SubStatusCode);
+            }
+            else
+            {
+                GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => read);
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+            }
+
             Assert.IsTrue(request.RequestContext.PerformedBackgroundAddressRefresh);
             transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Once);
         }
@@ -253,7 +268,7 @@ namespace Microsoft.Azure.Documents
         [TestMethod]
         public async Task PrimaryBarrier_CachedLeaseLoss_RefreshesAndRetriesOnceAsync()
         {
-            using DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Head);
+            using DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Head, ResourceType.Collection);
             request.RequestContext.PerformLocalRefreshOnGoneException = true;
             Mock<IAddressResolver> resolver = this.GetMockAddressCache(CreateAddressInformation(4));
             Mock<TransportClient> transport = new Mock<TransportClient>();
@@ -302,9 +317,9 @@ namespace Microsoft.Azure.Documents
             }
         };
 
-        private static DocumentServiceRequest CreateLeaseReadRequest(OperationType operation)
+        private static DocumentServiceRequest CreateLeaseReadRequest(OperationType operation, ResourceType resourceType = ResourceType.Document)
         {
-            DocumentServiceRequest request = DocumentServiceRequest.Create(operation, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+            DocumentServiceRequest request = DocumentServiceRequest.Create(operation, resourceType, AuthorizationTokenType.PrimaryMasterKey);
             request.RequestContext = new DocumentServiceRequestContext
             {
                 RequestChargeTracker = new RequestChargeTracker(),
