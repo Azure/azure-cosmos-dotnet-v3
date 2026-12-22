@@ -316,15 +316,17 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
-        [DataRow(nameof(ReadMode.Strong), true, false)]
-        [DataRow(nameof(ReadMode.BoundedStaleness), true, false)]
-        [DataRow(nameof(ReadMode.Strong), false, false)]
-        [DataRow(nameof(ReadMode.BoundedStaleness), false, false)]
-        [DataRow(nameof(ReadMode.Any), true, true)]
-        [DataRow(nameof(ReadMode.Any), false, true)]
-        [DataRow(nameof(ReadMode.Any), true, false)]
-        [DataRow(nameof(ReadMode.Any), false, false)]
-        public async Task ReadMultipleReplica_SingleLeaseNotFound_OnlyStopsForPrimaryAsync(string mode, bool failedPrimary, bool session)
+        [DataRow(nameof(ReadMode.Strong), true, false, false)]
+        [DataRow(nameof(ReadMode.BoundedStaleness), true, false, false)]
+        [DataRow(nameof(ReadMode.Strong), false, false, false)]
+        [DataRow(nameof(ReadMode.BoundedStaleness), false, false, false)]
+        [DataRow(nameof(ReadMode.Any), true, true, false)]
+        [DataRow(nameof(ReadMode.Any), false, true, false)]
+        [DataRow(nameof(ReadMode.Any), true, false, false)]
+        [DataRow(nameof(ReadMode.Any), false, false, false)]
+        [DataRow(nameof(ReadMode.Any), false, false, true, DisplayName = "ReadAny recovers after a returned secondary 410/1022 without LSN validation")]
+        public async Task ReadMultipleReplica_SingleLeaseNotFound_OnlyStopsForPrimaryAsync(
+            string mode, bool failedPrimary, bool session, bool exceptionless)
         {
             ReadMode readMode = Enum.Parse<ReadMode>(mode);
             bool quorumRead = readMode != ReadMode.Any;
@@ -343,8 +345,16 @@ namespace Microsoft.Azure.Documents
             Mock<TransportClient> transport = new Mock<TransportClient>();
             transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
                 .ReturnsAsync(() => new StoreResponse { Status = (int)StatusCodes.Ok });
-            transport.Setup(t => t.InvokeResourceOperationAsync(It.Is<TransportAddressUri>(a => a.Uri == failedUri), request))
-                .ThrowsAsync(new LeaseNotFoundException());
+            var failedRead = transport.Setup(t => t.InvokeResourceOperationAsync(It.Is<TransportAddressUri>(a => a.Uri == failedUri), request));
+            if (exceptionless)
+            {
+                failedRead.ReturnsAsync(CreateLeaseNotFoundResponse());
+            }
+            else
+            {
+                failedRead.ThrowsAsync(new LeaseNotFoundException());
+            }
+
             StoreReader reader = new StoreReader(transport.Object,
                 new AddressSelector(resolver.Object, Protocol.Tcp),
                 enumerator.Object, new NullSessionContainer(), enableReplicaValidation: false);
@@ -373,6 +383,8 @@ namespace Microsoft.Azure.Documents
 
                 transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request), Times.Exactly(required + 1));
             }
+
+            transport.Verify(t => t.InvokeResourceOperationAsync(It.Is<TransportAddressUri>(a => a.Uri == failedUri), request), Times.Once);
 
             // Even a single secondary Gone must refresh the cache when another replica satisfies the read.
             Assert.IsTrue(request.RequestContext.PerformedBackgroundAddressRefresh);
