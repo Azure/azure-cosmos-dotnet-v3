@@ -19,15 +19,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
+- [6150](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6150) Query: Adds `COMBINEDSCORE` support to rank full-text search results by a weighted sum of scores.
+
 - [6196](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6196) Added preview APIs to prepare feed-range ownership once and perform repeated synchronous partition-key lookups. `Container.CreateFeedRangeOwnershipContextAsync` captures and validates caller-supplied ranges and partition-key metadata without changing the source order. `Container.GetFeedRangeForPartitionKey` reuses that context on the same container instance, returning the original owning range or null without repeating preparation or accessing metadata. Create a new context when the assignment or metadata changes; lookups do not refresh physical partition ownership.
 - [6233](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6233) Query: Updates Linux x64 and ARM64 native query planning to Microsoft.Azure.Cosmos.QueryPlanInterop 1.0.1 and adds opt-in Windows ARM64 support. Set `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP=true` before process startup to enable native planning on Linux or Windows ARM64. The existing Linux-only `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP_LINUX` flag remains supported when `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` is unset; `AZURE_COSMOS_USE_QUERY_PLAN_INTEROP` takes precedence if both are set. Windows x64 continues to use ServiceInterop, and unavailable native libraries fallback to gateway planning.
 #### Breaking Changes
 
 #### Bugs Fixed
 
-- Direct mode: Reads using Strong or Bounded Staleness consistency no longer wait for or fail because of a redundant replica once enough successful barrier responses prove the required consistency. Global-commit polling checks remaining replicas, and primary fallback handles lease-not-found errors, rejects error responses, and honors cancellation and retry limits.
+- [6339](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6339) Barrier Requests: Fixes reads using Strong or Bounded Staleness consistency no longer wait for or fail because of a redundant replica once enough successful barrier responses prove the required consistency.
+- [6237](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6237) Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
 
 #### Other Changes
+
+- [6081](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6081) Distributed Transactions (preview): Fixes per-operation session tokens being captured from erroneous sub-operations with error codes scoped to 409s, 412s and 404s which don't map to read/write session not available errors.
+- [6082](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6082) Distributed Transactions (preview): Malformed per-operation session tokens now surface as an `InvalidOperationException` instead of being silently discarded, and valid tokens from the same response are recorded only when every capture-eligible token is valid.
 
 ### <a name="3.66.0-preview.0"/> [3.66.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.0) - 2026-12-07
 
@@ -42,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- [6307](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6307) Encryption: Fixes encryption-policy matching for PATCH operations on properties with escaped names.
 - [6239](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6239) Query: Gateway query planning no longer makes redundant requests for partition key ranges or container metadata when per-partition automatic failover or the partition-level circuit breaker is enabled. This applies to queries with or without a partition key.
 - [6230](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6230) Direct mode: When refreshing replica addresses still finds no primary for a write, the SDK stops retrying in that region. It can then retry in another eligible write region or return HTTP 503 with substatus 21015 (primary not found).
 - [6271](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6271) Query: Reduces unnecessary request charges for hierarchical partition-key queries and Gateway V2 queries by avoiding redundant effective partition-key filtering. Partial-key queries retain a full-prefix range fallback for compatibility with backends that do not yet honor partial-key headers, while preserving physical routing, explicit feed ranges, and continuation boundaries.

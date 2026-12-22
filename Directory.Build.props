@@ -7,7 +7,7 @@
 		<QueryPlanInteropVersion>1.0.1</QueryPlanInteropVersion>
 		<FaultInjectionVersion>1.0.0</FaultInjectionVersion>
 		<FaultInjectionSuffixVersion>beta.2</FaultInjectionSuffixVersion>
-		<EncryptionOfficialVersion>2.0.5</EncryptionOfficialVersion>
+		<EncryptionOfficialVersion>2.0.6</EncryptionOfficialVersion>
 		<EncryptionPreviewVersion>2.1.0</EncryptionPreviewVersion>
 		<EncryptionPreviewSuffixVersion>preview5</EncryptionPreviewSuffixVersion>
 		<CustomEncryptionVersion>1.1.0-preview01</CustomEncryptionVersion>

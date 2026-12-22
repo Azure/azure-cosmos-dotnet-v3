@@ -15,7 +15,6 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Common;
-    using Microsoft.Azure.Cosmos.Core.Trace;
     using Microsoft.Azure.Cosmos.Handlers;
     using Microsoft.Azure.Cosmos.Tests;
     using Microsoft.Azure.Cosmos.Tracing;
@@ -36,6 +35,9 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
 
         // Known-valid collection resource ID that passes ResourceId.Parse.
         private const string TestCollectionResourceId = "ccZ1ANCszwk=";
+
+        // DataRow sentinel: MSTest cannot express an absent int? cleanly, and -1 is not a real substatus.
+        private const int SubStatusCodeAbsent = -1;
 
         [TestMethod]
         [Description("Verifies that when the DTC response carries a session token, the token is merged into the SessionContainer")]
@@ -73,7 +75,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
 
             string storedToken = sessionContainer.GetSessionToken(DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName));
             Assert.AreEqual(expectedToken, storedToken,
-                "Session token should be assembled as {pkRangeId}:{lsn} and merged into SessionContainer after a successful DTC commit.");
+                "Session token should be recorded in the SessionContainer after a successful DTC commit.");
         }
 
         [TestMethod]
@@ -114,15 +116,23 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         [Description("Verifies that the correct collectionRid and collectionFullname are passed to SetSessionToken for each operation")]
         public async Task ExecuteTransactionAsync_PassesCorrectCollectionToSetSessionToken()
         {
-            const string lsnOnly = "1#5#4=3";
-            const string pkRangeId = "0";
-            const string assembledToken = "0:1#5#4=3";
+            const string firstSessionToken = "0:1#5#4=3";
+            const string secondSessionToken = "1:1#9#4=8";
             const string container2 = "testcontainer2";
 
             string collectionRid1 = ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString();
             string collectionRid2 = ResourceId.NewDocumentCollectionId(42, 200).DocumentCollectionId.ToString();
 
             Mock<ISessionContainer> mockSessionContainer = new Mock<ISessionContainer>();
+            Dictionary<string, string> capturedTokens = new Dictionary<string, string>();
+            mockSessionContainer
+                .Setup(s => s.SetSessionToken(
+                    It.IsAny<string>(),
+                    It.IsAny<string>(),
+                    It.IsAny<INameValueCollection>()))
+                .Callback<string, string, INameValueCollection>(
+                    (collectionRid, collectionFullName, headers) =>
+                        capturedTokens.Add(collectionRid, headers[HttpConstants.HttpHeaders.SessionToken]));
 
             MockDocumentClient documentClient = new MockDocumentClient
             {
@@ -154,8 +164,8 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     Encoding.UTF8.GetBytes(BuildDtcResponseJson(
                         new[]
                         {
-                            (statusCode: 200, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: pkRangeId),
-                            (statusCode: 200, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: pkRangeId),
+                            (statusCode: 200, subStatusCode: (int?)null, sessionToken: firstSessionToken, partitionKeyRangeId: "0"),
+                            (statusCode: 200, subStatusCode: (int?)null, sessionToken: secondSessionToken, partitionKeyRangeId: "1"),
                         })))
             };
             mockContext.Setup(c => c.ProcessResourceOperationStreamAsync(
@@ -199,8 +209,8 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             mockSessionContainer.Verify(
                 s => s.SetSessionToken(
                     collectionRid1,
-                   DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName),
-                    It.Is<INameValueCollection>(h => h[HttpConstants.HttpHeaders.SessionToken] == assembledToken)),
+                    DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName),
+                    It.IsAny<INameValueCollection>()),
                 Times.Once,
                 "SetSessionToken should be called for the first operation with its collection RID and fullname.");
 
@@ -208,14 +218,19 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 s => s.SetSessionToken(
                     collectionRid2,
                     DistributedTransactionConstants.GetCollectionFullName(DatabaseName, container2),
-                    It.Is<INameValueCollection>(h => h[HttpConstants.HttpHeaders.SessionToken] == assembledToken)),
+                    It.IsAny<INameValueCollection>()),
                 Times.Once,
                 "SetSessionToken should be called for the second operation with its collection RID and fullname.");
+
+            Assert.AreEqual(firstSessionToken, capturedTokens[collectionRid1],
+                "The first operation's token must be captured before the shared headers are reused.");
+            Assert.AreEqual(secondSessionToken, capturedTokens[collectionRid2],
+                "The second operation must retain its own token and collection identity.");
         }
 
         [TestMethod]
-        [Description("Verifies that session tokens are still merged into the SessionContainer even when the DTC response indicates a failure")]
-        public async Task ExecuteTransactionAsync_MergesSessionTokens_OnFailureResponse()
+        [Description("Verifies that session tokens are still merged into the SessionContainer on a 409, a failure status point operations also capture on")]
+        public async Task ExecuteTransactionAsync_MergesSessionTokens_OnCapturableFailureStatus()
         {
             // Deliberately distinct from the success-path token so a copy-paste regression would be caught.
             const string lsnOnly = "1#3#4=2#5=1";
@@ -247,26 +262,249 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
 
             string storedToken = sessionContainer.GetSessionToken(DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName));
             Assert.AreEqual(expectedToken, storedToken,
-                "Session token should still be merged even when the DTC response indicates a failure.");
+                "Session token should still be merged on a 409, which point operations also capture on.");
         }
 
-        [TestMethod]
-        [Description("When session token is LSN-only and partitionKeyRangeId is present, the token is assembled as {pkRangeId}:{lsn}")]
-        public async Task ExecuteTransactionAsync_AssemblesSessionToken_WhenPartitionKeyRangeIdIsPresent()
+        [DataTestMethod]
+        [Description("Session token capture is gated on exactly the statuses point operations capture on: anything below 400, plus 409, 412, and 404 with a substatus other than ReadSessionNotAvailable")]
+        [DataRow(200, SubStatusCodeAbsent, true, DisplayName = "200 OK is captured")]
+        [DataRow(201, SubStatusCodeAbsent, true, DisplayName = "201 Created is captured")]
+        [DataRow(304, SubStatusCodeAbsent, true, DisplayName = "304 NotModified is captured")]
+        [DataRow(0, SubStatusCodeAbsent, true, DisplayName = "A zero status, which is also what an absent statuscode yields, is captured")]
+        [DataRow(412, SubStatusCodeAbsent, true, DisplayName = "412 PreconditionFailed is captured")]
+        [DataRow(409, SubStatusCodeAbsent, true, DisplayName = "409 Conflict is captured")]
+        [DataRow(404, 0, true, DisplayName = "404 NotFound with an unrelated substatus is captured")]
+        [DataRow(404, 1002, false, DisplayName = "404 ReadSessionNotAvailable is skipped")]
+        [DataRow(424, SubStatusCodeAbsent, false, DisplayName = "424 FailedDependency is skipped")]
+        [DataRow(429, 3200, false, DisplayName = "429 TooManyRequests is skipped")]
+        [DataRow(410, SubStatusCodeAbsent, false, DisplayName = "410 Gone is skipped")]
+        [DataRow(503, SubStatusCodeAbsent, false, DisplayName = "503 ServiceUnavailable is skipped")]
+        [DataRow(408, SubStatusCodeAbsent, false, DisplayName = "408 RequestTimeout is skipped")]
+        [DataRow(500, SubStatusCodeAbsent, false, DisplayName = "500 InternalServerError is skipped")]
+        public async Task ExecuteTransactionAsync_CapturesSessionToken_OnPointOperationStatusesOnly(
+            int operationStatusCode,
+            int operationSubStatusCode,
+            bool expectCaptured)
         {
-            const string lsnOnly = "1#9#4=8#5=7";
+            const string lsnOnly = "1#11#4=9";
             const string pkRangeId = "0";
-            const string expectedToken = "0:1#9#4=8#5=7";
+            const string expectedToken = "0:1#11#4=9";
 
             SessionContainer sessionContainer = new SessionContainer("testhost");
 
             string responseJson = BuildDtcResponseJson(
-                new[] { (statusCode: 201, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: pkRangeId) });
+                new[]
+                {
+                    (statusCode: operationStatusCode,
+                     subStatusCode: operationSubStatusCode == SubStatusCodeAbsent ? (int?)null : operationSubStatusCode,
+                     sessionToken: lsnOnly,
+                     partitionKeyRangeId: pkRangeId),
+                });
+
+            // MultiStatus keeps the envelope uniform across rows; per-operation statuses are what the
+            // capture gate reads, so the envelope must not be what decides the outcome.
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: responseJson,
+                statusCode: (HttpStatusCode)StatusCodes.MultiStatus);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(1), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+
+            string storedToken = sessionContainer.GetSessionToken(
+                DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName));
+
+            Assert.AreEqual(
+                expectCaptured ? expectedToken : string.Empty,
+                storedToken,
+                $"Status {operationStatusCode}/{operationSubStatusCode} should {(expectCaptured ? "be" : "not be")} captured.");
+        }
+
+        [DataTestMethod]
+        [DataRow(404, 1002, DisplayName = "404 ReadSessionNotAvailable")]
+        [DataRow(424, SubStatusCodeAbsent, DisplayName = "424 FailedDependency")]
+        [DataRow(429, 3200, DisplayName = "429 TooManyRequests")]
+        [DataRow(410, SubStatusCodeAbsent, DisplayName = "410 Gone")]
+        [DataRow(503, SubStatusCodeAbsent, DisplayName = "503 ServiceUnavailable")]
+        [DataRow(408, SubStatusCodeAbsent, DisplayName = "408 RequestTimeout")]
+        [DataRow(500, SubStatusCodeAbsent, DisplayName = "500 InternalServerError")]
+        public async Task ExecuteTransactionAsync_SkipsMalformedToken_OnNonCapturableStatus(
+            int operationStatusCode,
+            int operationSubStatusCode)
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: BuildDtcResponseJson(
+                    new[]
+                    {
+                        (
+                            statusCode: operationStatusCode,
+                            subStatusCode: operationSubStatusCode == SubStatusCodeAbsent ? (int?)null : operationSubStatusCode,
+                            sessionToken: "malformed",
+                            partitionKeyRangeId: (string)null),
+                    },
+                    prefixRangeLessTokens: false),
+                statusCode: (HttpStatusCode)StatusCodes.MultiStatus);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(1),
+                mockContext.Object,
+                OperationType.CommitDistributedTransaction);
+
+            await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+
+            Assert.IsTrue(string.IsNullOrEmpty(sessionContainer.GetSessionToken(
+                DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName))));
+        }
+
+        [TestMethod]
+        [Description("A MultiStatus response mixing captured and skipped per-operation statuses captures only the qualifying operations")]
+        public async Task ExecuteTransactionAsync_CapturesPerOperation_WhenMultiStatusMixesStatuses()
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            // Operations 0 and 1 share partition 0 so the recorded LSN proves the skip rather than just
+            // the absence of a range: capturing the 503 would advance partition 0 from 11 to 99.
+            string responseJson = BuildDtcResponseJson(
+                new[]
+                {
+                    (statusCode: 200, subStatusCode: (int?)null, sessionToken: "1#11#4=9", partitionKeyRangeId: "0"),
+                    (statusCode: 503, subStatusCode: (int?)null, sessionToken: "1#99#4=9", partitionKeyRangeId: "0"),
+                    (statusCode: 409, subStatusCode: (int?)null, sessionToken: "1#12#4=9", partitionKeyRangeId: "1"),
+                    (statusCode: 424, subStatusCode: (int?)null, sessionToken: "1#13#4=9", partitionKeyRangeId: "2"),
+                });
 
             Mock<CosmosClientContext> mockContext = this.CreateMockContext(
                 sessionContainer,
                 responseContent: responseJson,
-                statusCode: HttpStatusCode.OK);
+                statusCode: (HttpStatusCode)StatusCodes.MultiStatus);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(4), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+
+            Dictionary<string, string> tokensByRange = ParseSessionTokensByRange(
+                sessionContainer.GetSessionToken(DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName)));
+
+            CollectionAssert.AreEquivalent(
+                new[] { "0", "1" },
+                tokensByRange.Keys.ToArray(),
+                "Only the operations whose status permits capture should reach the session container.");
+
+            Assert.AreEqual(
+                "1#11#4=9",
+                tokensByRange["0"],
+                "Partition 0 must keep the 200's LSN: the skipped 503 on the same partition must not advance it.");
+
+            Assert.AreEqual(
+                "1#12#4=9",
+                tokensByRange["1"],
+                "Partition 1 must hold the 409's LSN.");
+        }
+
+        [TestMethod]
+        [Description("A 207 pairing a 200 with a 304, the shape a conditional read transaction returns, captures both tokens")]
+        public async Task ExecuteTransactionAsync_CapturesBothTokens_WhenMultiStatusPairsOkWithNotModified()
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            string responseJson = BuildDtcResponseJson(
+                new[]
+                {
+                    (statusCode: 200, subStatusCode: (int?)null, sessionToken: "1#11#4=9", partitionKeyRangeId: "0"),
+                    (statusCode: 304, subStatusCode: (int?)null, sessionToken: "1#12#4=9", partitionKeyRangeId: "1"),
+                });
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: responseJson,
+                statusCode: (HttpStatusCode)StatusCodes.MultiStatus);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(2), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+
+            Dictionary<string, string> tokensByRange = ParseSessionTokensByRange(
+                sessionContainer.GetSessionToken(DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName)));
+
+            CollectionAssert.AreEquivalent(
+                new[] { "0", "1" },
+                tokensByRange.Keys.ToArray(),
+                "A 304 read observed real replica progress, so its token must be captured just as the gateway captures it.");
+        }
+
+        [TestMethod]
+        [Description("Capture is not gated on consistency: tokens are merged on a non-session account, matching point-operation behavior")]
+        public async Task ExecuteTransactionAsync_MergesSessionTokens_OnNonSessionAccount()
+        {
+            const string lsnOnly = "1#14#4=9";
+            const string expectedToken = "0:1#14#4=9";
+
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: BuildDtcResponseJson(
+                    new[] { (statusCode: 200, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: "0") }),
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Eventual);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(1), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+
+            Assert.AreEqual(
+                expectedToken,
+                sessionContainer.GetSessionToken(DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName)),
+                "Point operations capture regardless of consistency level, so the DTx path must too.");
+        }
+
+        [TestMethod]
+        [Description("A transport-level failure whose results are padded placeholders merges nothing and throws nothing")]
+        public async Task ExecuteTransactionAsync_MergesNothing_WhenResultsArePaddedPlaceholders()
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: null,
+                statusCode: HttpStatusCode.ServiceUnavailable);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(2), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            DistributedTransactionResponse response = await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+
+            Assert.IsNotNull(response, "A transport failure must still produce a response rather than throwing.");
+            Assert.AreEqual(
+                string.Empty,
+                sessionContainer.GetSessionToken(DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName)),
+                "Padded placeholder results carry no session token, so nothing should be captured.");
+        }
+
+        [TestMethod]
+        [Description("When session token is LSN-only, the malformed token is surfaced even when partitionKeyRangeId is present")]
+        public async Task ExecuteTransactionAsync_ThrowsOnLsnOnlySessionToken_WhenPartitionKeyRangeIdIsPresent()
+        {
+            const string lsnOnly = "1#9#4=8#5=7";
+            const string pkRangeId = "0";
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            string responseJson = BuildDtcResponseJson(
+                new[] { (statusCode: 201, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: pkRangeId) },
+                prefixRangeLessTokens: false);
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: responseJson,
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
 
             List<DistributedTransactionOperation> operations = new List<DistributedTransactionOperation>
             {
@@ -282,16 +520,17 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 operations, mockContext.Object, OperationType.CommitDistributedTransaction);
 
-            await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
 
-            string storedToken = sessionContainer.GetSessionToken(DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName));
-            Assert.AreEqual(expectedToken, storedToken,
-                "Session token should be assembled as {pkRangeId}:{lsn} when partitionKeyRangeId is present.");
+            StringAssert.Contains(exception.Message, lsnOnly);
+            Assert.IsTrue(string.IsNullOrEmpty(sessionContainer.GetSessionToken(
+                DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName))));
         }
 
         [TestMethod]
-        [Description("When partitionKeyRangeId is absent, merge is silently skipped")]
-        public async Task ExecuteTransactionAsync_SkipsMerge_WhenLsnOnlyAndPartitionKeyRangeIdIsAbsent()
+        [Description("When partitionKeyRangeId is absent the token cannot be assembled, so it is surfaced rather than merged")]
+        public async Task ExecuteTransactionAsync_ThrowsAndSkipsMerge_WhenLsnOnlyAndPartitionKeyRangeIdIsAbsent()
         {
             const string lsnOnly = "1#9#4=8#5=7";
 
@@ -320,7 +559,10 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 operations, mockContext.Object, OperationType.CommitDistributedTransaction);
 
-            await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
+
+            StringAssert.Contains(exception.Message, lsnOnly);
 
             string storedToken = sessionContainer.GetSessionToken(DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName));
             Assert.IsTrue(string.IsNullOrEmpty(storedToken),
@@ -332,9 +574,8 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         [DataRow("", DisplayName = "Empty string partitionKeyRangeId")]
         [DataRow(" ", DisplayName = "Whitespace-only partitionKeyRangeId")]
         [DataRow("   ", DisplayName = "Multiple whitespace partitionKeyRangeId")]
-        [Description("When partitionKeyRangeId is present but empty or whitespace, merge is silently skipped. " +
-                     "The server has no validation on this field; throwing would risk failing a committed transaction.")]
-        public async Task ExecuteTransactionAsync_SkipsMerge_WhenPartitionKeyRangeIdIsEmptyOrWhitespace(string pkRangeId)
+        [Description("An empty or whitespace partitionKeyRangeId leaves the token unassembled, so it is surfaced rather than merged.")]
+        public async Task ExecuteTransactionAsync_ThrowsAndSkipsMerge_WhenPartitionKeyRangeIdIsEmptyOrWhitespace(string pkRangeId)
         {
             const string lsnOnly = "1#9#4=8#5=7";
 
@@ -362,7 +603,10 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 operations, mockContext.Object, OperationType.CommitDistributedTransaction);
 
-            await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
+
+            StringAssert.Contains(exception.Message, lsnOnly);
 
             string storedToken = sessionContainer.GetSessionToken(DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName));
             Assert.IsTrue(string.IsNullOrEmpty(storedToken),
@@ -372,9 +616,8 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
         // ─── Retry / Spec-Compliance Tests ─────────────────────────────────────
 
         [TestMethod]
-        [Description("m8: In a multi-operation response, an op whose pkRangeId is absent is skipped while " +
-                     "subsequent ops with pkRangeId still have their session tokens merged correctly.")]
-        public async Task ExecuteTransactionAsync_MultiOp_SkipsOpWithMissingPkRangeId_MergesRemainingOps()
+        [Description("m8: In a multi-operation response, no token is recorded when any capture-eligible token is malformed.")]
+        public async Task ExecuteTransactionAsync_MultiOp_DoesNotRecordAnyToken_WhenLaterOpHasMissingPkRangeId()
         {
             const string lsnOnly = "1#9#4=8#5=7";
             const string pkRangeId = "0";
@@ -408,12 +651,10 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(containerProperties2);
 
-            // op 0: missing pkRangeId — should be skipped (SessionToken nulled in FromJson)
-            // op 1: has pkRangeId — should be merged
             string responseJson = BuildDtcResponseJson(new[]
             {
-                (statusCode: 201, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: (string)null),
                 (statusCode: 201, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: pkRangeId),
+                (statusCode: 201, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: (string)null),
             });
 
             ResponseMessage responseMessage = new ResponseMessage(HttpStatusCode.OK)
@@ -448,90 +689,320 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 operations, mockContext.Object, OperationType.CommitDistributedTransaction);
 
-            await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
 
-            // op 0 (missing pkRangeId) must NOT have been merged.
             mockSessionContainer.Verify(
                 s => s.SetSessionToken(
                     collectionRid1,
                     DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName),
-                    It.IsAny<INameValueCollection>()),
+                    It.Is<INameValueCollection>(h => h[HttpConstants.HttpHeaders.SessionToken] == assembledToken)),
                 Times.Never,
-                "SetSessionToken must not be called for an operation whose pkRangeId is absent.");
+                "No token may be recorded when another capture-eligible token is malformed.");
 
-            // op 1 (has pkRangeId) must have been merged with the assembled token.
             mockSessionContainer.Verify(
                 s => s.SetSessionToken(
                     collectionRid2,
                     DistributedTransactionConstants.GetCollectionFullName(DatabaseName, container2),
-                    It.Is<INameValueCollection>(h => h[HttpConstants.HttpHeaders.SessionToken] == assembledToken)),
-                Times.Once,
-                "SetSessionToken must be called for the operation that has pkRangeId, with the assembled token.");
+                    It.IsAny<INameValueCollection>()),
+                Times.Never,
+                "SetSessionToken must not be called for an operation whose pkRangeId is absent.");
         }
 
         [TestMethod]
-        [Description("m9: When an operation result has no partitionKeyRangeId, FromJson emits a TraceWarning " +
-                     "so the skip is observable in diagnostic traces.")]
-        public async Task ExecuteTransactionAsync_EmitsTraceWarning_WhenPartitionKeyRangeIdIsAbsent()
+        [Description("A malformed token on a retriable response surfaces before the transaction can retry.")]
+        public async Task ExecuteTransactionAsync_ThrowsOnMalformedToken_BeforeRetry()
         {
-            const string lsnOnly = "1#9#4=8#5=7";
-
             SessionContainer sessionContainer = new SessionContainer("testhost");
-
-            string responseJson = BuildDtcResponseJson(
-                new[] { (statusCode: 201, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: (string)null) });
 
             Mock<CosmosClientContext> mockContext = this.CreateMockContext(
                 sessionContainer,
-                responseContent: responseJson,
-                statusCode: HttpStatusCode.OK);
+                responseContent: null,
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
+
+            int attempts = 0;
+            this.SetupProcessResourceOperation(
+                mockContext,
+                () =>
+                {
+                    attempts++;
+
+                    if (attempts == 1)
+                    {
+                        string retriableJson = @"{""isRetriable"":true,""operationResponses"":[{""index"":0,""statusCode"":200,""sessionToken"":""malformed""}]}";
+                        return Task.FromResult(new ResponseMessage((HttpStatusCode)StatusCodes.TransactionAborted)
+                        {
+                            Content = new MemoryStream(Encoding.UTF8.GetBytes(retriableJson))
+                        });
+                    }
+
+                    string successJson = BuildDtcResponseJson(
+                        new[] { (statusCode: 200, subStatusCode: (int?)null, sessionToken: "1#3#4=2", partitionKeyRangeId: "0") });
+
+                    return Task.FromResult(new ResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new MemoryStream(Encoding.UTF8.GetBytes(successJson))
+                    });
+                });
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(1), mockContext.Object, OperationType.CommitDistributedTransaction, TimeSpan.Zero);
+
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
+
+            Assert.AreEqual(1, attempts, "A malformed token must surface before the next attempt.");
+            StringAssert.Contains(exception.Message, "malformed");
+        }
+
+        [TestMethod]
+        [Description("A malformed token on a successful response surfaces even when the response is marked retriable.")]
+        public async Task ExecuteTransactionAsync_ThrowsOnMalformedToken_WhenSuccessEnvelopeAlsoReportsRetriable()
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: null,
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
+
+            int attempts = 0;
+            this.SetupProcessResourceOperation(
+                mockContext,
+                () =>
+                {
+                    attempts++;
+
+                    string json = @"{""isRetriable"":true,""operationResponses"":[{""index"":0,""statusCode"":200,""sessionToken"":""malformed""}]}";
+                    return Task.FromResult(new ResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new MemoryStream(Encoding.UTF8.GetBytes(json))
+                    });
+                });
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(1), mockContext.Object, OperationType.CommitDistributedTransaction, TimeSpan.Zero);
+
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None),
+                "A malformed token must surface regardless of the response's retry flag.");
+
+            Assert.AreEqual(1, attempts, "A success envelope is terminal, so it must not be retried.");
+            StringAssert.Contains(exception.Message, "malformed",
+                "The message must include the offending value so it can be diagnosed.");
+
+            Assert.IsTrue(
+                string.IsNullOrEmpty(sessionContainer.GetSessionToken(
+                    DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName))),
+                "A malformed token must never reach the session container.");
+        }
+
+        [TestMethod]
+        [Description("A malformed token on a NotModified operation surfaces. NotModified is captured on the point " +
+                     "operation path, so dropping it here would be the same silent degradation on a read transaction.")]
+        public async Task ExecuteTransactionAsync_ThrowsOnMalformedToken_WhenOperationIsNotModified()
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: BuildDtcResponseJson(
+                    new[] { (statusCode: 304, subStatusCode: (int?)null, sessionToken: "malformed", partitionKeyRangeId: (string)null) },
+                    prefixRangeLessTokens: false),
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(1), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None),
+                "A NotModified operation still observed replica progress, so its token must not be dropped silently.");
+
+            StringAssert.Contains(exception.Message, "malformed",
+                "The message must include the offending value so it can be diagnosed.");
+        }
+
+        [DataTestMethod]
+        [Description("A malformed session token on a committed operation surfaces to the caller " +
+                     "instead of silently degrading the collection to eventual consistency.")]
+        [DataRow("1#9#4=8#5=7", null, "1#9#4=8#5=7", "missing a usable partitionKeyRangeId prefix", DisplayName = "bare LSN with no partitionKeyRangeId to prefix it")]
+        [DataRow("5", null, "5", "missing a usable partitionKeyRangeId prefix", DisplayName = "bare number with no partitionKeyRangeId to prefix it")]
+        [DataRow("garbage", "0", "garbage", "could not be parsed", DisplayName = "unparsable token alongside a valid partitionKeyRangeId")]
+        [DataRow("0:garbage", null, "0:garbage", "could not be parsed", DisplayName = "valid partitionKeyRangeId with an unparsable LSN segment")]
+        [DataRow("0:1#5,1:1#7", null, "0:1#5,1:1#7", "could not be parsed", DisplayName = "compound multi-partition token in a partition-local slot")]
+        [DataRow(" :1#5", null, " :1#5", "missing a usable partitionKeyRangeId prefix", DisplayName = "whitespace-only embedded partitionKeyRangeId")]
+        [DataRow("0,1:1#5", null, "0,1:1#5", "must not contain ','", DisplayName = "comma-containing embedded partitionKeyRangeId")]
+        public async Task ExecuteTransactionAsync_ThrowsOnMalformedToken_WhenCommitted(
+            string sessionToken,
+            string partitionKeyRangeId,
+            string expectedTokenInMessage,
+            string expectedReason)
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: BuildDtcResponseJson(
+                    new[] { (statusCode: 201, subStatusCode: (int?)null, sessionToken, partitionKeyRangeId) },
+                    prefixRangeLessTokens: false),
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(1), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None),
+                "A malformed token on a committed operation must surface.");
+
+            StringAssert.Contains(exception.Message, "index 0",
+                "The message must identify which operation carried the malformed token.");
+            StringAssert.Contains(exception.Message, expectedTokenInMessage,
+                "The message must include the offending value so it can be diagnosed.");
+            StringAssert.Contains(exception.Message, expectedReason,
+                "The message must state why the token could not be recorded, not a fixed reason.");
+            StringAssert.Contains(exception.Message, DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName),
+                "The message must name the collection whose progress was lost.");
+            Assert.IsTrue(
+                string.IsNullOrEmpty(sessionContainer.GetSessionToken(
+                    DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName))),
+                "A malformed token must never reach the session container.");
+        }
+
+        [TestMethod]
+        [Description("When several operations carry malformed tokens, one exception reports every malformed value and no token is recorded.")]
+        public async Task ExecuteTransactionAsync_ThrowsWithAllMalformedTokens_WhenSeveralAreMalformed()
+        {
+            const string container0 = "Container0";
+            const string container1 = "Container1";
+            const string container2 = "Container2";
+
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: BuildDtcResponseJson(new[]
+                {
+                    (statusCode: 200, subStatusCode: (int?)null, sessionToken: "1#3#4=2", partitionKeyRangeId: "0"),
+                    (statusCode: 200, subStatusCode: (int?)null, sessionToken: "malformedfirst", partitionKeyRangeId: (string)null),
+                    (statusCode: 200, subStatusCode: (int?)null, sessionToken: "malformedsecond", partitionKeyRangeId: (string)null)
+                }),
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
 
             List<DistributedTransactionOperation> operations = new List<DistributedTransactionOperation>
             {
                 new DistributedTransactionOperation(
                     OperationType.Create, operationIndex: 0,
-                    DatabaseName, ContainerName, new PartitionKey("pk1"), id: "doc1")
+                    DatabaseName, container0, new PartitionKey("pk0"), id: "doc0"),
+                new DistributedTransactionOperation(
+                    OperationType.Create, operationIndex: 1,
+                    DatabaseName, container1, new PartitionKey("pk1"), id: "doc1"),
+                new DistributedTransactionOperation(
+                    OperationType.Create, operationIndex: 2,
+                    DatabaseName, container2, new PartitionKey("pk2"), id: "doc2"),
             };
 
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
                 operations, mockContext.Object, OperationType.CommitDistributedTransaction);
 
-            List<string> capturedWarnings = new List<string>();
-            System.Diagnostics.TraceListener listener = new DelegatingTraceListener(
-                (eventType, message) =>
-                {
-                    if (eventType == System.Diagnostics.TraceEventType.Warning)
-                    {
-                        capturedWarnings.Add(message);
-                    }
-                });
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
 
-            System.Diagnostics.SourceLevels previousLevel = DefaultTrace.TraceSource.Switch.Level;
-            DefaultTrace.TraceSource.Switch.Level = System.Diagnostics.SourceLevels.All;
-            DefaultTrace.TraceSource.Listeners.Add(listener);
-            try
-            {
-                await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
-            }
-            finally
-            {
-                DefaultTrace.TraceSource.Listeners.Remove(listener);
-                DefaultTrace.TraceSource.Switch.Level = previousLevel;
-            }
+            StringAssert.Contains(exception.Message, "index 1",
+                "The failure must name the first malformed operation.");
+            StringAssert.Contains(exception.Message, "malformedfirst");
+            StringAssert.Contains(exception.Message, "index 2",
+                "The failure must name the second malformed operation.");
+            StringAssert.Contains(exception.Message, "malformedsecond");
+            Assert.IsTrue(
+                exception.Message.IndexOf("malformedfirst", StringComparison.Ordinal)
+                    < exception.Message.IndexOf("malformedsecond", StringComparison.Ordinal),
+                "Malformed tokens must be reported in response order.");
 
             Assert.IsTrue(
-                capturedWarnings.Any(m => m.Contains("partitionKeyRangeId")),
-                "A TraceWarning mentioning 'partitionKeyRangeId' should be emitted when pkRangeId is absent.");
+                string.IsNullOrEmpty(sessionContainer.GetSessionToken(
+                    DistributedTransactionConstants.GetCollectionFullName(DatabaseName, container0))),
+                "No valid token may be recorded when another capture-eligible token is malformed.");
+
+            Assert.IsTrue(
+                string.IsNullOrEmpty(sessionContainer.GetSessionToken(
+                    DistributedTransactionConstants.GetCollectionFullName(DatabaseName, container1))),
+                "The collection carrying the first malformed token must not be recorded.");
+
+            Assert.IsTrue(
+                string.IsNullOrEmpty(sessionContainer.GetSessionToken(
+                    DistributedTransactionConstants.GetCollectionFullName(DatabaseName, container2))),
+                "The collection carrying the second malformed token must not be recorded.");
         }
 
+        [DataTestMethod]
+        [Description("A token that cannot be recorded costs the caller the same guarantee at every consistency level, and the " +
+                     "point-operation path never grades a token against consistency either, so the failure surfaces regardless.")]
+        [DataRow(Cosmos.ConsistencyLevel.Strong, DisplayName = "Strong")]
+        [DataRow(Cosmos.ConsistencyLevel.BoundedStaleness, DisplayName = "BoundedStaleness")]
+        [DataRow(Cosmos.ConsistencyLevel.ConsistentPrefix, DisplayName = "ConsistentPrefix")]
+        [DataRow(Cosmos.ConsistencyLevel.Eventual, DisplayName = "Eventual")]
+        [DataRow(Cosmos.ConsistencyLevel.Session, DisplayName = "Session")]
+        public async Task ExecuteTransactionAsync_ThrowsOnMalformedToken_RegardlessOfConsistency(
+            Cosmos.ConsistencyLevel accountConsistencyLevel)
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: BuildDtcResponseJson(
+                    new[] { (statusCode: 200, subStatusCode: (int?)null, sessionToken: "malformed", partitionKeyRangeId: (string)null) }),
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: accountConsistencyLevel);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(1), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None),
+                "A committed transaction that could not record its token must surface that at every consistency level.");
+
+            Assert.IsTrue(
+                string.IsNullOrEmpty(sessionContainer.GetSessionToken(
+                    DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName))),
+                "A malformed token must never reach the session container.");
+        }
+
+        [DataTestMethod]
+        [Description("A malformed token on a capturable error status surfaces.")]
+        [DataRow(409, HttpStatusCode.Conflict, DisplayName = "409 Conflict")]
+        [DataRow(412, HttpStatusCode.PreconditionFailed, DisplayName = "412 PreconditionFailed")]
+        [DataRow(404, HttpStatusCode.NotFound, DisplayName = "404 NotFound")]
+        public async Task ExecuteTransactionAsync_ThrowsOnMalformedToken_WhenOperationFailed(
+            int operationStatusCode,
+            HttpStatusCode envelopeStatusCode)
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: BuildDtcResponseJson(
+                    new[] { (operationStatusCode, subStatusCode: (int?)null, sessionToken: "malformed", partitionKeyRangeId: (string)null) }),
+                statusCode: envelopeStatusCode,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(1), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
+
+            StringAssert.Contains(exception.Message, "malformed");
+        }
 
         [TestMethod]
-        [Description("When SetSessionToken throws, the exception is swallowed and ExecuteTransactionAsync still returns the response rather than rethrowing")]
-        public async Task ExecuteTransactionAsync_SwallowsSetSessionTokenException()
+        [Description("A SetSessionToken failure surfaces to the caller.")]
+        public async Task ExecuteTransactionAsync_SurfacesSetSessionTokenException()
         {
-            const string lsnOnly = "1#9#4=8#5=7";
-            const string pkRangeId = "0";
-
             Mock<ISessionContainer> mockSessionContainer = new Mock<ISessionContainer>();
             mockSessionContainer
                 .Setup(s => s.SetSessionToken(
@@ -540,62 +1011,23 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     It.IsAny<INameValueCollection>()))
                 .Throws(new InvalidOperationException("simulated SetSessionToken failure"));
 
-            MockDocumentClient documentClient = new MockDocumentClient
-            {
-                sessionContainer = mockSessionContainer.Object
-            };
-
-            ContainerProperties containerProperties = ContainerProperties.CreateWithResourceId(CollectionResourceId);
-            containerProperties.Id = "TestContainerId";
-            containerProperties.PartitionKeyPath = "/pk";
-
-            Mock<CosmosClientContext> mockContext = new Mock<CosmosClientContext>();
-            mockContext.Setup(c => c.DocumentClient).Returns(documentClient);
-            mockContext.Setup(c => c.SerializerCore).Returns(MockCosmosUtil.Serializer);
-            mockContext.Setup(c => c.GetCachedContainerPropertiesAsync(
-                    It.IsAny<string>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
-                .ReturnsAsync(containerProperties);
-
-            string responseJson = BuildDtcResponseJson(
-                new[] { (statusCode: 201, subStatusCode: (int?)null, sessionToken: lsnOnly, partitionKeyRangeId: pkRangeId) });
-
-            ResponseMessage responseMessage = new ResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new MemoryStream(Encoding.UTF8.GetBytes(responseJson))
-            };
-
-            mockContext.Setup(c => c.ProcessResourceOperationStreamAsync(
-                    It.IsAny<string>(),
-                    ResourceType.DistributedTransactionBatch,
-                    OperationType.CommitDistributedTransaction,
-                    It.IsAny<RequestOptions>(),
-                    It.IsAny<ContainerInternal>(),
-                    It.IsAny<Cosmos.PartitionKey?>(),
-                    It.IsAny<string>(),
-                    It.IsAny<Stream>(),
-                    It.IsAny<Action<RequestMessage>>(),
-                    It.IsAny<ITrace>(),
-                    It.IsAny<CancellationToken>()))
-                .ReturnsAsync(responseMessage);
-
-            List<DistributedTransactionOperation> operations = new List<DistributedTransactionOperation>
-            {
-                new DistributedTransactionOperation(
-                    OperationType.Create,
-                    operationIndex: 0,
-                    DatabaseName,
-                    ContainerName,
-                    new PartitionKey("pk1"),
-                    id: "doc1")
-            };
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                mockSessionContainer.Object,
+                responseContent: BuildDtcResponseJson(
+                    new[] { (statusCode: 201, subStatusCode: (int?)null, sessionToken: "1#9#4=8#5=7", partitionKeyRangeId: "0") }),
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
 
             DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
-                operations, mockContext.Object, OperationType.CommitDistributedTransaction);
+                this.CreateOperations(1), mockContext.Object, OperationType.CommitDistributedTransaction);
 
-            // Must not throw even though SetSessionToken throws internally.
-            DistributedTransactionResponse response = await committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None);
-            Assert.IsNotNull(response, "ExecuteTransactionAsync should return a response even when SetSessionToken throws.");
-            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
+
+            StringAssert.Contains(exception.Message, "index 0");
+            Assert.IsNotNull(exception.InnerException,
+                "The originating failure must be preserved so the cause is diagnosable.");
+            StringAssert.Contains(exception.InnerException.Message, "simulated SetSessionToken failure");
         }
 
         [TestMethod]
@@ -2455,6 +2887,79 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 $"token2 must appear in request body. Body: {bodyJson}");
         }
 
+        [DataTestMethod]
+        [DataRow("not-a-token", "could not be parsed", DisplayName = "unparseable token")]
+        [DataRow("1:500", "current protocol version", DisplayName = "legacy simple payload rejected by the current-version parser")]
+        [Description("Verifies that one malformed token prevents valid tokens before and after it from being recorded.")]
+        public async Task ExecuteTransactionAsync_DoesNotRecordAnyToken_WhenOneTokenIsMalformed(
+            string malformedSessionToken,
+            string expectedFailureReason)
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: BuildDtcResponseJson(
+                    new[]
+                    {
+                        (statusCode: 201, sessionToken: "0:1#5"),
+                        (statusCode: 201, sessionToken: malformedSessionToken),
+                        (statusCode: 201, sessionToken: "2:1#9"),
+                    }),
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(3), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
+
+            StringAssert.Contains(exception.Message, "index 1",
+                "The first malformed token must be the one reported.");
+            StringAssert.Contains(exception.Message, malformedSessionToken,
+                "The incompatible token must be included in the aggregate failure.");
+            StringAssert.Contains(exception.Message, expectedFailureReason,
+                "The aggregate failure must identify the validation stage that rejected the token.");
+
+            string recorded = sessionContainer.GetSessionToken(
+                DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName));
+
+            Assert.IsTrue(
+                string.IsNullOrEmpty(recorded),
+                "No token may be recorded when another capture-eligible token is malformed.");
+        }
+
+        [TestMethod]
+        [Description("A malformed token on a capturable failed operation surfaces immediately.")]
+        public async Task ExecuteTransactionAsync_ThrowsOnMalformedToken_WhenAnotherOperationFailed()
+        {
+            SessionContainer sessionContainer = new SessionContainer("testhost");
+
+            Mock<CosmosClientContext> mockContext = this.CreateMockContext(
+                sessionContainer,
+                responseContent: BuildDtcResponseJson(
+                    new[]
+                    {
+                        (statusCode: 409, sessionToken: "bad-on-conflict"),
+                        (statusCode: 201, sessionToken: "bad-on-success"),
+                    }),
+                statusCode: HttpStatusCode.OK,
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
+
+            DistributedTransactionCommitter committer = new DistributedTransactionCommitter(
+                this.CreateOperations(2), mockContext.Object, OperationType.CommitDistributedTransaction);
+
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => committer.ExecuteTransactionAsync(NoOpTrace.Singleton, CancellationToken.None));
+
+            StringAssert.Contains(exception.Message, "bad-on-conflict");
+            Assert.IsTrue(
+                string.IsNullOrEmpty(sessionContainer.GetSessionToken(
+                    DistributedTransactionConstants.GetCollectionFullName(DatabaseName, ContainerName))),
+                "A malformed token must never reach the session container.");
+        }
+
         // ─── Diagnostics ──────────────────────────────────────────────────────────
 
         [TestMethod]
@@ -2622,8 +3127,10 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 operations.Select(o => (o.statusCode, o.subStatusCode, o.sessionToken, partitionKeyRangeId: (string)null)).ToArray());
         }
 
+        // Prefix valid test tokens as the server does.
         private static string BuildDtcResponseJson(
-            (int statusCode, int? subStatusCode, string sessionToken, string partitionKeyRangeId)[] operations)
+            (int statusCode, int? subStatusCode, string sessionToken, string partitionKeyRangeId)[] operations,
+            bool prefixRangeLessTokens = true)
         {
             StringBuilder sb = new StringBuilder();
             sb.Append(@"{""operationResponses"":[");
@@ -2640,9 +3147,19 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                     sb.Append($@",""substatuscode"":{operations[i].subStatusCode.Value}");
                 }
 
-                if (operations[i].sessionToken != null)
+                string sessionToken = operations[i].sessionToken;
+                if (prefixRangeLessTokens
+                    && !string.IsNullOrEmpty(sessionToken)
+                    && !sessionToken.Contains(":")
+                    && !string.IsNullOrWhiteSpace(operations[i].partitionKeyRangeId)
+                    && SessionTokenHelper.TryParse(sessionToken, out string _, out ISessionToken _))
                 {
-                    sb.Append($@",""{DistributedTransactionSerializer.SessionToken}"":""{operations[i].sessionToken}""");
+                    sessionToken = operations[i].partitionKeyRangeId + ":" + sessionToken;
+                }
+
+                if (sessionToken != null)
+                {
+                    sb.Append($@",""{DistributedTransactionSerializer.SessionToken}"":""{sessionToken}""");
                 }
 
                 if (operations[i].partitionKeyRangeId != null)
@@ -2662,11 +3179,27 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             string responseContent,
             HttpStatusCode statusCode)
         {
-            MockDocumentClient documentClient = new MockDocumentClient
-            {
-                sessionContainer = sessionContainer
-            };
+            return this.CreateMockContext(sessionContainer, responseContent, statusCode, accountConsistencyLevel: null);
+        }
 
+        private Mock<CosmosClientContext> CreateMockContext(
+            ISessionContainer sessionContainer,
+            string responseContent,
+            HttpStatusCode statusCode,
+            Cosmos.ConsistencyLevel? accountConsistencyLevel)
+        {
+            MockDocumentClient documentClient = accountConsistencyLevel.HasValue
+                ? new MockDocumentClient(accountConsistencyLevel.Value) { sessionContainer = sessionContainer }
+                : new MockDocumentClient { sessionContainer = sessionContainer };
+
+            return this.CreateMockContext(documentClient, responseContent, statusCode);
+        }
+
+        private Mock<CosmosClientContext> CreateMockContext(
+            MockDocumentClient documentClient,
+            string responseContent,
+            HttpStatusCode statusCode)
+        {
             ContainerProperties containerProperties = ContainerProperties.CreateWithResourceId(CollectionResourceId);
             containerProperties.Id = "TestContainerId";
             containerProperties.PartitionKeyPath = "/pk";
@@ -2701,6 +3234,51 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
                 .ReturnsAsync(responseMessage);
 
             return mockContext;
+        }
+
+        /// <summary>
+        /// Builds <paramref name="count"/> create operations against the single collection the
+        /// <c>CreateMockContext</c> helpers stub, each on its own partition key.
+        /// </summary>
+        private List<DistributedTransactionOperation> CreateOperations(int count)
+        {
+            List<DistributedTransactionOperation> operations = new List<DistributedTransactionOperation>(count);
+            for (int i = 0; i < count; i++)
+            {
+                operations.Add(new DistributedTransactionOperation(
+                    OperationType.Create,
+                    operationIndex: i,
+                    DatabaseName,
+                    ContainerName,
+                    new PartitionKey($"pk{i}"),
+                    id: $"doc{i}"));
+            }
+
+            return operations;
+        }
+
+        /// <summary>
+        /// Extracts the partition key range ids from a compound collection session token
+        /// (<c>"0:1#5,1:1#7"</c>), identifying which operations reached the session container.
+        /// </summary>
+        private static Dictionary<string, string> ParseSessionTokensByRange(string compoundSessionToken)
+        {
+            Dictionary<string, string> tokensByRange = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (string.IsNullOrEmpty(compoundSessionToken))
+            {
+                return tokensByRange;
+            }
+
+            foreach (string segment in compoundSessionToken.Split(','))
+            {
+                int separatorIndex = segment.IndexOf(':');
+                if (separatorIndex > 0)
+                {
+                    tokensByRange[segment.Substring(0, separatorIndex)] = segment.Substring(separatorIndex + 1);
+                }
+            }
+
+            return tokensByRange;
         }
 
         // ─── Retry test helpers ────────────────────────────────────────────────
@@ -2879,36 +3457,6 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             ResponseMessage message = new ResponseMessage(statusCode);
             message.Headers.SubStatusCodeLiteral = subStatusCode.ToString();
             return message;
-        }
-
-        /// <summary>
-        /// A <see cref="System.Diagnostics.TraceListener"/> that forwards each event to a delegate,
-        /// used in tests to assert that specific trace messages are emitted.
-        /// </summary>
-        private sealed class DelegatingTraceListener : System.Diagnostics.TraceListener
-        {
-            private readonly Action<System.Diagnostics.TraceEventType, string> onEvent;
-
-            public DelegatingTraceListener(Action<System.Diagnostics.TraceEventType, string> onEvent)
-                => this.onEvent = onEvent;
-
-            public override void Write(string message) { }
-
-            public override void WriteLine(string message) { }
-
-            public override void TraceEvent(
-                System.Diagnostics.TraceEventCache eventCache,
-                string source,
-                System.Diagnostics.TraceEventType eventType,
-                int id,
-                string format,
-                params object[] args)
-            {
-                string message = args != null && args.Length > 0
-                    ? string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args)
-                    : format;
-                this.onEvent(eventType, message);
-            }
         }
     }
 }
