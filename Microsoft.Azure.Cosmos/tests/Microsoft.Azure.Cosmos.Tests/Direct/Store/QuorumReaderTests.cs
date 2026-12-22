@@ -2295,6 +2295,54 @@ namespace Microsoft.Azure.Documents
         }
 
         [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadBarrier_CallerCancellationDoesNotWaitForAnyReplica(bool useOldBarrier)
+        {
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            request.RequestContext.TimeoutHelper = new TimeoutHelper(TimeSpan.FromMinutes(1), cancellation.Token);
+            TaskCompletionSource<StoreResponse>[] pending = Enumerable.Range(0, 3)
+                .Select(_ => new TaskCompletionSource<StoreResponse>()).ToArray();
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) => pending[GetBarrierReplicaIndex(uri)].Task);
+            Task barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            try
+            {
+                cancellation.Cancel();
+                await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => barrier.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.IsTrue(pending.All(replica => !replica.Task.IsCompleted));
+            }
+            finally
+            {
+                foreach (TaskCompletionSource<StoreResponse> replica in pending)
+                {
+                    replica.TrySetResult(CreateBarrierQuorumResponse());
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task ReadBarrier_GoneDoesNotBorrowSubstatusFromEarlierReplica()
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            request.RequestContext.PerformLocalRefreshOnGoneException = false;
+            Exception lastFailure = new InvalidOperationException("Last transport failure");
+            TaskCompletionSource<StoreResponse> last = new TaskCompletionSource<StoreResponse>();
+            StoreReader storeReader = null;
+            CreateOrderedBarrierReader((uri, _) => GetBarrierReplicaIndex(uri) == 2
+                ? last.Task
+                : Task.FromException<StoreResponse>(new GoneException("Earlier failure", SubStatusCodes.TimeoutGenerated410)),
+                value => storeReader = value);
+            Task read = storeReader.ReadMultipleReplicaAsync(request, false, 2, true, false, ReadMode.Strong,
+                forceReadAll: true, isReadBarrierSatisfied: HasBarrierQuorumForTesting);
+
+            last.SetException(lastFailure);
+            GoneException failure = await Assert.ThrowsExceptionAsync<GoneException>(() => read);
+            Assert.AreSame(lastFailure, failure.InnerException);
+            Assert.AreEqual(SubStatusCodes.Unknown, failure.GetSubStatus());
+        }
+
+        [DataTestMethod]
         [DataRow(false, false, false)]
         [DataRow(false, true, false)]
         [DataRow(true, false, false)]

@@ -807,7 +807,7 @@ namespace Microsoft.Azure.Documents
             long maxGlobalCommittedLsn = 0;
             bool hasConvergedOnLSN = false;
             int readBarrierRetryCount = 0;
-            while (readBarrierRetryCount < defaultBarrierRequestDelays.Length && remainingDelay >= TimeSpan.Zero) // Retry loop
+            while(readBarrierRetryCount < defaultBarrierRequestDelays.Length && remainingDelay >= TimeSpan.Zero) // Retry loop
             {
                 barrierRequest.RequestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
                 ValueStopwatch barrierRequestStopWatch = ValueStopwatch.StartNew();
@@ -889,7 +889,7 @@ namespace Microsoft.Azure.Documents
                 }
                 else if (shouldDelay)
                 {
-                    TimeSpan delay = maxDelay < remainingDelay ? maxDelay : remainingDelay;
+                    TimeSpan delay =maxDelay < remainingDelay ? maxDelay : remainingDelay;
                     await Task.Delay(delay);
                     remainingDelay -= delay;
                 }

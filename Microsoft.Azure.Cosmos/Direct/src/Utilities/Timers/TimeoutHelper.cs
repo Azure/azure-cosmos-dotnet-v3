@@ -35,6 +35,8 @@ namespace Microsoft.Azure.Documents
             return this.timeOut.Subtract(elapsed);
         }
 
+        internal CancellationToken CancellationToken => this.cancellationToken;
+
         public void ThrowTimeoutIfElapsed(SubStatusCodes subStatusCode = SubStatusCodes.Unknown)
         {
             if(this.IsElapsed())

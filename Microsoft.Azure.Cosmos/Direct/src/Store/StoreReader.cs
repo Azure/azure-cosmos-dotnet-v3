@@ -6,6 +6,7 @@ namespace Microsoft.Azure.Documents
     using System;
     using System.Collections.Generic;
     using System.Globalization;
+    using System.Linq;
     using System.Net;
     using System.Runtime.CompilerServices;
     using System.Runtime.ExceptionServices;
@@ -280,7 +281,7 @@ namespace Microsoft.Azure.Documents
                     }
 
                     //All task exceptions are visited below.
-                    if (exception is DocumentClientException dce &&
+                    if (exception is DocumentClientException dce && 
                         (dce.StatusCode == HttpStatusCode.NotFound
                             || dce.StatusCode == HttpStatusCode.Conflict
                             || (int)dce.StatusCode == (int)StatusCodes.TooManyRequests))
@@ -320,7 +321,7 @@ namespace Microsoft.Azure.Documents
 
                     using (ReferenceCountedDisposable<StoreResult> disposableStoreResult = StoreResult.CreateStoreResult(
                         storeResponse,
-                        storeException,
+                        storeException, 
                         requiresValidLsn,
                         this.canUseLocalLSNBasedHeaders && readMode != ReadMode.Strong,
                         replicaHealthStatuses,
@@ -370,11 +371,11 @@ namespace Microsoft.Azure.Documents
                                 storeResultList.Add(disposableStoreResult.TryAddReference());
                             }
 
-                            // Exceptionless: Capture the 404/1002
+                            // Exceptionless: Capture the 404/1002 
                             // Will be used later once all the replicas enumration is complete
                             if (storeResultList.Count == 0
                                 && sessionNotFoundStoreResult == null
-                                && entity.IsValidRequestFor4041002()
+                                && entity.IsValidRequestFor4041002() 
                                 && storeResult.StatusCode == StatusCodes.NotFound && storeResult.SubStatusCode == SubStatusCodes.ReadSessionNotAvailable)
                             {
                                 sessionNotFoundStoreResult = disposableStoreResult.TryAddReference();
@@ -470,7 +471,11 @@ namespace Microsoft.Azure.Documents
             Exception cancellationException = null;
             bool hasCancellation = false;
             bool hasGone = false;
-            SubStatusCodes lastSubStatus = SubStatusCodes.Unknown;
+            CancellationToken cancellationToken = requestContext.TimeoutHelper.CancellationToken;
+            TaskCompletionSource<(StoreResponse, DateTime)> canceled = cancellationToken.CanBeCanceled
+                ? new TaskCompletionSource<(StoreResponse, DateTime)>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            using CancellationTokenRegistration registration = canceled == null ? default :
+                cancellationToken.Register(() => canceled.TrySetCanceled());
             using IEnumerator<TransportAddressUri> addresses = this.addressEnumerator.GetTransportAddresses(
                 resolveApiResults, requestContext.FailedEndpoints, this.isReplicaAddressValidationEnabled).GetEnumerator();
 
@@ -493,7 +498,9 @@ namespace Microsoft.Azure.Documents
 
                     while (pending.Count > 0)
                     {
-                        Task<(StoreResponse response, DateTime endTime)> completed = await Task.WhenAny(pending.Keys);
+                        Task<(StoreResponse response, DateTime endTime)> completed = await Task.WhenAny(
+                            canceled == null ? pending.Keys : pending.Keys.Append(canceled.Task));
+                        cancellationToken.ThrowIfCancellationRequested();
                         (TransportAddressUri uri, DateTime startTime, DocumentServiceRequest request) replica = pending[completed];
                         pending.Remove(completed);
                         using DocumentServiceRequest snapshot = replica.request;
@@ -504,10 +511,6 @@ namespace Microsoft.Azure.Documents
                         {
                             requestContext.AddToFailedEndpoints(exception, replica.uri);
                             lastException = exception;
-                            if (exception is DocumentClientException documentClientException)
-                            {
-                                lastSubStatus = documentClientException.GetSubStatus();
-                            }
                         }
 
                         if (completed.IsCanceled || exception is OperationCanceledException)
@@ -603,7 +606,7 @@ namespace Microsoft.Azure.Documents
                 {
                     if (!requestContext.PerformLocalRefreshOnGoneException)
                     {
-                        throw new GoneException(lastException, lastSubStatus);
+                        throw new GoneException(lastException, (lastException as DocumentClientException)?.GetSubStatus() ?? SubStatusCodes.Unknown);
                     }
 
                     if (!requestContext.ForceRefreshAddressCache)
