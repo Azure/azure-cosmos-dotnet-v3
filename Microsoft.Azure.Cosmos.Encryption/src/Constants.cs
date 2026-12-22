@@ -24,6 +24,9 @@ namespace Microsoft.Azure.Cosmos.Encryption
         public const string AllowCachedReadsHeader = "x-ms-cosmos-allow-cachedreads";
         public const string DatabaseRidHeader = "x-ms-cosmos-database-rid";
         public const string SubStatusHeader = "x-ms-substatus";
-        public const int SupportedClientEncryptionPolicyFormatVersion = 2;
+        public const int SupportedClientEncryptionPolicyFormatVersion = 3;
+
+        // Policy format version from which encrypted values authenticate their type marker.
+        public const int AuthenticatedTypeClientEncryptionPolicyFormatVersion = 3;
     }
 }

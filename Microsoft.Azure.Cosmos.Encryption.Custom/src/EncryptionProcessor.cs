@@ -34,12 +34,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Encryptor encryptor,
             EncryptionItemRequestOptions requestOptions,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             return EncryptAsync(
                 input,
                 encryptor,
-                requestOptions.EncryptionOptions,
+                EncryptionIntegrityPolicy.OrDefault(integrityPolicy).ApplyToWrite(requestOptions.EncryptionOptions),
                 requestOptions.GetJsonProcessor(),
                 diagnosticsContext,
                 cancellationToken);
@@ -50,12 +51,13 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Encryptor encryptor,
             EncryptionTransactionalBatchItemRequestOptions requestOptions,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             return EncryptAsync(
                 input,
                 encryptor,
-                requestOptions.EncryptionOptions,
+                EncryptionIntegrityPolicy.OrDefault(integrityPolicy).ApplyToWrite(requestOptions.EncryptionOptions),
                 requestOptions.GetJsonProcessor(),
                 diagnosticsContext,
                 cancellationToken);
@@ -69,8 +71,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             EncryptionOptions encryptionOptions,
             JsonProcessor jsonProcessor,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
+            ArgumentValidation.ThrowIfNull(encryptionOptions);
+            encryptionOptions = EncryptionIntegrityPolicy.OrDefault(integrityPolicy).ApplyToWrite(encryptionOptions);
             ValidateInputForEncrypt(
                 input,
                 encryptor,
@@ -107,7 +112,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Stream input,
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             if (input == null)
             {
@@ -118,16 +124,18 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Debug.Assert(encryptor != null);
             Debug.Assert(diagnosticsContext != null);
 
+            integrityPolicy = EncryptionIntegrityPolicy.OrDefault(integrityPolicy);
             JObject itemJObj = RetrieveItem(input);
             JObject encryptionPropertiesJObj = RetrieveEncryptionProperties(itemJObj);
 
             if (encryptionPropertiesJObj == null)
             {
+                integrityPolicy.ValidateRequiredPaths(itemJObj, encryptedPaths: null);
                 input.Position = 0;
                 return (input, null);
             }
 
-            DecryptionContext decryptionContext = await DecryptInternalAsync(encryptor, diagnosticsContext, itemJObj, encryptionPropertiesJObj, cancellationToken);
+            DecryptionContext decryptionContext = await DecryptInternalAsync(encryptor, diagnosticsContext, itemJObj, encryptionPropertiesJObj, integrityPolicy, cancellationToken);
             await input.DisposeCompatAsync();
 
             return (BaseSerializer.ToStream(itemJObj), decryptionContext);
@@ -138,7 +146,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
             RequestOptions requestOptions,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             if (input == null)
             {
@@ -148,6 +157,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Debug.Assert(input.CanSeek);
             Debug.Assert(encryptor != null);
             Debug.Assert(diagnosticsContext != null);
+            integrityPolicy = EncryptionIntegrityPolicy.OrDefault(integrityPolicy);
 
             // Try to peek at the content to check if it's legacy encryption algorithm
             // Some streams (e.g., those that only support async reads or contain malformed JSON) may throw exceptions
@@ -167,7 +177,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 #pragma warning restore CS0618 // Type or member is obsolete
                     {
                         // Use legacy decryption for AEAes256CbcHmacSha256Randomized
-                        DecryptionContext decryptionContext = await DecryptInternalAsync(encryptor, diagnosticsContext, itemJObj, encryptionPropertiesJObj, cancellationToken);
+                        DecryptionContext decryptionContext = await DecryptInternalAsync(encryptor, diagnosticsContext, itemJObj, encryptionPropertiesJObj, integrityPolicy, cancellationToken);
                         await input.DisposeCompatAsync();
                         return (BaseSerializer.ToStream(itemJObj), decryptionContext);
                     }
@@ -183,7 +193,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 input.Position = 0;
             }
 
-            return await MdeEncryptionProcessor.DecryptAsync(input, encryptor, diagnosticsContext, requestOptions, cancellationToken);
+            return await MdeEncryptionProcessor.DecryptAsync(input, encryptor, diagnosticsContext, requestOptions, cancellationToken, integrityPolicy);
         }
 
         public static async Task<DecryptionContext> DecryptAsync(
@@ -192,9 +202,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
             RequestOptions requestOptions,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
-            return await MdeEncryptionProcessor.DecryptAsync(input, output, encryptor, diagnosticsContext, requestOptions, cancellationToken);
+            return await MdeEncryptionProcessor.DecryptAsync(input, output, encryptor, diagnosticsContext, requestOptions, cancellationToken, integrityPolicy);
         }
 
         public static async Task<(Stream stream, DecryptionContext decryptableContext)> DecryptAsync(
@@ -203,11 +214,12 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             JsonProcessor jsonProcessor,
             bool legacyFallback,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             try
             {
-                (Stream stream, DecryptionContext context) = await MdeEncryptionProcessor.DecryptAsync(input, encryptor, jsonProcessor, diagnosticsContext, cancellationToken);
+                (Stream stream, DecryptionContext context) = await MdeEncryptionProcessor.DecryptAsync(input, encryptor, jsonProcessor, diagnosticsContext, cancellationToken, integrityPolicy);
                 if (context == null)
                 {
                     input.Position = 0;
@@ -223,7 +235,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 if (legacyFallback)
                 {
                     input.Position = 0;
-                    return await DecryptAsync(input, encryptor, diagnosticsContext, cancellationToken);
+                    return await DecryptAsync(input, encryptor, diagnosticsContext, cancellationToken, integrityPolicy);
                 }
 
                 throw;
@@ -234,20 +246,23 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             JObject document,
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             Debug.Assert(document != null);
 
             Debug.Assert(encryptor != null);
 
+            integrityPolicy = EncryptionIntegrityPolicy.OrDefault(integrityPolicy);
             JObject encryptionPropertiesJObj = RetrieveEncryptionProperties(document);
 
             if (encryptionPropertiesJObj == null)
             {
+                integrityPolicy.ValidateRequiredPaths(document, encryptedPaths: null);
                 return (document, null);
             }
 
-            DecryptionContext decryptionContext = await DecryptInternalAsync(encryptor, diagnosticsContext, document, encryptionPropertiesJObj, cancellationToken);
+            DecryptionContext decryptionContext = await DecryptInternalAsync(encryptor, diagnosticsContext, document, encryptionPropertiesJObj, integrityPolicy, cancellationToken);
 
             return (document, decryptionContext);
         }
@@ -285,9 +300,10 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 #pragma warning restore CS0618 // Type or member is obsolete
         }
 
-        private static async Task<DecryptionContext> DecryptInternalAsync(Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, JObject itemJObj, JObject encryptionPropertiesJObj, CancellationToken cancellationToken)
+        private static async Task<DecryptionContext> DecryptInternalAsync(Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, JObject itemJObj, JObject encryptionPropertiesJObj, EncryptionIntegrityPolicy integrityPolicy, CancellationToken cancellationToken)
         {
             EncryptionProperties encryptionProperties = encryptionPropertiesJObj.ToObject<EncryptionProperties>();
+            integrityPolicy.ValidateAlgorithm(encryptionProperties.EncryptionAlgorithm);
 #pragma warning disable CS0618 // Type or member is obsolete
             DecryptionContext decryptionContext = encryptionProperties.EncryptionAlgorithm switch
             {
@@ -296,7 +312,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     encryptor,
                     encryptionProperties,
                     diagnosticsContext,
-                    cancellationToken),
+                    cancellationToken,
+                    integrityPolicy),
                 CosmosEncryptionAlgorithm.AEAes256CbcHmacSha256Randomized => await AeAesEncryptionProcessor.DecryptContentAsync(
                     itemJObj,
                     encryptionProperties,
@@ -371,7 +388,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Encryptor encryptor,
             CosmosSerializer cosmosSerializer,
             JsonProcessor jsonProcessor,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             ArgumentValidation.ThrowIfNull(content);
             ArgumentValidation.ThrowIfNull(encryptor);
@@ -380,9 +398,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             return jsonProcessor switch
             {
 #if NET8_0_OR_GREATER
-                JsonProcessor.Stream => ConvertResponseToDecryptableItemsStreamAsync(content, encryptor, cosmosSerializer, cancellationToken),
+                JsonProcessor.Stream => ConvertResponseToDecryptableItemsStreamAsync(content, encryptor, cosmosSerializer, integrityPolicy, cancellationToken),
 #endif
-                JsonProcessor.Newtonsoft => Task.FromResult(ConvertResponseToDecryptableItemsNewtonsoft(content, encryptor, cosmosSerializer)),
+                JsonProcessor.Newtonsoft => Task.FromResult(ConvertResponseToDecryptableItemsNewtonsoft(content, encryptor, cosmosSerializer, integrityPolicy)),
                 _ => throw new NotImplementedException(),
             };
         }
@@ -391,14 +409,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Stream content,
             Encryptor encryptor,
             JsonProcessor jsonProcessor,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             return jsonProcessor switch
             {
 #if NET8_0_OR_GREATER
-                JsonProcessor.Stream => await DecryptJsonArrayStreamAsync(content, encryptor, cancellationToken),
+                JsonProcessor.Stream => await DecryptJsonArrayStreamAsync(content, encryptor, integrityPolicy, cancellationToken),
 #endif
-                _ => await DecryptJsonArrayNewtonsoftAsync(content, encryptor, cancellationToken),
+                _ => await DecryptJsonArrayNewtonsoftAsync(content, encryptor, integrityPolicy, cancellationToken),
             };
         }
 
@@ -407,6 +426,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             Stream content,
             Encryptor encryptor,
             CosmosSerializer cosmosSerializer,
+            EncryptionIntegrityPolicy integrityPolicy,
             CancellationToken cancellationToken)
         {
             List<DecryptableItem> decryptableItems = new ();
@@ -418,7 +438,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     StreamDecryptableItem item = new (
                         itemStream,
                         encryptor,
-                        cosmosSerializer);
+                        cosmosSerializer,
+                        integrityPolicy);
 
                     decryptableItems.Add(item);
                 }
@@ -454,7 +475,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         private static List<DecryptableItem> ConvertResponseToDecryptableItemsNewtonsoft(
             Stream content,
             Encryptor encryptor,
-            CosmosSerializer cosmosSerializer)
+            CosmosSerializer cosmosSerializer,
+            EncryptionIntegrityPolicy integrityPolicy)
         {
             JObject contentJObj = BaseSerializer.FromStream<JObject>(content);
 
@@ -470,7 +492,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 DecryptableItemCore item = new (
                     value,
                     encryptor,
-                    cosmosSerializer);
+                    cosmosSerializer,
+                    integrityPolicy);
 
                 decryptableItems.Add(item);
             }
@@ -482,6 +505,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         private static async Task<Stream> DecryptJsonArrayStreamAsync(
             Stream content,
             Encryptor encryptor,
+            EncryptionIntegrityPolicy integrityPolicy,
             CancellationToken cancellationToken)
         {
             try
@@ -490,18 +514,19 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     content,
                     encryptor,
                     CosmosDiagnosticsContext.Create(null),
-                    cancellationToken);
+                    cancellationToken,
+                    integrityPolicy);
             }
             catch (NotSupportedException)
             {
                 content.Position = 0;
 
-                return await DecryptJsonArrayNewtonsoftAsync(content, encryptor, cancellationToken);
+                return await DecryptJsonArrayNewtonsoftAsync(content, encryptor, integrityPolicy, cancellationToken);
             }
         }
 #endif
 
-        private static async Task<Stream> DecryptJsonArrayNewtonsoftAsync(Stream content, Encryptor encryptor, CancellationToken cancellationToken)
+        private static async Task<Stream> DecryptJsonArrayNewtonsoftAsync(Stream content, Encryptor encryptor, EncryptionIntegrityPolicy integrityPolicy, CancellationToken cancellationToken)
         {
             using IDisposable selectionScope = CosmosDiagnosticsContext.Create(null).CreateScope(
                 CosmosDiagnosticsContext.ScopeDecryptModeSelectionPrefix + nameof(JsonProcessor.Newtonsoft));
@@ -524,7 +549,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     document,
                     encryptor,
                     diagnosticsContext,
-                    cancellationToken);
+                    cancellationToken,
+                    integrityPolicy);
             }
 
             // the contents of contentJObj get decrypted in place for MDE algorithm model, and for legacy model _ei property is removed

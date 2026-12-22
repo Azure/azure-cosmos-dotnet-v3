@@ -16,12 +16,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         private readonly JToken decryptableContent;
         private readonly Encryptor encryptor;
         private readonly CosmosSerializer cosmosSerializer;
+        private readonly EncryptionIntegrityPolicy integrityPolicy;
 
         public DecryptableItemCore(
             JToken decryptableContent,
             Encryptor encryptor,
-            CosmosSerializer cosmosSerializer)
+            CosmosSerializer cosmosSerializer,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
+            this.integrityPolicy = integrityPolicy;
             this.decryptableContent = decryptableContent ?? throw new ArgumentNullException(nameof(decryptableContent));
             this.encryptor = encryptor ?? throw new ArgumentNullException(nameof(encryptor));
             this.cosmosSerializer = cosmosSerializer ?? throw new ArgumentNullException(nameof(cosmosSerializer));
@@ -42,7 +45,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     encryptedInfo == null ? document : (JObject)document.DeepClone(),
                     this.encryptor,
                     new CosmosDiagnosticsContext(),
-                    cancellationToken: default);
+                    cancellationToken: default,
+                    this.integrityPolicy);
 
                 return (this.cosmosSerializer.FromStream<T>(EncryptionProcessor.BaseSerializer.ToStream(decryptedItem)), decryptionContext);
             }

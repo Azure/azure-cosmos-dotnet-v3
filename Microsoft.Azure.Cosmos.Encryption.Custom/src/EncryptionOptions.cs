@@ -35,5 +35,19 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// Example of a path specification: /sensitive
         /// </summary>
         public IEnumerable<string> PathsToEncrypt { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether the value type of each encrypted property is included in the
+        /// authenticated encrypted payload. Defaults to <c>false</c>.
+        /// </summary>
+        /// <remarks>
+        /// Only supported with the <see cref="CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized"/> algorithm.
+        /// Documents written with this option can only be read by SDK versions that support it, so enable it only
+        /// after all readers have been upgraded.
+        /// The format version is stored in unauthenticated document metadata, so this option protects a reader only
+        /// when that reader also uses <see cref="EncryptionContainerExtensions.RequireAuthenticatedTypeMarkers(Container)"/>;
+        /// otherwise a document can be relabelled to the previous format and decode to an altered value.
+        /// </remarks>
+        public bool UseAuthenticatedTypeMarkers { get; set; }
     }
 }

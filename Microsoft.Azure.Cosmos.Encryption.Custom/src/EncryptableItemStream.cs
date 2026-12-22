@@ -66,7 +66,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             this.decryptableItem = new DecryptableItemCore(
                 decryptableContent,
                 encryptor,
-                cosmosSerializer);
+                cosmosSerializer,
+                this.IntegrityPolicy);
         }
 
         /// <inheritdoc/>
