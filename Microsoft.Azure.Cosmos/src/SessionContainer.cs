@@ -141,14 +141,14 @@ namespace Microsoft.Azure.Cosmos.Common
 
         private static ISessionToken ResolvePartitionLocalSessionToken(SessionContainerState self, DocumentServiceRequest request, string partitionKeyRangeId)
         {
-            return SessionTokenHelper.ResolvePartitionLocalSessionToken(request, partitionKeyRangeId, SessionContainer.GetPartitionKeyRangeIdToTokenMap(self, request));
+            return SessionTokenHelper.ResolvePartitionLocalSessionToken(request, partitionKeyRangeId, GetPartitionLocalTokenMap(self, request));
         }
 
         private static string ResolvePartitionLocalSessionTokenForGateway(SessionContainerState self, 
                                                                           DocumentServiceRequest request, 
                                                                           string partitionKeyRangeId)
         {
-            ConcurrentDictionary<string, ISessionToken> partitionKeyRangeIdToTokenMap = SessionContainer.GetPartitionKeyRangeIdToTokenMap(self, request);
+            ConcurrentDictionary<string, ISessionToken> partitionKeyRangeIdToTokenMap = GetPartitionLocalTokenMap(self, request);
             if (partitionKeyRangeIdToTokenMap != null)
             {
                 if (partitionKeyRangeIdToTokenMap.TryGetValue(partitionKeyRangeId, out ISessionToken sessionToken))
@@ -266,6 +266,19 @@ namespace Microsoft.Azure.Cosmos.Common
             {
                 self.rwlock.ExitReadLock();
             }
+        }
+
+        private static ConcurrentDictionary<string, ISessionToken> GetPartitionLocalTokenMap(SessionContainerState self, DocumentServiceRequest request)
+        {
+            // A name can still map to the old token until the replacement's first response.
+            string rid = request.PartitionKeyRangeIdentity?.CollectionRid ?? request.RequestContext.ResolvedCollectionRid;
+            if (rid == null)
+            {
+                return GetPartitionKeyRangeIdToTokenMap(self, request);
+            }
+
+            self.sessionTokensRIDBased.TryGetValue(ResourceId.Parse(rid).UniqueDocumentCollectionId, out ConcurrentDictionary<string, ISessionToken> tokens);
+            return tokens;
         }
 
         private static ConcurrentDictionary<string, ISessionToken> GetPartitionKeyRangeIdToTokenMap(SessionContainerState self, DocumentServiceRequest request)

@@ -213,6 +213,19 @@ namespace Microsoft.Azure.Cosmos.Common
             return false;
         }
 
+        public bool TryRemoveIfValueMatches(TKey key, TValue obsoleteValue)
+        {
+            if (!this.values.TryGetValue(key, out AsyncLazy<TValue> entry) || !entry.IsValueCreated ||
+                entry.Value.Status != TaskStatus.RanToCompletion)
+            {
+                return false;
+            }
+
+#pragma warning disable VSTHRD002 // The task has already completed successfully.
+            return this.valueEqualityComparer.Equals(entry.Value.Result, obsoleteValue) && this.TryRemoveValue(key, entry);
+#pragma warning restore VSTHRD002
+        }
+
         private bool TryRemoveValue(TKey key, AsyncLazy<TValue> initialLazyValue)
         {
             // This is a nice trick to do "atomic remove if value not changed".

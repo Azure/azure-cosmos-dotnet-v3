@@ -45,6 +45,57 @@ namespace Microsoft.Azure.Cosmos.Client.Tests
         private GlobalPartitionEndpointManager partitionKeyRangeLocationCache;
         private Mock<IDocumentClientInternal> mockedClient;
 
+        [DataTestMethod]
+        [DataRow(HttpStatusCode.Gone, true)]
+        [DataRow(HttpStatusCode.Gone, false)]
+        [DataRow(HttpStatusCode.NotFound, true)]
+        [DataRow(HttpStatusCode.NotFound, false)]
+        [DataRow(HttpStatusCode.Unauthorized, true)]
+        [DataRow(HttpStatusCode.Unauthorized, false)]
+        public async Task RenamePolicyRetriesOnlyForAConfirmedReplacement(HttpStatusCode status, bool recreated)
+        {
+            const string name = "dbs/db/colls/items";
+            string oldRid = ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString();
+            string currentRid = recreated ? ResourceId.NewDocumentCollectionId(42, 130).DocumentCollectionId.ToString() : oldRid;
+            Mock<ISessionContainer> sessions = new Mock<ISessionContainer>(MockBehavior.Strict);
+            if (recreated)
+            {
+                sessions.Setup(s => s.ClearTokenByResourceId(oldRid));
+            }
+
+            Mock<ClientCollectionCache> cache = new Mock<ClientCollectionCache>(sessions.Object, Mock.Of<IStoreModel>(), null, null, null, false, null);
+            (OperationType operation, ResourceType resource, string path, SubStatusCodes subStatus) = status switch
+            {
+                HttpStatusCode.Gone => (OperationType.Replace, ResourceType.Document, "/docs/item", SubStatusCodes.NameCacheIsStale),
+                HttpStatusCode.NotFound => (OperationType.Read, ResourceType.Document, "/docs/item", SubStatusCodes.ReadSessionNotAvailable),
+                HttpStatusCode.Unauthorized => (OperationType.ExecuteJavaScript, ResourceType.StoredProcedure, "/sprocs/script", SubStatusCodes.ThinProxy_Generated401),
+                _ => throw new ArgumentOutOfRangeException(nameof(status)),
+            };
+            using DocumentServiceRequest request = DocumentServiceRequest.CreateFromName(
+                operation, name + path, resource, AuthorizationTokenType.PrimaryMasterKey, null);
+            request.RequestContext.ResolvedCollectionRid = oldRid;
+            cache.Setup(c => c.ResolveCollectionAsync(request, It.IsAny<CancellationToken>(), It.IsAny<ITrace>()))
+                .ReturnsAsync(ContainerProperties.CreateWithResourceId(currentRid));
+            Mock<IDocumentClientRetryPolicy> inner = new Mock<IDocumentClientRetryPolicy>();
+            using ResponseMessage response = new ResponseMessage(status);
+            response.Headers.SubStatusCode = subStatus;
+            inner.Setup(p => p.ShouldRetryAsync(response, It.IsAny<CancellationToken>())).ReturnsAsync(ShouldRetryResult.NoRetry());
+            RenameCollectionAwareClientRetryPolicy policy = new RenameCollectionAwareClientRetryPolicy(sessions.Object, cache.Object, inner.Object);
+            policy.OnBeforeSendRequest(request);
+
+            if (status == HttpStatusCode.Unauthorized)
+            {
+                response.Headers.SubStatusCode = SubStatusCodes.Unknown;
+                Assert.IsFalse((await policy.ShouldRetryAsync(response, CancellationToken.None)).ShouldRetry);
+                cache.Verify(c => c.ResolveCollectionAsync(request, It.IsAny<CancellationToken>(), It.IsAny<ITrace>()), Times.Never());
+                response.Headers.SubStatusCode = subStatus;
+            }
+
+            Assert.AreEqual(recreated, (await policy.ShouldRetryAsync(response, CancellationToken.None)).ShouldRetry);
+            Assert.IsFalse((await policy.ShouldRetryAsync(response, CancellationToken.None)).ShouldRetry);
+            sessions.Verify(s => s.ClearTokenByResourceId(oldRid), recreated ? Times.Once() : Times.Never());
+        }
+
         /// <summary>
         /// Tests behavior of Multimaster Accounts on metadata writes where the default location is not the hub region
         /// </summary>

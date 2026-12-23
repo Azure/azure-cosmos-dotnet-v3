@@ -1208,6 +1208,97 @@ namespace Microsoft.Azure.Cosmos
             }
         }
 
+        public enum GatewayReadFailure
+        {
+            CallerCancellation,
+            SessionUnavailableException,
+            SessionUnavailableResponse,
+        }
+
+        [DataTestMethod]
+        [DataRow(GatewayReadFailure.CallerCancellation, false)]
+        [DataRow(GatewayReadFailure.CallerCancellation, true)]
+        [DataRow(GatewayReadFailure.SessionUnavailableException, false)]
+        [DataRow(GatewayReadFailure.SessionUnavailableException, true)]
+        [DataRow(GatewayReadFailure.SessionUnavailableResponse, false)]
+        [DataRow(GatewayReadFailure.SessionUnavailableResponse, true)]
+        public async Task GatewayReadFailureRefreshesOnlyForAnSdkOwnedToken(GatewayReadFailure failure, bool callerSupplied)
+        {
+            const string name = "dbs/db/colls/items";
+            const string cached = "0:1#100#1=100";
+            const string supplied = "0:1#200#1=200";
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            int sends = 0;
+            using MockMessageHandler handler = new MockMessageHandler(message =>
+            {
+                sends++;
+                Assert.AreEqual(callerSupplied ? supplied : cached, message.Headers.GetValues(HttpConstants.HttpHeaders.SessionToken).Single());
+                if (failure == GatewayReadFailure.CallerCancellation)
+                {
+                    cancellation.Cancel();
+                    return Task.FromCanceled<HttpResponseMessage>(cancellation.Token);
+                }
+
+                HttpResponseMessage notFound = new HttpResponseMessage(HttpStatusCode.NotFound)
+                {
+                    RequestMessage = message,
+                    Content = new StringContent("Read session not available"),
+                };
+                notFound.Headers.Add(WFConstants.BackendHeaders.SubStatus, "1002");
+                return Task.FromResult(notFound);
+            });
+            Mock<IDocumentClientInternal> client = new Mock<IDocumentClientInternal>();
+            client.Setup(c => c.ServiceEndpoint).Returns(new Uri("https://foo"));
+            using GlobalEndpointManager endpoints = new GlobalEndpointManager(client.Object, new ConnectionPolicy());
+            SessionContainer sessions = new SessionContainer("test");
+            string rid = ResourceId.NewDocumentCollectionId(42, 129).DocumentCollectionId.ToString();
+            sessions.SetSessionToken(rid, name,
+                new RequestNameValueCollection { { HttpConstants.HttpHeaders.SessionToken, cached } });
+            using GatewayStoreModel store = new GatewayStoreModel(endpoints, sessions, ConsistencyLevel.Session,
+                DocumentClientEventSource.Instance, null, MockCosmosUtil.CreateCosmosHttpClient(() => new HttpClient(handler)),
+                GlobalPartitionEndpointManagerNoOp.Instance);
+            TestUtils.SetupCachesInGatewayStoreModel(store, endpoints);
+            using DocumentServiceRequest request = DocumentServiceRequest.CreateFromName(OperationType.Read, name + "/docs/item",
+                ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey, null);
+            request.RequestContext.ResolvedCollectionRid = rid;
+            request.RequestContext.ResolvedPartitionKeyRange = new PartitionKeyRange { Id = "0" };
+            request.UseStatusCodeForFailures = failure == GatewayReadFailure.SessionUnavailableResponse;
+            if (callerSupplied)
+            {
+                request.Headers[HttpConstants.HttpHeaders.SessionToken] = supplied;
+            }
+
+            using ActivityScope activity = new ActivityScope(Guid.NewGuid());
+            if (failure == GatewayReadFailure.SessionUnavailableResponse)
+            {
+                using DocumentServiceResponse response = await store.ProcessMessageAsync(request, cancellation.Token);
+                Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+                Assert.AreEqual(SubStatusCodes.ReadSessionNotAvailable, response.SubStatusCode);
+            }
+            else if (failure == GatewayReadFailure.SessionUnavailableException)
+            {
+                DocumentClientException ex = await Assert.ThrowsExceptionAsync<DocumentClientException>(() => store.ProcessMessageAsync(request, cancellation.Token));
+                Assert.AreEqual(HttpStatusCode.NotFound, ex.StatusCode);
+                Assert.AreEqual(SubStatusCodes.ReadSessionNotAvailable, ex.GetSubStatus());
+            }
+            else
+            {
+                try
+                {
+                    await store.ProcessMessageAsync(request, cancellation.Token);
+                    Assert.Fail("The caller's cancellation must propagate.");
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                {
+                }
+            }
+
+            Assert.AreEqual(1, sends);
+            Assert.AreEqual(!callerSupplied, request.ForceNameCacheRefresh);
+            Assert.AreEqual(callerSupplied ? supplied : null, request.Headers[HttpConstants.HttpHeaders.SessionToken]);
+            Assert.AreEqual(cached, sessions.GetSessionToken(name));
+        }
+
         [TestMethod]
         [Owner("askagarw")]
         public async Task GatewayStoreModel_AvoidGlobalSessionToken()
