@@ -2262,6 +2262,86 @@ namespace Microsoft.Azure.Documents
 
         #region CRSS Scale-Up Discovery Tests
 
+        [TestMethod]
+        public async Task BackgroundAddressRefresh_ConcurrentClaims_OnlyOneSucceedsPerAttemptAsync()
+        {
+            DocumentServiceRequestContext context = new DocumentServiceRequestContext();
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                Assert.IsFalse(context.PerformedBackgroundAddressRefresh);
+                TaskCompletionSource<bool> start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Task<bool>[] claims = Enumerable.Range(0, 16).Select(async _ =>
+                {
+                    await start.Task;
+                    return context.TryBeginBackgroundAddressRefresh();
+                }).ToArray();
+
+                start.SetResult(true);
+                bool[] results = await Task.WhenAll(claims);
+                Assert.AreEqual(1, results.Count(claimed => claimed));
+                Assert.IsTrue(context.PerformedBackgroundAddressRefresh);
+                context.ResetBackgroundAddressRefresh();
+            }
+        }
+
+        [TestMethod]
+        public void BackgroundAddressRefresh_CloneCopiesStateWithoutSharingIt()
+        {
+            DocumentServiceRequestContext context = new DocumentServiceRequestContext();
+            DocumentServiceRequestContext beforeClaim = context.Clone();
+            Assert.IsTrue(context.TryBeginBackgroundAddressRefresh());
+            DocumentServiceRequestContext afterClaim = context.Clone();
+
+            context.ResetBackgroundAddressRefresh();
+            Assert.IsTrue(beforeClaim.TryBeginBackgroundAddressRefresh());
+            Assert.IsFalse(afterClaim.TryBeginBackgroundAddressRefresh());
+            Assert.IsTrue(context.TryBeginBackgroundAddressRefresh());
+        }
+
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task BackgroundAddressRefresh_GoneAndScaleUp_ScheduleOnlyOnceAsync(bool scaleUpFirst)
+        {
+            using DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Read);
+            request.RequestContext.ResolvedPartitionTargetReplicaSetSize = 3;
+            request.RequestContext.ResolvedReplicaAddressCountPerProtocol = 3;
+            PartitionAddressInformation partition = new PartitionAddressInformation(
+                CreateAddressInformation(3), inNetworkRequest: false, partitionTargetReplicaSetSize: 3);
+            Mock<IAddressResolver> resolver = new Mock<IAddressResolver>();
+            AddressSelector selector = new AddressSelector(resolver.Object, Protocol.Tcp);
+            resolver.Setup(r => r.ResolveAsync(request, false, It.IsAny<CancellationToken>())).ReturnsAsync(partition);
+            int refreshCount = 0;
+            resolver.Setup(r => r.ResolveAsync(It.IsAny<DocumentServiceRequest>(), true, It.IsAny<CancellationToken>()))
+                .Callback(() =>
+                {
+                    // Re-enter before the first scheduler returns to expose a check-then-set race without delays.
+                    if (Interlocked.Increment(ref refreshCount) == 1)
+                    {
+                        selector.RefreshAddressesIfReplicaSetSizeChanged(request, currentReplicaSetSizeFromResponse: 4);
+                    }
+                })
+                .ReturnsAsync(partition);
+
+            if (scaleUpFirst)
+            {
+                selector.RefreshAddressesIfReplicaSetSizeChanged(request, currentReplicaSetSizeFromResponse: 4);
+            }
+
+            Mock<TransportClient> transport = new Mock<TransportClient>();
+            transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
+                .ThrowsAsync(new LeaseNotFoundException());
+            StoreReader reader = new StoreReader(transport.Object, selector, new AddressEnumerator(),
+                new NullSessionContainer(), enableReplicaValidation: false);
+            GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => reader.ReadPrimaryAsync(
+                request, requiresValidLsn: true, useSessionToken: false));
+
+            Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+            Assert.AreEqual(1, refreshCount);
+            resolver.Verify(r => r.ResolveAsync(It.Is<DocumentServiceRequest>(clone => clone != request &&
+                clone.RequestContext.PerformedBackgroundAddressRefresh), true, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
         /// <summary>
         /// Verifies that RefreshAddressesIfReplicaSetSizeChanged triggers a background
         /// refresh when CRSS exceeds both the resolved address count and the per-partition
@@ -2383,16 +2463,16 @@ namespace Microsoft.Azure.Documents
                 RequestChargeTracker = new RequestChargeTracker(),
                 ClientRequestStatistics = new ClientSideRequestStatistics(),
                 ResolvedPartitionTargetReplicaSetSize = 3,
-                ResolvedReplicaAddressCountPerProtocol = 3,
-                PerformedBackgroundAddressRefresh = true
+                ResolvedReplicaAddressCountPerProtocol = 3
             };
+            Assert.IsTrue(entity.RequestContext.TryBeginBackgroundAddressRefresh());
 
             Mock<IAddressResolver> mockResolver = new Mock<IAddressResolver>(MockBehavior.Strict);
             AddressSelector addressSelector = new AddressSelector(mockResolver.Object, Protocol.Tcp);
 
             addressSelector.RefreshAddressesIfReplicaSetSizeChanged(entity, currentReplicaSetSizeFromResponse: 4);
 
-            // Flag stays true, no ResolveAsync call (strict mock would throw)
+            mockResolver.Verify(r => r.ResolveAsync(It.IsAny<DocumentServiceRequest>(), true, It.IsAny<CancellationToken>()), Times.Never);
             Assert.IsTrue(entity.RequestContext.PerformedBackgroundAddressRefresh);
         }
 

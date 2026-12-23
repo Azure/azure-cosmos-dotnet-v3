@@ -450,10 +450,9 @@ namespace Microsoft.Azure.Documents
 
         private void StartBackgroundAddressRefreshOnce(DocumentServiceRequest entity)
         {
-            if (!entity.RequestContext.PerformedBackgroundAddressRefresh)
+            if (entity.RequestContext.TryBeginBackgroundAddressRefresh())
             {
                 this.addressSelector.StartBackgroundAddressRefresh(entity);
-                entity.RequestContext.PerformedBackgroundAddressRefresh = true;
             }
         }
 

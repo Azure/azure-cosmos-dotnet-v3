@@ -86,18 +86,12 @@ namespace Microsoft.Azure.Documents
             DocumentServiceRequest request,
             int currentReplicaSetSizeFromResponse)
         {
-            // Already refreshed by a prior replica response or GoneException
-            // handler within this request — skip to avoid duplicate refreshes.
-            if (request.RequestContext.PerformedBackgroundAddressRefresh)
-            {
-                return;
-            }
-
             int? resolvedPartitionTargetReplicaSetSize = request.RequestContext.ResolvedPartitionTargetReplicaSetSize;
 
             if (resolvedPartitionTargetReplicaSetSize.HasValue
                 && currentReplicaSetSizeFromResponse > request.RequestContext.ResolvedReplicaAddressCountPerProtocol
-                && currentReplicaSetSizeFromResponse > resolvedPartitionTargetReplicaSetSize.Value)
+                && currentReplicaSetSizeFromResponse > resolvedPartitionTargetReplicaSetSize.Value
+                && request.RequestContext.TryBeginBackgroundAddressRefresh())
             {
                 DefaultTrace.TraceInformation(
                     "CRSS scale-up detected: currentReplicaSetSize={0}, resolvedAddressCount={1}, partitionTargetReplicaSetSize={2}",
@@ -106,7 +100,6 @@ namespace Microsoft.Azure.Documents
                     resolvedPartitionTargetReplicaSetSize);
 
                 this.StartBackgroundAddressRefresh(request);
-                request.RequestContext.PerformedBackgroundAddressRefresh = true;
             }
         }
 
