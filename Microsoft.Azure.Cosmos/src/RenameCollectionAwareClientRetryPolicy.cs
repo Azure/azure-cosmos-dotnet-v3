@@ -79,58 +79,62 @@ namespace Microsoft.Azure.Cosmos
             }
 
             Debug.Assert(shouldRetryResult != null);
-            if (!shouldRetryResult.ShouldRetry && !this.hasTriggered && statusCode.HasValue && subStatusCode.HasValue)
+            if (shouldRetryResult.ShouldRetry || this.hasTriggered || !this.request.IsNameBased ||
+                !this.ShouldCheckContainerIdentity(statusCode, subStatusCode))
             {
-                // A stale-name response can also reach this policy for point operations
-                // routed by the proxy. RID-qualified feeds rebuild their own routing.
-                // The proxy can also reject a stored procedure routed with its deleted
-                // container RID before execution. Never retry a generic authorization error.
-                bool proxyRejectedScript = statusCode == HttpStatusCode.Unauthorized &&
-                    subStatusCode == SubStatusCodes.ThinProxy_Generated401 &&
-                    this.request.ResourceType == ResourceType.StoredProcedure &&
-                    this.request.OperationType == OperationType.ExecuteJavaScript;
-                bool staleName = ((statusCode == HttpStatusCode.Gone && subStatusCode == SubStatusCodes.NameCacheIsStale) || proxyRejectedScript) &&
-                    !DistributedTransactionConstants.IsDistributedTransactionRequest(this.request.OperationType, this.request.ResourceType) &&
-                    this.request.RequestContext.ResolvedCollectionRid != null &&
-                    this.request.PartitionKeyRangeIdentity?.CollectionRid == null;
-                if (this.request.IsNameBased && (staleName ||
-                    (statusCode == HttpStatusCode.NotFound && subStatusCode == SubStatusCodes.ReadSessionNotAvailable)))
+                return shouldRetryResult;
+            }
+
+            this.hasTriggered = true;
+            string oldCollectionRid = this.request.RequestContext.ResolvedCollectionRid;
+            this.request.ForceNameCacheRefresh = true;
+            this.request.RequestContext.ResolvedCollectionRid = null;
+
+            try
+            {
+                ContainerProperties collectionInfo = await this.collectionCache.ResolveCollectionAsync(this.request, cancellationToken, NoOpTrace.Singleton);
+                if (collectionInfo == null)
                 {
-                    this.hasTriggered = true;
-
-                    string oldCollectionRid = request.RequestContext.ResolvedCollectionRid;
-
-                    request.ForceNameCacheRefresh = true;
-                    request.RequestContext.ResolvedCollectionRid = null;
-
-                    try
-                    {
-                        ContainerProperties collectionInfo = await this.collectionCache.ResolveCollectionAsync(request, cancellationToken, NoOpTrace.Singleton);
-
-                        if (collectionInfo == null)
-                        {
-                            DefaultTrace.TraceCritical("Can't recover from session unavailable exception because resolving collection name {0} returned null", request.ResourceAddress);
-                        }
-                        else if (!string.IsNullOrEmpty(oldCollectionRid) && !string.IsNullOrEmpty(collectionInfo.ResourceId))
-                        {
-                            if (!oldCollectionRid.Equals(collectionInfo.ResourceId))
-                            {
-                                this.sessionContainer.ClearTokenByResourceId(oldCollectionRid);
-                                return ShouldRetryResult.RetryAfter(TimeSpan.Zero);
-                            }
-                        }
-                    }
-                    catch (Exception e) when (!(e is OperationCanceledException && cancellationToken.IsCancellationRequested))
-                    {
-                        // When ResolveCollectionAsync throws an exception ignore it because it's an attempt to recover an existing
-                        // error. When the recovery fails we return ShouldRetryResult.NoRetry and propaganate the original exception to the client
-
-                        DefaultTrace.TraceCritical("Can't recover from session unavailable exception because resolving collection name {0} failed with {1}", request.ResourceAddress, e.Message);
-                    }
+                    DefaultTrace.TraceCritical("Resolving collection name {0} during retry returned null", this.request.ResourceAddress);
                 }
+                else if (!string.IsNullOrEmpty(oldCollectionRid) && !string.IsNullOrEmpty(collectionInfo.ResourceId) &&
+                    oldCollectionRid != collectionInfo.ResourceId)
+                {
+                    DefaultTrace.TraceWarning("Collection RID changed from {0} to {1}; clearing session tokens for the old RID before retry.", oldCollectionRid, collectionInfo.ResourceId);
+                    this.sessionContainer.ClearTokenByResourceId(oldCollectionRid);
+                    return ShouldRetryResult.RetryAfter(TimeSpan.Zero);
+                }
+            }
+            catch (Exception e) when (!(e is OperationCanceledException && cancellationToken.IsCancellationRequested))
+            {
+                DefaultTrace.TraceCritical("Cannot verify collection identity for {0} during retry: {1}", this.request.ResourceAddress, e.Message);
             }
 
             return shouldRetryResult;
+        }
+
+        private bool ShouldCheckContainerIdentity(HttpStatusCode? statusCode, SubStatusCodes? subStatusCode)
+        {
+            if (statusCode == HttpStatusCode.NotFound && subStatusCode == SubStatusCodes.ReadSessionNotAvailable)
+            {
+                return true;
+            }
+
+            bool staleName = statusCode == HttpStatusCode.Gone && subStatusCode == SubStatusCodes.NameCacheIsStale;
+            if (!staleName && !this.IsProxyRejectedStoredProcedure(statusCode, subStatusCode))
+            {
+                return false;
+            }
+
+            // RID-qualified feeds and distributed transactions own their routing retries.
+            return this.request.RequestContext.ResolvedCollectionRid != null && this.request.PartitionKeyRangeIdentity?.CollectionRid == null &&
+                !DistributedTransactionConstants.IsDistributedTransactionRequest(this.request.OperationType, this.request.ResourceType);
+        }
+
+        private bool IsProxyRejectedStoredProcedure(HttpStatusCode? statusCode, SubStatusCodes? subStatusCode)
+        {
+            return statusCode == HttpStatusCode.Unauthorized && subStatusCode == SubStatusCodes.ThinProxy_Generated401 &&
+                this.request.ResourceType == ResourceType.StoredProcedure && this.request.OperationType == OperationType.ExecuteJavaScript;
         }
     }
 }

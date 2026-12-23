@@ -13,6 +13,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Diagnostics;
     using Microsoft.Azure.Cosmos.FaultInjection;
+    using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Newtonsoft.Json;
     using Newtonsoft.Json.Linq;
@@ -205,6 +206,69 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 }
 
                 CollectionAssert.AreEqual(new[] { expected }, ids);
+            }
+        }
+
+        [TestMethod]
+        [TestCategory("MultiRegion")]
+        [DoNotParallelize]
+        public async Task LateNameRefreshPreservesReplacementSessionOnNextGatewayRead()
+        {
+            string observedToken = null;
+            using HttpClientHandlerHelper handler = new HttpClientHandlerHelper
+            {
+                RequestCallBack = (request, _) =>
+                {
+                    if (request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath.EndsWith("/docs/probe", StringComparison.Ordinal))
+                    {
+                        observedToken = request.Headers.TryGetValues(Documents.HttpConstants.HttpHeaders.SessionToken, out IEnumerable<string> tokens)
+                            ? tokens.Single()
+                            : null;
+                    }
+
+                    return null;
+                },
+            };
+            using CosmosClient reader = new CosmosClient(this.connectionString, new CosmosClientOptions
+            {
+                ConnectionMode = ConnectionMode.Gateway,
+                ConsistencyLevel = ConsistencyLevel.Session,
+                HttpClientFactory = () => new HttpClient(handler),
+            });
+            string name = Guid.NewGuid().ToString();
+            Container provisioned = await this.database.CreateContainerAsync(name, "/pk");
+            try
+            {
+                ContainerInternal cached = (ContainerInternal)reader.GetContainer(this.database.Id, name);
+                PartitionKey pk = new PartitionKey("p");
+                await cached.CreateItemAsync(new { id = "probe", pk = "p", generation = "old" }, pk);
+                string oldRid = await cached.GetCachedRIDAsync(false, NoOpTrace.Singleton, CancellationToken.None);
+                await provisioned.DeleteContainerAsync();
+                provisioned = null;
+                ContainerResponse replacement = await this.database.CreateContainerAsync(name, "/pk");
+                provisioned = replacement.Container;
+                var write = await provisioned.CreateItemAsync(new { id = "probe", pk = "p", generation = "new" }, pk);
+
+                // Supply the writer's real token once so the reader sees the replacement
+                // before its cached name-to-RID mapping is refreshed.
+                ItemResponse<JObject> first = await cached.ReadItemAsync<JObject>("probe", pk, new ItemRequestOptions { SessionToken = write.Headers.Session });
+                Assert.AreEqual("new", (string)first.Resource["generation"]);
+                Assert.IsFalse(string.IsNullOrEmpty(first.Headers.Session));
+                Assert.AreEqual(oldRid, await cached.GetCachedRIDAsync(false, NoOpTrace.Singleton, CancellationToken.None));
+                Assert.AreNotEqual(oldRid, replacement.Resource.ResourceId);
+                Assert.AreEqual(replacement.Resource.ResourceId, await cached.GetCachedRIDAsync(true, NoOpTrace.Singleton, CancellationToken.None));
+
+                observedToken = null;
+                ItemResponse<JObject> next = await cached.ReadItemAsync<JObject>("probe", pk);
+                Assert.AreEqual(first.Headers.Session, observedToken, "The SDK must send the replacement token without the caller supplying it.");
+                Assert.AreEqual("new", (string)next.Resource["generation"]);
+            }
+            finally
+            {
+                if (provisioned != null)
+                {
+                    await provisioned.DeleteContainerAsync();
+                }
             }
         }
 
