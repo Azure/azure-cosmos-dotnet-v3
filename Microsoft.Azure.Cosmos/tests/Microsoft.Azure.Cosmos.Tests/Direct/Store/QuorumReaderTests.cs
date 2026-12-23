@@ -1348,6 +1348,93 @@ namespace Microsoft.Azure.Documents
             CollectionAssert.AreEqual(new[] { "1s", "2s", "3s", "0p" }, headReplicas);
         }
 
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(true, true, DisplayName = "Sequential and primary 410/1022 propagate as 503/1022 without local retry")]
+        public async Task ReadBarrier_AfterLsnConvergence_LeaseLossChecksPrimary(bool throwLeaseException, bool failPrimary)
+        {
+            if (BarrierRequestHelper.IsOldBarrierRequestHandlingEnabled)
+            {
+                Assert.Inconclusive("The legacy barrier does not use sequential GCLSN probes.");
+            }
+
+            using DocumentServiceRequest request = GetRequestEntity();
+            request.RequestContext.OriginalRequestConsistencyLevel = ConsistencyLevel.Strong;
+            int secondaryHeads = 0;
+            int primaryHeads = 0;
+            bool forcedPrimary = false;
+            QuorumReader reader = GetQuorumReader((uri, probe) =>
+            {
+                bool primary = uri.AbsolutePath.EndsWith("/0p/", StringComparison.Ordinal);
+                if (probe.OperationType == OperationType.Head)
+                {
+                    if (primary)
+                    {
+                        primaryHeads++;
+                        forcedPrimary = probe.RequestContext.ForceRefreshAddressCache;
+                        if (failPrimary)
+                        {
+                            throw new Routing.LeaseNotFoundException();
+                        }
+                    }
+                    else if (++secondaryHeads > 3)
+                    {
+                        // All secondaries reached LSN 100 in the first round. Only GCLSN is outstanding.
+                        if (throwLeaseException)
+                        {
+                            throw new Routing.LeaseNotFoundException();
+                        }
+
+                        return Task.FromResult(new StoreResponse
+                        {
+                            Status = (int)StatusCodes.Gone,
+                            Headers = new DictionaryNameValueCollection
+                            {
+                                { WFConstants.BackendHeaders.SubStatus, ((int)SubStatusCodes.LeaseNotFound).ToString(CultureInfo.InvariantCulture) }
+                            }
+                        });
+                    }
+                }
+
+                return Task.FromResult(new StoreResponse
+                {
+                    Status = (int)HttpStatusCode.OK,
+                    Headers = new DictionaryNameValueCollection
+                    {
+                        { WFConstants.BackendHeaders.LSN, "100" },
+                        { WFConstants.BackendHeaders.LocalLSN, "100" },
+                        { WFConstants.BackendHeaders.ItemLSN, "100" },
+                        { WFConstants.BackendHeaders.GlobalCommittedLSN, primary ? "100" : "95" },
+                        { WFConstants.BackendHeaders.NumberOfReadRegions, "2" }
+                    }
+                });
+            });
+
+            if (failPrimary)
+            {
+                GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => reader.ReadStrongAsync(request, 2, ReadMode.Strong));
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+
+                var policy = new GoneAndRetryWithRequestRetryPolicy<StoreResponse>(disableRetryWithPolicy: false);
+                Assert.IsTrue(policy.TryHandleResponseSynchronously(request, null, error, out ShouldRetryResult result));
+                Assert.IsFalse(result.ShouldRetry, "A confirmed lease failure must not enter local Gone backoff.");
+                Assert.IsInstanceOfType(result.ExceptionToThrow, typeof(ServiceUnavailableException));
+                ServiceUnavailableException failure = (ServiceUnavailableException)result.ExceptionToThrow;
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failure.StatusCode);
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, failure.GetSubStatus());
+            }
+            else
+            {
+                StoreResponse response = await reader.ReadStrongAsync(request, 2, ReadMode.Strong);
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            }
+
+            Assert.AreEqual(4, secondaryHeads, "Expected three parallel probes and only one sequential probe.");
+            Assert.AreEqual(1, primaryHeads);
+            Assert.IsTrue(forcedPrimary, "Confirm global commitment using a freshly resolved primary.");
+        }
+
         [TestMethod]
         [Owner("cosmosdbcomputeteam")]
         [DataRow("GlobalStrong", "Strong", DisplayName = "GlobalStrong strategy uses Strong read mode")]

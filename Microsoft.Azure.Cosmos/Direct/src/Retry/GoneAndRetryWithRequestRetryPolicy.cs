@@ -471,8 +471,11 @@ namespace Microsoft.Azure.Documents
         private static bool IsGoneWithLeaseNotFound(TResponse response, Exception exception)
         {
             return exception is LeaseNotFoundException
+                || (exception is DocumentClientException dce &&
+                    dce.StatusCode == HttpStatusCode.Gone &&
+                    dce.GetSubStatus() == SubStatusCodes.LeaseNotFound)
                 || (response?.StatusCode == HttpStatusCode.Gone &&
-                   (response?.SubStatusCode == SubStatusCodes.LeaseNotFound));
+                    response?.SubStatusCode == SubStatusCodes.LeaseNotFound);
         }
 
         private static bool IsGoneWithArchivalPartitionNotPresent(TResponse response, Exception exception)

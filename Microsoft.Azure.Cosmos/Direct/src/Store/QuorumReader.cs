@@ -433,20 +433,9 @@ namespace Microsoft.Azure.Documents
                 }
             }
 
-            if (!isSuccess)
-            {
-                return new ReadQuorumResult(
-                    entity.RequestContext.RequestChargeTracker,
-                    ReadQuorumResultKind.QuorumSelected,
-                    readLsn,
-                    globalCommittedLSN,
-                    storeResult,
-                    responsesForLogging);
-            }
-
             return new ReadQuorumResult(
                 entity.RequestContext.RequestChargeTracker,
-                ReadQuorumResultKind.QuorumMet,
+                isSuccess ? ReadQuorumResultKind.QuorumMet : ReadQuorumResultKind.QuorumSelected,
                 readLsn,
                 globalCommittedLSN,
                 storeResult,

@@ -7,6 +7,7 @@ namespace Microsoft.Azure.Documents
     using System;
     using System.Collections.Generic;
     using System.Diagnostics;
+    using System.Net;
     using System.Reflection;
     using System.Threading.Tasks;
     using Microsoft.Azure.Documents.Collections;
@@ -69,6 +70,33 @@ namespace Microsoft.Azure.Documents
                 request, null, new GoneException("gone"), out ShouldRetryResult exhausted));
             Assert.IsFalse(exhausted.ShouldRetry);
             Assert.IsInstanceOfType(exhausted.ExceptionToThrow, typeof(ServiceUnavailableException));
+        }
+
+        [TestMethod]
+        [DataRow((int)SubStatusCodes.LeaseNotFound, false)]
+        [DataRow((int)SubStatusCodes.TransportGenerated410, true)]
+        public void WrappedGone_FirstAttempt_OnlyLeaseNotFoundBypassesLocalRetry(int subStatus, bool expectedRetry)
+        {
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> policy = new(disableRetryWithPolicy: false);
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Read, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+            GoneException wrapped = new GoneException(new Exception(), (SubStatusCodes)subStatus);
+
+            Assert.IsTrue(policy.TryHandleResponseSynchronously(request, null, wrapped, out ShouldRetryResult result));
+            Assert.AreEqual(expectedRetry, result.ShouldRetry);
+            if (expectedRetry)
+            {
+                Assert.IsNull(result.ExceptionToThrow);
+                Assert.AreEqual(TimeSpan.Zero, result.BackoffTime);
+                Assert.IsTrue(policy.ExecuteContext.ForceRefresh);
+            }
+            else
+            {
+                Assert.IsInstanceOfType(result.ExceptionToThrow, typeof(ServiceUnavailableException));
+                ServiceUnavailableException failure = (ServiceUnavailableException)result.ExceptionToThrow;
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failure.StatusCode);
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, failure.GetSubStatus());
+            }
         }
 
         [TestMethod]
