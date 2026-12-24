@@ -266,6 +266,7 @@ namespace Microsoft.Azure.Documents
         /// <param name="responses">Responses for the last barrier request</param>
         /// <param name="minDelay">The minimum delay that should at least be injected</param>
         /// <param name="delay">The max delay that should be injected</param>
+        /// <param name="primaryProgress">Substatus of a successful primary HEAD (204), if available</param>
         /// <returns>
         /// A flag indicating whether a delay before the next barrier request should be injected.
         /// </returns>
@@ -273,28 +274,15 @@ namespace Microsoft.Azure.Documents
             TimeSpan previousHeadRequestLatency,
             IList<ReferenceCountedDisposable<StoreResult>> responses,
             TimeSpan minDelay,
-            out TimeSpan delay)
+            out TimeSpan delay,
+            SubStatusCodes? primaryProgress = null)
         {
-            int minLSNGap = Int32.MaxValue;
+            int minLSNGap = primaryProgress.HasValue ? GetLsnGap(primaryProgress.Value) : int.MaxValue;
             foreach (ReferenceCountedDisposable<StoreResult> response in responses)
             {
                 if (response.Target.StatusCode == StatusCodes.NoContent)
                 {
-                    switch (response.Target.SubStatusCode)
-                    {
-                        case SubStatusCodes.MissedTargetGlobalCommittedLsnOver100:
-                            minLSNGap = Math.Min(100, minLSNGap);
-                            break;
-                        case SubStatusCodes.MissedTargetGlobalCommittedLsnOver1000:
-                            minLSNGap = Math.Min(1000, minLSNGap);
-                            break;
-                        case SubStatusCodes.MissedTargetGlobalCommittedLsnOver10000:
-                            minLSNGap = Math.Min(10000, minLSNGap);
-                            break;
-                        default:
-                            minLSNGap = 1;
-                            break;
-                    }
+                    minLSNGap = Math.Min(minLSNGap, GetLsnGap(response.Target.SubStatusCode));
                 }
             }
 
@@ -308,6 +296,14 @@ namespace Microsoft.Azure.Documents
             delay = minDelay;
             return minDelay > TimeSpan.Zero;
         }
+
+        private static int GetLsnGap(SubStatusCodes subStatusCode) => subStatusCode switch
+        {
+            SubStatusCodes.MissedTargetGlobalCommittedLsnOver100 => 100,
+            SubStatusCodes.MissedTargetGlobalCommittedLsnOver1000 => 1000,
+            SubStatusCodes.MissedTargetGlobalCommittedLsnOver10000 => 10000,
+            _ => 1,
+        };
 
         /// <summary>
         /// Checks if any response in the list is a 410/1022 Gone error.

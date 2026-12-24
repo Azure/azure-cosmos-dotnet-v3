@@ -437,12 +437,14 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         }
 
         [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(false, true)]
+        [DataRow(true, true)]
         [Owner("aavasthy")]
         [Description("Validates that read barrier retries on primary when replica returns 410/1022, and if primary fails, SDK updates region list and retries on next available region")]
         [TestCategory("MultiRegion")]
-        public async Task ReadBarrier_ReplicaAndPrimaryFail_RetriesOnNextAvailableRegion(bool transportException)
+        public async Task ReadBarrier_ReplicaAndPrimaryFail_RetriesOnNextAvailableRegion(bool transportException, bool primaryLeaseLoss)
         {
             ToDoActivity item = ToDoActivity.CreateRandomToDoActivity();
             await this.container.CreateItemAsync(item, new Cosmos.PartitionKey(item.pk));
@@ -519,21 +521,22 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
                                 if (currentRegion == failingRegion)
                                 {
-                                    if (!isPrimaryRetry && transportException)
+                                    bool returnLeaseLoss = !isPrimaryRetry || primaryLeaseLoss;
+                                    if (returnLeaseLoss && transportException)
                                     {
                                         LeaseNotFoundException exception = new LeaseNotFoundException("Lease not found", storeResponse.Headers);
                                         storeResponse.ResponseBody?.Dispose();
                                         throw exception;
                                     }
 
-                                    storeResponse.Status = (int)(isPrimaryRetry ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Gone);
+                                    storeResponse.Status = (int)(returnLeaseLoss ? HttpStatusCode.Gone : HttpStatusCode.ServiceUnavailable);
                                     storeResponse.Headers.Set(WFConstants.BackendHeaders.SubStatus,
-                                        ((int)(isPrimaryRetry ? SubStatusCodes.Unknown : SubStatusCodes.LeaseNotFound)).ToString(CultureInfo.InvariantCulture));
+                                        ((int)(returnLeaseLoss ? SubStatusCodes.LeaseNotFound : SubStatusCodes.Unknown)).ToString(CultureInfo.InvariantCulture));
                                     storeResponse.ResponseBody?.Dispose();
                                     storeResponse.ResponseBody = new MemoryStream(Encoding.UTF8.GetBytes(
-                                        isPrimaryRetry
-                                            ? "{\"code\":\"ServiceUnavailable\",\"message\":\"Primary unavailable\"}"
-                                            : "{\"code\":\"Gone\",\"message\":\"Lease not found\"}"));
+                                        returnLeaseLoss
+                                            ? "{\"code\":\"Gone\",\"message\":\"Lease not found\"}"
+                                            : "{\"code\":\"ServiceUnavailable\",\"message\":\"Primary unavailable\"}"));
                                 }
                             }
                         }

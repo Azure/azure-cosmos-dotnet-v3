@@ -2032,6 +2032,9 @@ namespace Microsoft.Azure.Documents
                 }
 
                 StoreResponse response = CreateBarrierQuorumResponse(globalCommittedLsn: globalEvidence);
+                string unusedLsnHeader = (ReadMode)readMode == ReadMode.Strong
+                    ? WFConstants.BackendHeaders.LocalLSN : WFConstants.BackendHeaders.LSN;
+                response.Headers[unusedLsnHeader] = "99";
                 if (globalEvidence < 0)
                 {
                     response.Headers.Remove(WFConstants.BackendHeaders.GlobalCommittedLSN);
@@ -2267,6 +2270,36 @@ namespace Microsoft.Azure.Documents
             PartitionKeyRangeIsSplittingException actual = await Assert.ThrowsExceptionAsync<PartitionKeyRangeIsSplittingException>(
                 () => InvokeReadBarrier(reader, request, useOldBarrier));
             Assert.AreSame(expected, actual);
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task ReadBarrier_IncompleteProofPreservesDispatchOrderForFatalErrors(bool useOldBarrier, bool dispatchSplitFirst)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            TaskCompletionSource<StoreResponse> firstReplica = new TaskCompletionSource<StoreResponse>();
+            PartitionKeyRangeIsSplittingException split = new PartitionKeyRangeIsSplittingException();
+            BadRequestException validation = new BadRequestException("Invalid replica request.");
+            validation.Headers[HttpConstants.HttpHeaders.RequestValidationFailure] = "1";
+            DocumentClientException firstFailure = dispatchSplitFirst ? split : validation;
+            DocumentClientException secondFailure = dispatchSplitFirst ? validation : split;
+            QuorumReader reader = CreateOrderedBarrierReader((uri, _) => GetBarrierReplicaIndex(uri) switch
+            {
+                0 => firstReplica.Task,
+                1 => Task.FromException<StoreResponse>(secondFailure),
+                _ => Task.FromResult(CreateBarrierQuorumResponse(lsn: 99)),
+            });
+
+            Task barrier = InvokeReadBarrier(reader, request, useOldBarrier);
+            firstReplica.SetException(firstFailure);
+
+            DocumentClientException actual = dispatchSplitFirst
+                ? await Assert.ThrowsExceptionAsync<PartitionKeyRangeIsSplittingException>(() => barrier.WaitAsync(TimeSpan.FromSeconds(5)))
+                : await Assert.ThrowsExceptionAsync<BadRequestException>(() => barrier.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.AreSame(firstFailure, actual);
         }
 
         [DataTestMethod]
@@ -2763,12 +2796,10 @@ namespace Microsoft.Azure.Documents
         [DataRow(true, ReplicaFailureKind.Splitting, 2)]
         [DataRow(false, ReplicaFailureKind.Gone, 0)]
         [DataRow(true, ReplicaFailureKind.Gone, 0)]
-        [DataRow(false, ReplicaFailureKind.LeaseNotFound, 0)]
-        [DataRow(false, ReplicaFailureKind.LeaseNotFound, 1)]
         [DataRow(false, ReplicaFailureKind.LeaseNotFound, 2)]
-        [DataRow(true, ReplicaFailureKind.LeaseNotFound, 0)]
-        [DataRow(true, ReplicaFailureKind.LeaseNotFound, 1)]
         [DataRow(true, ReplicaFailureKind.LeaseNotFound, 2)]
+        [DataRow(false, ReplicaFailureKind.UnavailableResponse, 0)]
+        [DataRow(true, ReplicaFailureKind.UnavailableResponse, 0)]
         [DataRow(false, ReplicaFailureKind.CanceledTask, 0)]
         [DataRow(true, ReplicaFailureKind.CanceledTask, 0)]
         [DataRow(false, ReplicaFailureKind.OperationCanceled, 0)]
@@ -2804,6 +2835,10 @@ namespace Microsoft.Azure.Documents
                         return Task.FromException<StoreResponse>(new GoneException());
                     case ReplicaFailureKind.LeaseNotFound:
                         return Task.FromException<StoreResponse>(new LeaseNotFoundException());
+                    case ReplicaFailureKind.UnavailableResponse:
+                        StoreResponse unavailable = CreateBarrierQuorumResponse();
+                        unavailable.Status = (int)StatusCodes.ServiceUnavailable;
+                        return Task.FromResult(unavailable);
                     case ReplicaFailureKind.CanceledTask:
                         return Task.FromCanceled<StoreResponse>(new CancellationToken(true));
                     case ReplicaFailureKind.OperationCanceled:
@@ -2899,15 +2934,16 @@ namespace Microsoft.Azure.Documents
             request.UseStatusCodeFor429 = true;
             QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
             {
-                if (ordinaryFailure && GetBarrierReplicaIndex(uri) == 1)
+                int replica = GetBarrierReplicaIndex(uri);
+                if (ordinaryFailure && replica == 1)
                 {
                     return Task.FromException<StoreResponse>(new GoneException());
                 }
 
                 StoreResponse response = CreateBarrierQuorumResponse();
-                if (GetBarrierReplicaIndex(uri) != 2)
+                if (replica != 2)
                 {
-                    response.Status = (int)StatusCodes.TooManyRequests;
+                    response.Status = (int)(replica == 0 ? StatusCodes.TooManyRequests : StatusCodes.ServiceUnavailable);
                 }
 
                 return Task.FromResult(response);
@@ -3311,26 +3347,79 @@ namespace Microsoft.Azure.Documents
         {
             using DocumentServiceRequest request = CreateBarrierQuorumRequest();
             int[] calls = new int[3];
+            TaskCompletionSource<StoreResponse> firstReplica = new TaskCompletionSource<StoreResponse>();
+            StoreResponse CreateThrottledResponse(int replica)
+            {
+                StoreResponse response = CreateBarrierQuorumResponse();
+                response.Status = (int)StatusCodes.TooManyRequests;
+                response.Headers[HttpConstants.HttpHeaders.RetryAfterInMilliseconds] =
+                    (100 + (400 * replica)).ToString(CultureInfo.InvariantCulture);
+                return response;
+            }
+
             QuorumReader reader = CreateOrderedBarrierReader((uri, _) =>
             {
                 int replica = GetBarrierReplicaIndex(uri);
                 calls[replica]++;
-                StoreResponse response = CreateBarrierQuorumResponse(
-                    globalCommittedLsn: globalOnly && calls[replica] == 1 ? 95 : 100);
-                if (!globalOnly || calls[replica] > 1)
+                if (globalOnly && calls[replica] == 1)
                 {
-                    response.Status = (int)StatusCodes.TooManyRequests;
+                    return Task.FromResult(CreateBarrierQuorumResponse(globalCommittedLsn: 95));
                 }
 
-                return Task.FromResult(response);
+                return !globalOnly && replica == 0 ? firstReplica.Task : Task.FromResult(CreateThrottledResponse(replica));
             }, enableBarrierEarlyYieldOn429: true);
 
-            (bool isSuccess, StoreResponse throttledResponse) = await InvokeReadBarrier(
+            var barrier = InvokeReadBarrier(
                 reader, request, useOldBarrier, readMode: (ReadMode)readMode);
+            firstReplica.SetResult(CreateThrottledResponse(0));
+            (bool isSuccess, StoreResponse throttledResponse) = await barrier;
             Assert.IsFalse(isSuccess);
             Assert.AreEqual((int)StatusCodes.TooManyRequests, throttledResponse.Status);
+            Assert.AreEqual("100", throttledResponse.Headers[HttpConstants.HttpHeaders.RetryAfterInMilliseconds]);
+            if (globalOnly && !BarrierRequestHelper.IsReadBarrierEarlyCompletionEnabled)
+            {
+                CollectionAssert.AreEqual(new[] { 2, 1, 1 }, calls,
+                    "Full-batch mode stops the sequential poll after its first valid result.");
+                return;
+            }
+
             int expectedCalls = globalOnly ? 2 : 1;
             CollectionAssert.AreEqual(new[] { expectedCalls, expectedCalls, expectedCalls }, calls);
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task ReadBarrier_ObservedLeaseLossRequiresPrimaryConfirmationDespiteSecondaryProof(
+            bool useOldBarrier,
+            bool exceptionless)
+        {
+            using DocumentServiceRequest request = CreateBarrierQuorumRequest();
+            int primaryCalls = 0;
+            QuorumReader reader = CreateOrderedBarrierReader((uri, barrierRequest) =>
+            {
+                if (uri.AbsoluteUri.EndsWith("/0p/", StringComparison.Ordinal))
+                {
+                    primaryCalls++;
+                    Assert.IsTrue(barrierRequest.RequestContext.ForceRefreshAddressCache);
+                    return Task.FromException<StoreResponse>(new LeaseNotFoundException());
+                }
+
+                if (GetBarrierReplicaIndex(uri) == 0)
+                {
+                    return exceptionless ? Task.FromResult(CreateBarrierLeaseNotFoundResponse())
+                        : Task.FromException<StoreResponse>(new LeaseNotFoundException());
+                }
+
+                return Task.FromResult(CreateBarrierQuorumResponse());
+            });
+
+            GoneException primaryFailure = await Assert.ThrowsExceptionAsync<GoneException>(
+                () => InvokeReadBarrier(reader, request, useOldBarrier, globalCommittedLsn: -1));
+            Assert.AreEqual(SubStatusCodes.LeaseNotFound, primaryFailure.GetSubStatus());
+            Assert.AreEqual(1, primaryCalls);
         }
 
         [DataTestMethod]
@@ -3584,6 +3673,7 @@ namespace Microsoft.Azure.Documents
             Splitting,
             Gone,
             LeaseNotFound,
+            UnavailableResponse,
             CanceledTask,
             OperationCanceled,
             RangeGone,

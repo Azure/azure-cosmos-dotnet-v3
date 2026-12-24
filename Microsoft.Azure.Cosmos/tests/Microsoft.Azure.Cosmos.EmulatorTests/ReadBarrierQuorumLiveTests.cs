@@ -247,6 +247,94 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 $"MissingGlobal={missingGlobalEvidence}; LateOutcome={lateOutcome}; Heads={scenario.HeadResponses}; ThirdDisposals={scenario.ThirdDisposals}; ThirdRequestDisposals={scenario.ThirdRequestDisposals}; LateRefreshes={lateRefreshes}; Runtime={Environment.Version}");
         }
 
+        [TestMethod]
+        public async Task BoundedStalenessReadCompletesOnSecondRoundWithRedundantReplyPending()
+        {
+            ToDoActivity item = ToDoActivity.CreateRandomToDoActivity();
+            Cosmos.PartitionKey partitionKey = new Cosmos.PartitionKey(item.pk);
+            await this.container.CreateItemAsync(item, partitionKey);
+            Dictionary<Uri, (int index, int calls)> replicas = new Dictionary<Uri, (int index, int calls)>();
+            TaskCompletionSource<bool> thirdHeld = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> releaseThird = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> thirdDisposed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int itemReads = 0;
+            int primaryHeads = 0;
+            long targetLsn = -1;
+            async Task<StoreResponse> ObserveAsync(Uri address, DocumentServiceRequest request, StoreResponse response)
+            {
+                if (request.OperationType == OperationType.Read && request.ResourceAddress?.Contains(item.id) == true)
+                {
+                    int readIndex = Interlocked.Increment(ref itemReads);
+                    Interlocked.CompareExchange(ref targetLsn, response.LSN, -1);
+                    response.Headers.Set(WFConstants.BackendHeaders.LocalLSN,
+                        (readIndex == 1 ? targetLsn : targetLsn - 1).ToString(CultureInfo.InvariantCulture));
+                    response.Headers.Set(WFConstants.BackendHeaders.ItemLSN, targetLsn.ToString(CultureInfo.InvariantCulture));
+                }
+                else if (request.OperationType == OperationType.Head)
+                {
+                    if (address.AbsolutePath.TrimEnd('/').EndsWith("p", StringComparison.Ordinal))
+                    {
+                        Interlocked.Increment(ref primaryHeads);
+                        return response;
+                    }
+
+                    (int index, int calls) replica;
+                    lock (replicas)
+                    {
+                        replica = replicas.TryGetValue(address, out var previous)
+                            ? (previous.index, previous.calls + 1) : (replicas.Count, 1);
+                        replicas[address] = replica;
+                    }
+
+                    bool qualifies = replica.index == 0 || (replica.index == 1 && replica.calls > 1);
+                    response.Headers.Set(WFConstants.BackendHeaders.LocalLSN,
+                        (qualifies ? targetLsn : targetLsn - 1).ToString(CultureInfo.InvariantCulture));
+                    if (replica.calls == 2 && replica.index == 2)
+                    {
+                        response.ResponseBody = new DisposalObserver(response.ResponseBody ?? Stream.Null, () => thirdDisposed.TrySetResult(true));
+                        thirdHeld.TrySetResult(true);
+                        await releaseThird.Task;
+                    }
+                }
+
+                return response;
+            }
+
+            using CosmosClient client = new CosmosClient(this.connectionString, new CosmosClientOptions
+            {
+                ConnectionMode = ConnectionMode.Direct,
+                ConsistencyLevel = Cosmos.ConsistencyLevel.BoundedStaleness,
+                ApplicationPreferredRegions = new[] { this.replicaTestRegion },
+                TransportClientHandlerFactory = transport => new ResponseObserverTransport(transport, ObserveAsync),
+            });
+            client.DocumentClient.ConnectionPolicy.EnableReadRequestsFallback = false;
+            using CancellationTokenSource cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            Task<ItemResponse<ToDoActivity>> read = client.GetContainer(this.database.Id, this.container.Id)
+                .ReadItemAsync<ToDoActivity>(item.id, partitionKey, cancellationToken: cancellation.Token);
+            try
+            {
+                await thirdHeld.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                ItemResponse<ToDoActivity> result = await read.WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.AreEqual(item.id, result.Resource.id);
+                Assert.IsTrue(targetLsn > 0);
+                Assert.AreEqual(0, primaryHeads);
+                lock (replicas)
+                {
+                    CollectionAssert.AreEqual(new[] { 2, 2, 2 }, replicas.Values.Select(replica => replica.calls).ToArray());
+                }
+            }
+            finally
+            {
+                releaseThird.TrySetResult(true);
+                if (!read.IsCompleted)
+                {
+                    cancellation.Cancel();
+                }
+            }
+
+            await thirdDisposed.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+
         public enum LateReplicaOutcome
         {
             Success,

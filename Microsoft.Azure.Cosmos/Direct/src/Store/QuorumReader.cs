@@ -660,13 +660,13 @@ namespace Microsoft.Azure.Documents
                 //pivot to primary if any 410/1022 seen
                 if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
                 {
-                    bool isPrimarySuccess = await this.TryPrimaryOnlyReadBarrierAsync(
+                    var primary = await this.TryPrimaryOnlyReadBarrierAsync(
                         barrierRequest,
                         requiresValidLsn: true,
                         readBarrierLsn: readBarrierLsn,
                         targetGlobalCommittedLSN: targetGlobalCommittedLSN);
 
-                    if (isPrimarySuccess)
+                    if (primary.isSatisfied)
                     {
                         return (true, null);
                     }
@@ -708,13 +708,13 @@ namespace Microsoft.Azure.Documents
                     // pivot to primary if any 410/1022 seen
                     if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
                     {
-                        bool isPrimarySuccess = await this.TryPrimaryOnlyReadBarrierAsync(
+                        var primary = await this.TryPrimaryOnlyReadBarrierAsync(
                             barrierRequest,
                             requiresValidLsn: true,
                             readBarrierLsn: readBarrierLsn,
                             targetGlobalCommittedLSN: targetGlobalCommittedLSN);
 
-                        if (isPrimarySuccess)
+                        if (primary.isSatisfied)
                         {
                             return (true, null);
                         }
@@ -791,19 +791,22 @@ namespace Microsoft.Azure.Documents
                 hasConvergedOnLSN = round.hasLocalQuorum;
                 maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, round.maxGlobalCommittedLsn);
 
+                SubStatusCodes? primaryProgress = null;
                 //pivot to primary if any 410/1022 seen
                 if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
                 {
-                    bool isPrimarySuccess = await this.TryPrimaryOnlyReadBarrierAsync(
+                    var primary = await this.TryPrimaryOnlyReadBarrierAsync(
                         barrierRequest,
                         requiresValidLsn: !hasConvergedOnLSN,
                         readBarrierLsn: readBarrierLsn,
                         targetGlobalCommittedLSN: targetGlobalCommittedLSN);
 
-                    if (isPrimarySuccess)
+                    if (primary.isSatisfied)
                     {
                         return (true, null);
                     }
+
+                    primaryProgress = primary.progress;
                 }
 
                 TimeSpan previousBarrierRequestLatency = barrierRequestStopWatch.Elapsed;
@@ -815,7 +818,8 @@ namespace Microsoft.Azure.Documents
                     previousBarrierRequestLatency,
                     responses,
                     defaultBarrierRequestDelays[readBarrierRetryCount],
-                    out TimeSpan maxDelay);
+                    out TimeSpan maxDelay,
+                    primaryProgress);
 
                 readBarrierRetryCount++;
                 if (readBarrierRetryCount >= defaultBarrierRequestDelays.Length || remainingDelay <= TimeSpan.Zero)
@@ -847,16 +851,19 @@ namespace Microsoft.Azure.Documents
             long targetGlobalLsn, ReadMode readMode, bool localQuorumEstablished = false)
         {
             request.RequestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
+            // An observed lease loss requires primary confirmation even if other replies prove quorum.
             bool IsSatisfied(IList<ReferenceCountedDisposable<StoreResult>> replies) =>
+                !BarrierRequestHelper.IsGoneLeaseNotFound(replies) &&
                 GetReadBarrierProgress(replies, readQuorum, targetLsn, targetGlobalLsn, localQuorumEstablished).isSatisfied;
 
             IList<ReferenceCountedDisposable<StoreResult>> responses = await this.storeReader.ReadMultipleReplicaAsync(
                 request, includePrimary: allowPrimary, replicaCountToRead: localQuorumEstablished ? 1 : readQuorum,
                 requiresValidLsn: !localQuorumEstablished, useSessionToken: false, readMode: readMode,
                 forceReadAll: !localQuorumEstablished,
-                shouldStopReadBarrier: BarrierRequestHelper.IsReadBarrierEarlyCompletionEnabled ? IsSatisfied : null);
+                shouldStopReadBarrier: IsSatisfied);
             var progress = GetReadBarrierProgress(responses, readQuorum, targetLsn, targetGlobalLsn, localQuorumEstablished);
-            return (new StoreResultList(responses), progress.isSatisfied, progress.hasLocalQuorum, progress.maxGlobalCommittedLsn);
+            return (new StoreResultList(responses), progress.isSatisfied && !BarrierRequestHelper.IsGoneLeaseNotFound(responses),
+                progress.hasLocalQuorum, progress.maxGlobalCommittedLsn);
         }
 
         private bool TryGetThrottledBarrierResponse(IList<ReferenceCountedDisposable<StoreResult>> responses, out StoreResponse throttled)
@@ -1008,7 +1015,7 @@ namespace Microsoft.Azure.Documents
         /// Primary-only barrier check: if primary is also 410/1022, we bail out by rethrowing the original exception.
         /// Adds a single forced-address-refresh retry to handle stale primary mapping in the SDK.
         /// </summary>
-        private async Task<bool> TryPrimaryOnlyReadBarrierAsync(
+        private async Task<(bool isSatisfied, SubStatusCodes? progress)> TryPrimaryOnlyReadBarrierAsync(
             DocumentServiceRequest barrierRequest,
             bool requiresValidLsn,
             long readBarrierLsn,
@@ -1047,7 +1054,9 @@ namespace Microsoft.Azure.Documents
 
                 bool hasRequiredLsn = !requiresValidLsn || readBarrierLsn <= 0 || primaryResult.Target.LSN >= readBarrierLsn;
                 bool hasRequiredGlobalCommittedLsn = targetGlobalCommittedLSN <= 0 || primaryResult.Target.GlobalCommittedLSN >= targetGlobalCommittedLSN;
-                return (hasRequiredLsn && hasRequiredGlobalCommittedLsn);
+                return (hasRequiredLsn && hasRequiredGlobalCommittedLsn,
+                    !hasRequiredGlobalCommittedLsn && primaryResult.Target.StatusCode == StatusCodes.NoContent
+                        ? primaryResult.Target.SubStatusCode : null);
             }
         }
 

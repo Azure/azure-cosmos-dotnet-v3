@@ -223,6 +223,7 @@ namespace Microsoft.Azure.Documents
                 resolveApiResults, entity.RequestContext.FailedEndpoints, this.isReplicaAddressValidationEnabled).GetEnumerator();
             bool useLocalLsnBasedHeaders = this.canUseLocalLSNBasedHeaders && readMode != ReadMode.Strong;
             bool isReadBarrier = shouldStopReadBarrier != null;
+            bool useEarlyCompletion = isReadBarrier && BarrierRequestHelper.IsReadBarrierEarlyCompletionEnabled;
             int replicasToRead = replicaCountToRead;
 
             string clientVersion = entity.Headers[HttpConstants.HttpHeaders.Version];
@@ -235,13 +236,17 @@ namespace Microsoft.Azure.Documents
             Exception cancellationException = null;
             Exception exceptionToThrow = null;
             Exception deferredException = null;
+            int deferredExceptionDispatchOrder = int.MaxValue;
+            int nextDispatchOrder = 0;
+            int firstThrottledDispatchOrder = int.MaxValue;
+            int firstThrottledResponseIndex = 0;
             SubStatusCodes subStatusCodeForException = SubStatusCodes.Unknown;
             DocumentServiceRequestContext requestContext = entity.RequestContext;
             int backgroundRefreshStarted = requestContext.PerformedBackgroundAddressRefresh ? 1 : 0;
             void StartBackgroundAddressRefresh(DocumentServiceRequest request)
             {
                 if (!requestContext.PerformedBackgroundAddressRefresh &&
-                    (!isReadBarrier || Interlocked.CompareExchange(ref backgroundRefreshStarted, 1, 0) == 0))
+                    (!useEarlyCompletion || Interlocked.CompareExchange(ref backgroundRefreshStarted, 1, 0) == 0))
                 {
                     requestContext.PerformedBackgroundAddressRefresh = true;
                     this.addressSelector.StartBackgroundAddressRefresh(request);
@@ -250,17 +255,19 @@ namespace Microsoft.Azure.Documents
 
             void ObserveRedundantRead(
                 Task<(StoreResponse response, DateTime endTime)> readTask,
-                (TransportAddressUri uri, DateTime startTime, DocumentServiceRequest snapshot) replica)
+                TransportAddressUri uri,
+                DateTime startTime,
+                DocumentServiceRequest snapshot)
             {
                 readTask.ContinueWith(completed =>
                 {
-                    using DocumentServiceRequest snapshot = replica.snapshot;
+                    using DocumentServiceRequest ownedSnapshot = snapshot;
                     using ReferenceCountedDisposable<StoreResult> result = GetReplicaResult(
-                        completed, snapshot, replica.uri, replica.startTime, requiresValidLsn,
+                        completed, ownedSnapshot, uri, startTime, requiresValidLsn,
                         useLocalLsnBasedHeaders, replicaHealthStatuses, out _);
                     if (result != null && RequiresAddressRefresh(result.Target))
                     {
-                        StartBackgroundAddressRefresh(snapshot);
+                        StartBackgroundAddressRefresh(ownedSnapshot);
                     }
                 }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).ContinueWith(
                     cleanup => DefaultTrace.TraceWarning("Read-barrier cleanup failed: {0}", cleanup.Exception),
@@ -272,9 +279,9 @@ namespace Microsoft.Azure.Documents
             // Loop until we have the read quorum number of valid responses or if we have read all the replicas
             while (replicasToRead > 0 && uriEnumerator.MoveNext())
             {
-                requestContext.TimeoutHelper.ThrowGoneIfElapsed(isReadBarrier
+                requestContext.TimeoutHelper.ThrowGoneIfElapsed(useEarlyCompletion
                     ? SubStatusCodes.Server_ReadBarrierFailed : SubStatusCodes.TimeoutGenerated410);
-                Dictionary<Task<(StoreResponse response, DateTime endTime)>, (TransportAddressUri uri, DateTime startTime, DocumentServiceRequest snapshot)> readStoreTasks = new();
+                Dictionary<Task<(StoreResponse response, DateTime endTime)>, (TransportAddressUri uri, DateTime startTime, DocumentServiceRequest snapshot, int dispatchOrder)> readStoreTasks = new();
                 CancellationTokenSource stopWaiting = null;
                 Task deadline = null;
                 try
@@ -282,17 +289,17 @@ namespace Microsoft.Azure.Documents
                     do
                     {
                         DocumentServiceRequest snapshot = null;
-                        if (isReadBarrier)
+                        if (useEarlyCompletion)
                         {
                             snapshot = entity.Clone();
                             snapshot.RequestContext.RegionName = requestContext.RegionName;
                         }
 
                         readStoreTasks.Add(this.ReadFromStoreAsync(uriEnumerator.Current, snapshot ?? entity),
-                            (uriEnumerator.Current, DateTime.UtcNow, snapshot));
+                            (uriEnumerator.Current, DateTime.UtcNow, snapshot, nextDispatchOrder++));
                     } while ((forceReadAll || readStoreTasks.Count < replicasToRead) && uriEnumerator.MoveNext());
 
-                    if (!isReadBarrier)
+                    if (!useEarlyCompletion)
                     {
                         try
                         {
@@ -326,10 +333,10 @@ namespace Microsoft.Azure.Documents
 
                     // Batch reads use dispatch order; barriers use completion order.
                     var dispatched = readStoreTasks.Keys.GetEnumerator();
-                    while (isReadBarrier ? readStoreTasks.Count > 0 : dispatched.MoveNext())
+                    while (useEarlyCompletion ? readStoreTasks.Count > 0 : dispatched.MoveNext())
                     {
                         Task<(StoreResponse response, DateTime endTime)> completed;
-                        if (isReadBarrier)
+                        if (useEarlyCompletion)
                         {
                             var next = Task.WhenAny(readStoreTasks.Keys);
                             if (!next.IsCompleted)
@@ -353,7 +360,7 @@ namespace Microsoft.Azure.Documents
                         }
 
                         var replica = readStoreTasks[completed];
-                        if (isReadBarrier)
+                        if (useEarlyCompletion)
                         {
                             readStoreTasks.Remove(completed);
                         }
@@ -364,7 +371,7 @@ namespace Microsoft.Azure.Documents
                         {
                             result = GetReplicaResult(completed, entity, replica.uri, replica.startTime,
                                 requiresValidLsn, useLocalLsnBasedHeaders, replicaHealthStatuses, out Exception exception);
-                            if (isReadBarrier && exception != null)
+                            if (useEarlyCompletion && exception != null)
                             {
                                 exceptionToThrow = exception;
                                 subStatusCodeForException = (exception as DocumentClientException)?.GetSubStatus() ?? SubStatusCodes.Unknown;
@@ -377,11 +384,17 @@ namespace Microsoft.Azure.Documents
                                 continue;
                             }
                         }
-                        catch (Exception failure) when (isReadBarrier && (
+                        catch (Exception failure) when (useEarlyCompletion && (
                             failure is FormatException || failure is OverflowException ||
                             failure is ArgumentException || failure is DocumentClientException))
                         {
-                            deferredException ??= failure;
+                            // If proof never arrives, preserve the batch reader's dispatch-order precedence.
+                            if (replica.dispatchOrder < deferredExceptionDispatchOrder)
+                            {
+                                deferredException = failure;
+                                deferredExceptionDispatchOrder = replica.dispatchOrder;
+                            }
+
                             DefaultTrace.TraceWarning("Read-barrier response from {0} cannot contribute to quorum: {1}", replica.uri, failure);
                             continue;
                         }
@@ -395,6 +408,13 @@ namespace Microsoft.Azure.Documents
                                     || (storeResult.SessionToken != null && requestSessionToken.IsValid(storeResult.SessionToken))
                                     || (!enforceSessionCheck && storeResult.StatusCode != StatusCodes.NotFound))
                                 {
+                                    if (useEarlyCompletion && storeResult.StatusCode == StatusCodes.TooManyRequests &&
+                                        replica.dispatchOrder < firstThrottledDispatchOrder)
+                                    {
+                                        firstThrottledDispatchOrder = replica.dispatchOrder;
+                                        firstThrottledResponseIndex = storeResultList.Count;
+                                    }
+
                                     storeResultList.Add(result.TryAddReference());
                                 }
 
@@ -417,7 +437,7 @@ namespace Microsoft.Azure.Documents
                             }
                         }
 
-                        if (isReadBarrier && shouldStopReadBarrier(storeResultList.GetValue()))
+                        if (useEarlyCompletion && shouldStopReadBarrier(storeResultList.GetValue()))
                         {
                             requestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
                             return new ReadReplicaResult(false, storeResultList.GetValueAndDereference());
@@ -429,11 +449,12 @@ namespace Microsoft.Azure.Documents
                     stopWaiting?.Cancel();
                     stopWaiting?.Dispose();
                     // RNTBD has no non-timeout per-call cancellation; retain ownership until completion.
-                    if (isReadBarrier)
+                    if (useEarlyCompletion)
                     {
-                        foreach (var replica in readStoreTasks)
+                        foreach (var read in readStoreTasks)
                         {
-                            ObserveRedundantRead(replica.Key, replica.Value);
+                            var replica = read.Value;
+                            ObserveRedundantRead(read.Key, replica.uri, replica.startTime, replica.snapshot);
                         }
                     }
                 }
@@ -446,15 +467,22 @@ namespace Microsoft.Azure.Documents
                 }
 
                 // A count of replies is not proof; a barrier may need to poll another replica.
-                replicasToRead = Math.Max(isReadBarrier ? 1 : 0, replicaCountToRead - storeResultList.Count);
+                replicasToRead = Math.Max(useEarlyCompletion ? 1 : 0, replicaCountToRead - storeResultList.Count);
             }
 
-            if (isReadBarrier)
+            if (useEarlyCompletion)
             {
                 requestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
                 if (deferredException != null)
                 {
                     ExceptionDispatchInfo.Capture(deferredException).Throw();
+                }
+
+                // An all-429 barrier yields the first dispatched response's retry-after.
+                IList<ReferenceCountedDisposable<StoreResult>> responses = storeResultList.GetValue();
+                if (firstThrottledResponseIndex > 0 && responses.All(response => response.Target.StatusCode == StatusCodes.TooManyRequests))
+                {
+                    (responses[0], responses[firstThrottledResponseIndex]) = (responses[firstThrottledResponseIndex], responses[0]);
                 }
             }
 

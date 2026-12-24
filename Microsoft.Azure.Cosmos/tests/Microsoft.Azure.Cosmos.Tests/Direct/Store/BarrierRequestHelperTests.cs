@@ -220,6 +220,24 @@ namespace Microsoft.Azure.Documents
             Assert.AreEqual(expectedDelay, actualDelay);
         }
 
+        [TestMethod]
+        public void ValidateDelayUsesPrimaryWhenItIsCloserToGlobalTarget()
+        {
+            StoreResponse secondary = new StoreResponse
+            {
+                Status = (int)StatusCodes.NoContent,
+                Headers = new DictionaryNameValueCollection
+                {
+                    { WFConstants.BackendHeaders.SubStatus, ((int)SubStatusCodes.MissedTargetGlobalCommittedLsnOver10000).ToString() },
+                },
+            };
+            using ReferenceCountedDisposable<StoreResult> result = StoreResult.CreateForTesting(secondary);
+            TimeSpan minimumDelay = TimeSpan.FromMilliseconds(30);
+            Assert.IsTrue(BarrierRequestHelper.ShouldDelayBetweenHeadRequests(
+                TimeSpan.Zero, new[] { result }, minimumDelay, out TimeSpan delay, SubStatusCodes.MissedTargetGlobalCommittedLsn));
+            Assert.AreEqual(minimumDelay, delay);
+        }
+
         private static IEnumerable<object[]> GetValidateDelayBetweenBarrierRequestsTestData()
         {
             return new List<object[]>()
