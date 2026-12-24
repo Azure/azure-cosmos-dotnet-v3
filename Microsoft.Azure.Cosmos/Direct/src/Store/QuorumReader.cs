@@ -644,44 +644,29 @@ namespace Microsoft.Azure.Documents
 
             while (readBarrierRetryCount-- > 0) // Retry loop
             {
-                barrierRequest.RequestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
-                using StoreResultList disposableResponses = new(await this.storeReader.ReadMultipleReplicaAsync(
-                    barrierRequest,
-                    includePrimary: allowPrimary,
-                    replicaCountToRead: readQuorum,
-                    requiresValidLsn: true,
-                    useSessionToken: false,
-                    readMode: readMode,
-                    checkMinLSN: false,
-                    forceReadAll: true));
+                var round = await this.ReadBarrierRoundAsync(barrierRequest, allowPrimary, readQuorum, readBarrierLsn, targetGlobalCommittedLSN, readMode);
+                using StoreResultList disposableResponses = round.responses;
                 IList<ReferenceCountedDisposable<StoreResult>> responses = disposableResponses.Value;
-                // Check if all replicas returned 429
-                if (responses.Count > 0 && responses.All(response => response.Target.StatusCode == StatusCodes.TooManyRequests))
+                if (round.isSatisfied)
                 {
-                    DefaultTrace.TraceInformation(
-                                    "WaitForReadBarrierOldAsync: All replicas returned 429 Too Many Requests. Yielding early to ResourceThrottleRetryPolicy.. StatusCode: {0}, SubStatusCode: {1}, PkRangeId :{2}.",
-                                     responses[0].Target.StatusCode,
-                                     responses[0].Target.SubStatusCode,
-                                     responses[0].Target.PartitionKeyRangeId);
+                    return (true, null);
+                }
 
-                    if (this.enableBarrierEarlyYieldOn429)
-                    {
-                        return (false, responses.First().Target.ToResponse()); // Return the first 429 response
-                    }
+                if (this.TryGetThrottledBarrierResponse(responses, out StoreResponse throttled))
+                {
+                    return (false, throttled);
                 }
 
                 //pivot to primary if any 410/1022 seen
                 if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
                 {
-                    bool isPrimarySuccess = await this.TryPrimaryOnlyReadBarrierAsync(
+                    var primary = await this.TryPrimaryOnlyReadBarrierAsync(
                         barrierRequest,
                         requiresValidLsn: true,
                         readBarrierLsn: readBarrierLsn,
-                        targetGlobalCommittedLSN: targetGlobalCommittedLSN,
-                        readQuorum: readQuorum,
-                        readMode: readMode);
+                        targetGlobalCommittedLSN: targetGlobalCommittedLSN);
 
-                    if (isPrimarySuccess)
+                    if (primary.isSatisfied)
                     {
                         return (true, null);
                     }
@@ -691,14 +676,7 @@ namespace Microsoft.Azure.Documents
                     continue;
                 }
 
-                long maxGlobalCommittedLsnInResponses = responses.Count > 0 ? responses.Max(response => response.Target.GlobalCommittedLSN) : 0;
-                if ((responses.Count(response => response.Target.LSN >= readBarrierLsn) >= readQuorum) &&
-                    (!(targetGlobalCommittedLSN > 0) || maxGlobalCommittedLsnInResponses >= targetGlobalCommittedLSN))
-                {
-                    return (true, null);
-                }
-
-                maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, maxGlobalCommittedLsnInResponses);
+                maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, round.maxGlobalCommittedLsn);
 
                 //only refresh on first barrier call, set to false for subsequent attempts.
                 barrierRequest.RequestContext.ForceRefreshAddressCache = false;
@@ -719,30 +697,24 @@ namespace Microsoft.Azure.Documents
             {
                 while (readBarrierRetryCountMultiRegion-- > 0)
                 {
-                    barrierRequest.RequestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
-                    using StoreResultList disposableResponses = new(await this.storeReader.ReadMultipleReplicaAsync(
-                        barrierRequest,
-                        includePrimary: allowPrimary,
-                        replicaCountToRead: readQuorum,
-                        requiresValidLsn: true,
-                        useSessionToken: false,
-                        readMode: readMode,
-                        checkMinLSN: false,
-                        forceReadAll: true));
+                    var round = await this.ReadBarrierRoundAsync(barrierRequest, allowPrimary, readQuorum, readBarrierLsn, targetGlobalCommittedLSN, readMode);
+                    using StoreResultList disposableResponses = round.responses;
                     IList<ReferenceCountedDisposable<StoreResult>> responses = disposableResponses.Value;
+                    if (round.isSatisfied)
+                    {
+                        return (true, null);
+                    }
 
                     // pivot to primary if any 410/1022 seen
                     if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
                     {
-                        bool isPrimarySuccess = await this.TryPrimaryOnlyReadBarrierAsync(
+                        var primary = await this.TryPrimaryOnlyReadBarrierAsync(
                             barrierRequest,
                             requiresValidLsn: true,
                             readBarrierLsn: readBarrierLsn,
-                            targetGlobalCommittedLSN: targetGlobalCommittedLSN,
-                            readQuorum: readQuorum,
-                            readMode: readMode);
+                            targetGlobalCommittedLSN: targetGlobalCommittedLSN);
 
-                        if (isPrimarySuccess)
+                        if (primary.isSatisfied)
                         {
                             return (true, null);
                         }
@@ -759,14 +731,7 @@ namespace Microsoft.Azure.Documents
                         continue;
                     }
 
-                    long maxGlobalCommittedLsnInResponses = responses.Count > 0 ? responses.Max(response => response.Target.GlobalCommittedLSN) : 0;
-                    if ((responses.Count(response => response.Target.LSN >= readBarrierLsn) >= readQuorum) &&
-                        maxGlobalCommittedLsnInResponses >= targetGlobalCommittedLSN)
-                    {
-                        return (true, null);
-                    }
-
-                    maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, maxGlobalCommittedLsnInResponses);
+                    maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, round.maxGlobalCommittedLsn);
 
                     //trace on last retry.
                     if (readBarrierRetryCountMultiRegion == 0)
@@ -808,113 +773,147 @@ namespace Microsoft.Azure.Documents
             int readBarrierRetryCount = 0;
             while(readBarrierRetryCount < defaultBarrierRequestDelays.Length && remainingDelay >= TimeSpan.Zero) // Retry loop
             {
-                barrierRequest.RequestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
                 ValueStopwatch barrierRequestStopWatch = ValueStopwatch.StartNew();
-                using StoreResultList disposableResponses = new(await this.storeReader.ReadMultipleReplicaAsync(
-                    barrierRequest,
-                    includePrimary: allowPrimary,
-                    replicaCountToRead: hasConvergedOnLSN ? 1 : readQuorum, // for GCLSN a single replica is sufficient
-                    requiresValidLsn: !hasConvergedOnLSN,
-                    useSessionToken: false,
-                    readMode: readMode,
-                    checkMinLSN: false,
-                    forceReadAll: !hasConvergedOnLSN)); // for GCLSN a single replica is sufficient - and requests should be issued sequentially
+                var round = await this.ReadBarrierRoundAsync(barrierRequest, allowPrimary, readQuorum,
+                    readBarrierLsn, targetGlobalCommittedLSN, readMode, hasConvergedOnLSN);
                 barrierRequestStopWatch.Stop();
+                using StoreResultList disposableResponses = round.responses;
                 IList<ReferenceCountedDisposable<StoreResult>> responses = disposableResponses.Value;
-                // Check if all replicas returned 429
-                if (responses.Count > 0 && responses.All(response => response.Target.StatusCode == StatusCodes.TooManyRequests))
-                {
-                    DefaultTrace.TraceInformation(
-                                "WaitForReadBarrierNewAsync: All replicas returned 429 Too Many Requests. Yielding early to ResourceThrottleRetryPolicy. StatusCode: {0}, SubStatusCode: {1}, PkRangeId :{2}.",
-                                     responses[0].Target.StatusCode,
-                                     responses[0].Target.SubStatusCode,
-                                     responses[0].Target.PartitionKeyRangeId);
-                    if (this.enableBarrierEarlyYieldOn429)
-                    {
-                        return (false, responses.First().Target.ToResponse());  // Yield early if all replicas return 429
-                    }
-                }
-
-
-                TimeSpan previousBarrierRequestLatency = barrierRequestStopWatch.Elapsed;
-
-                //pivot to primary if any 410/1022 seen
-                if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
-                {
-                    bool isPrimarySuccess = await this.TryPrimaryOnlyReadBarrierAsync(
-                        barrierRequest,
-                        requiresValidLsn: !hasConvergedOnLSN,
-                        readBarrierLsn: readBarrierLsn,
-                        targetGlobalCommittedLSN: targetGlobalCommittedLSN,
-                        readQuorum: readQuorum,
-                        readMode: readMode);
-
-                    if (isPrimarySuccess)
-                    {
-                        return (true, null);
-                    }
-
-                    barrierRequest.RequestContext.ForceRefreshAddressCache = false;
-                }
-                else
-                {
-                    int readBarrierLsnReachedCount = 0;
-                    long maxGlobalCommittedLsnInResponses = 0;
-                    foreach(ReferenceCountedDisposable<StoreResult> response in responses)
-                    {
-                        maxGlobalCommittedLsnInResponses = Math.Max(maxGlobalCommittedLsnInResponses, response.Target.GlobalCommittedLSN);
-                        if (!hasConvergedOnLSN && response.Target.LSN >= readBarrierLsn)
-                        {
-                            readBarrierLsnReachedCount++;
-                        }
-                    }
-
-                    if (!hasConvergedOnLSN && readBarrierLsnReachedCount >= readQuorum)
-                    {
-                        hasConvergedOnLSN = true;
-                    }
-
-                if (hasConvergedOnLSN &&
-                    (targetGlobalCommittedLSN <= 0 || maxGlobalCommittedLsnInResponses >= targetGlobalCommittedLSN))
+                if (round.isSatisfied)
                 {
                     return (true, null);
                 }
 
-                    maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, maxGlobalCommittedLsnInResponses);
+                if (this.TryGetThrottledBarrierResponse(responses, out StoreResponse throttled))
+                {
+                    return (false, throttled);
+                }
+                hasConvergedOnLSN = round.hasLocalQuorum;
+                maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, round.maxGlobalCommittedLsn);
 
-                    //only refresh on first barrier call, set to false for subsequent attempts.
-                    barrierRequest.RequestContext.ForceRefreshAddressCache = false;
+                SubStatusCodes? primaryProgress = null;
+                //pivot to primary if any 410/1022 seen
+                if (BarrierRequestHelper.IsGoneLeaseNotFound(responses))
+                {
+                    var primary = await this.TryPrimaryOnlyReadBarrierAsync(
+                        barrierRequest,
+                        requiresValidLsn: !hasConvergedOnLSN,
+                        readBarrierLsn: readBarrierLsn,
+                        targetGlobalCommittedLSN: targetGlobalCommittedLSN);
 
-                    bool shouldDelay = BarrierRequestHelper.ShouldDelayBetweenHeadRequests(
-                        previousBarrierRequestLatency,
-                        responses,
-                        defaultBarrierRequestDelays[readBarrierRetryCount],
-                        out TimeSpan maxDelay);
-
-                    readBarrierRetryCount++;
-                    if (readBarrierRetryCount >= defaultBarrierRequestDelays.Length || remainingDelay <= TimeSpan.Zero)
+                    if (primary.isSatisfied)
                     {
-                        //trace on last retry.
-                        DefaultTrace.TraceInformation(
-                            "QuorumReader: WaitForReadBarrierAsync - Last barrier request. ReadMode: {0}, " +
-                                "HasLSNConverged: {1}, BarrierRequestRetryCount: {2}, Responses: {3}",
-                            readMode,
-                            hasConvergedOnLSN,
-                            readBarrierRetryCount,
-                            string.Join("; ", responses.Select(r => r.Target)));
+                        return (true, null);
                     }
-                    else if (shouldDelay)
-                    {
-                        TimeSpan delay =maxDelay < remainingDelay ? maxDelay : remainingDelay;
-                        await Task.Delay(delay);
-                        remainingDelay -= delay;
-                    }
+
+                    primaryProgress = primary.progress;
+                }
+
+                TimeSpan previousBarrierRequestLatency = barrierRequestStopWatch.Elapsed;
+
+                //only refresh on first barrier call, set to false for subsequent attempts.
+                barrierRequest.RequestContext.ForceRefreshAddressCache = false;
+
+                bool shouldDelay = BarrierRequestHelper.ShouldDelayBetweenHeadRequests(
+                    previousBarrierRequestLatency,
+                    responses,
+                    defaultBarrierRequestDelays[readBarrierRetryCount],
+                    out TimeSpan maxDelay,
+                    primaryProgress);
+
+                readBarrierRetryCount++;
+                if (readBarrierRetryCount >= defaultBarrierRequestDelays.Length || remainingDelay <= TimeSpan.Zero)
+                {
+                    //trace on last retry.
+                    DefaultTrace.TraceInformation(
+                        "QuorumReader: WaitForReadBarrierAsync - Last barrier request. ReadMode: {0}, " +
+                            "HasLSNConverged: {1}, BarrierRequestRetryCount: {2}, Responses: {3}",
+                        readMode,
+                        hasConvergedOnLSN,
+                        readBarrierRetryCount,
+                        string.Join("; ", responses.Select(r => r.Target)));
+                }
+                else if (shouldDelay)
+                {
+                    TimeSpan delay =maxDelay < remainingDelay ? maxDelay : remainingDelay;
+                    await Task.Delay(delay);
+                    remainingDelay -= delay;
                 }
             }
 
             DefaultTrace.TraceInformation("QuorumReader: WaitForReadBarrierAsync - TargetGlobalCommittedLsn: {0}, MaxGlobalCommittedLsn: {1} ReadMode: {2}, HasLSNConverged:{3}.",
                 targetGlobalCommittedLSN, maxGlobalCommittedLsn, readMode, hasConvergedOnLSN);
             return (false, null);
+        }
+
+        private async Task<(StoreResultList responses, bool isSatisfied, bool hasLocalQuorum, long maxGlobalCommittedLsn)> ReadBarrierRoundAsync(
+            DocumentServiceRequest request, bool allowPrimary, int readQuorum, long targetLsn,
+            long targetGlobalLsn, ReadMode readMode, bool localQuorumEstablished = false)
+        {
+            request.RequestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
+            // An observed lease loss requires primary confirmation even if other replies prove quorum.
+            bool IsSatisfied(IList<ReferenceCountedDisposable<StoreResult>> replies) =>
+                !BarrierRequestHelper.IsGoneLeaseNotFound(replies) &&
+                GetReadBarrierProgress(replies, readQuorum, targetLsn, targetGlobalLsn, localQuorumEstablished).isSatisfied;
+
+            IList<ReferenceCountedDisposable<StoreResult>> responses = await this.storeReader.ReadMultipleReplicaAsync(
+                request, includePrimary: allowPrimary, replicaCountToRead: localQuorumEstablished ? 1 : readQuorum,
+                requiresValidLsn: !localQuorumEstablished, useSessionToken: false, readMode: readMode,
+                forceReadAll: !localQuorumEstablished,
+                shouldStopReadBarrier: IsSatisfied);
+            var progress = GetReadBarrierProgress(responses, readQuorum, targetLsn, targetGlobalLsn, localQuorumEstablished);
+            return (new StoreResultList(responses), progress.isSatisfied && !BarrierRequestHelper.IsGoneLeaseNotFound(responses),
+                progress.hasLocalQuorum, progress.maxGlobalCommittedLsn);
+        }
+
+        private bool TryGetThrottledBarrierResponse(IList<ReferenceCountedDisposable<StoreResult>> responses, out StoreResponse throttled)
+        {
+            throttled = null;
+            if (!this.enableBarrierEarlyYieldOn429 || responses.Count == 0 ||
+                !responses.All(response => response.Target.StatusCode == StatusCodes.TooManyRequests))
+            {
+                return false;
+            }
+
+            DefaultTrace.TraceInformation("Read barrier yielding 429 to ResourceThrottleRetryPolicy. SubStatusCode: {0}, PkRangeId: {1}.",
+                responses[0].Target.SubStatusCode, responses[0].Target.PartitionKeyRangeId);
+            throttled = responses[0].Target.ToResponse();
+            return true;
+        }
+
+        internal static (bool isSatisfied, bool hasLocalQuorum, long maxGlobalCommittedLsn) GetReadBarrierProgress(
+            IList<ReferenceCountedDisposable<StoreResult>> responses,
+            int readQuorum,
+            long readBarrierLsn,
+            long targetGlobalCommittedLsn,
+            bool hasConvergedOnLsn = false)
+        {
+            int replicasAtTarget = 0;
+            long maxGlobalCommittedLsn = -1;
+            foreach (ReferenceCountedDisposable<StoreResult> response in responses)
+            {
+                StoreResult result = response.Target;
+                if (!IsSuccessfulBarrierResponse(result))
+                {
+                    continue;
+                }
+
+                if (result.LSN >= readBarrierLsn)
+                {
+                    replicasAtTarget++;
+                }
+
+                maxGlobalCommittedLsn = Math.Max(maxGlobalCommittedLsn, result.GlobalCommittedLSN);
+            }
+
+            bool hasLocalQuorum = hasConvergedOnLsn || replicasAtTarget >= readQuorum;
+            return (hasLocalQuorum && (targetGlobalCommittedLsn <= 0 || maxGlobalCommittedLsn >= targetGlobalCommittedLsn),
+                hasLocalQuorum, maxGlobalCommittedLsn);
+        }
+
+        private static bool IsSuccessfulBarrierResponse(StoreResult result)
+        {
+            return result.IsValid && result.Exception == null && result.StatusCode < StatusCodes.StartingErrorCode;
         }
 
         private bool IsQuorumMet(
@@ -1016,13 +1015,11 @@ namespace Microsoft.Azure.Documents
         /// Primary-only barrier check: if primary is also 410/1022, we bail out by rethrowing the original exception.
         /// Adds a single forced-address-refresh retry to handle stale primary mapping in the SDK.
         /// </summary>
-        private async Task<bool> TryPrimaryOnlyReadBarrierAsync(
+        private async Task<(bool isSatisfied, SubStatusCodes? progress)> TryPrimaryOnlyReadBarrierAsync(
             DocumentServiceRequest barrierRequest,
             bool requiresValidLsn,
             long readBarrierLsn,
-            long targetGlobalCommittedLSN,
-            int readQuorum,
-            ReadMode readMode)
+            long targetGlobalCommittedLSN)
         {
             // Always force refresh before hitting primary to avoid stale primary selection
             barrierRequest.RequestContext.ForceRefreshAddressCache = true;
@@ -1031,15 +1028,35 @@ namespace Microsoft.Azure.Documents
                 requiresValidLsn: requiresValidLsn,
                 useSessionToken: false))
             {
-                if (!primaryResult.Target.IsValid || BarrierRequestHelper.IsGoneLeaseNotFound(primaryResult.Target))
+                barrierRequest.RequestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
+                if (!IsSuccessfulBarrierResponse(primaryResult.Target))
                 {
-                    // Bail out: propagate the error, do not retry further
-                    ExceptionDispatchInfo.Capture(primaryResult.Target.GetException()).Throw();
+                    if (primaryResult.Target.Exception != null)
+                    {
+                        ExceptionDispatchInfo.Capture(primaryResult.Target.GetException()).Throw();
+                    }
+
+                    StoreResponse primaryResponse = primaryResult.Target.ToResponse();
+                    try
+                    {
+                        TransportClient.ThrowServerException(
+                            barrierRequest.ResourceAddress,
+                            primaryResponse,
+                            primaryResult.Target.StorePhysicalAddress,
+                            Trace.CorrelationManager.ActivityId);
+                    }
+                    finally
+                    {
+                        // The exception factory consumes and disposes an error body.
+                        primaryResponse.ResponseBody = null;
+                    }
                 }
 
-                bool hasRequiredLsn = readBarrierLsn <= 0 || primaryResult.Target.LSN >= readBarrierLsn;
+                bool hasRequiredLsn = !requiresValidLsn || readBarrierLsn <= 0 || primaryResult.Target.LSN >= readBarrierLsn;
                 bool hasRequiredGlobalCommittedLsn = targetGlobalCommittedLSN <= 0 || primaryResult.Target.GlobalCommittedLSN >= targetGlobalCommittedLSN;
-                return (hasRequiredLsn && hasRequiredGlobalCommittedLsn);
+                return (hasRequiredLsn && hasRequiredGlobalCommittedLsn,
+                    !hasRequiredGlobalCommittedLsn && primaryResult.Target.StatusCode == StatusCodes.NoContent
+                        ? primaryResult.Target.SubStatusCode : null);
             }
         }
 

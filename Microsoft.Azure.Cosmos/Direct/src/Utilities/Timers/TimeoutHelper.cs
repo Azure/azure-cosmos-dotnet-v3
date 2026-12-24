@@ -6,6 +6,7 @@ namespace Microsoft.Azure.Documents
 {
     using System;
     using System.Threading;
+    using System.Threading.Tasks;
 
     /// <summary>
     /// Tracks remaining timespan.
@@ -33,6 +34,20 @@ namespace Microsoft.Azure.Documents
         {
             TimeSpan elapsed = DateTime.UtcNow.Subtract(this.startTime);
             return this.timeOut.Subtract(elapsed);
+        }
+
+        internal CancellationToken CancellationToken => this.cancellationToken;
+
+        internal async Task WaitForExpirationAsync(CancellationToken stopWaiting)
+        {
+            TimeSpan remaining;
+            while ((remaining = this.GetRemainingTime()) > TimeSpan.Zero)
+            {
+                int delayMs = (int)Math.Min(int.MaxValue, Math.Ceiling(remaining.TotalMilliseconds));
+                await Task.Delay(delayMs, stopWaiting);
+            }
+
+            stopWaiting.ThrowIfCancellationRequested();
         }
 
         public void ThrowTimeoutIfElapsed(SubStatusCodes subStatusCode = SubStatusCodes.Unknown)

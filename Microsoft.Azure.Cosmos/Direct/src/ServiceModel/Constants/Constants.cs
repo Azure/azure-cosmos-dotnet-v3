@@ -3134,6 +3134,7 @@ namespace Microsoft.Azure.Documents
             public const string TimeoutDetectionOnHighFrequencyTimeLimit = "AZURE_COSMOS_TIMEOUT_DETECTION_ON_HIGH_FREQUENCY_TIME_LIMIT_IN_SECONDS";
             public const string TimeoutDetectionDisabledOnCPUThreshold = "AZURE_COSMOS_TIMEOUT_DETECTION_DISABLED_ON_CPU_THRESHOLD";
             public const string OldBarrierRequestHandlingEnabled = "AZURE_COSMOS_OLD_BARRIER_REQUESTS_HANDLING_ENABLED";
+            public const string ReadBarrierEarlyCompletionEnabled = "AZURE_COSMOS_READ_BARRIER_EARLY_COMPLETION_ENABLED";
             public const string TcpKeepAliveValidation = "AZURE_COSMOS_TCP_KEEPALIVE_VALIDATION";
         }
 

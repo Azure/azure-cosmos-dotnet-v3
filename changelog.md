@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
-- Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
+- [6339](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6339) Reads using Strong or Bounded Staleness consistency no longer wait for or fail because of a redundant replica once enough successful barrier responses prove the required consistency. If lease loss is detected before the barrier completes, the SDK still refreshes addresses and checks the primary. Set `AZURE_COSMOS_READ_BARRIER_EARLY_COMPLETION_ENABLED=false` before starting the application to restore full-batch waiting.
+- [6237](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6237) Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
 
 #### Other Changes
 

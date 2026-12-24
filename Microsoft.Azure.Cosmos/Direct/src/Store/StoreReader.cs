@@ -6,8 +6,11 @@ namespace Microsoft.Azure.Documents
     using System;
     using System.Collections.Generic;
     using System.Globalization;
+    using System.Linq;
     using System.Net;
     using System.Runtime.CompilerServices;
+    using System.Runtime.ExceptionServices;
+    using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Core.Trace;
 
@@ -53,6 +56,7 @@ namespace Microsoft.Azure.Documents
         /// <param name="readMode"> Read mode </param>
         /// <param name="checkMinLSN"> set minimum required session lsn </param>
         /// <param name="forceReadAll"> reads from all available replicas to gather result from readsToRead number of replicas </param>
+        /// <param name="shouldStopReadBarrier">Return early when the collected replies prove the read barrier.</param>
         /// <returns> ReadReplicaResult which indicates the LSN and whether Quorum was Met / Not Met etc </returns>
         public async Task<IList<ReferenceCountedDisposable<StoreResult>>> ReadMultipleReplicaAsync(
             DocumentServiceRequest entity,
@@ -62,15 +66,25 @@ namespace Microsoft.Azure.Documents
             bool useSessionToken,
             ReadMode readMode,
             bool checkMinLSN = false,
-            bool forceReadAll = false)
+            bool forceReadAll = false,
+            Func<IList<ReferenceCountedDisposable<StoreResult>>, bool> shouldStopReadBarrier = null)
         {
             entity.RequestContext.TimeoutHelper.ThrowGoneIfElapsed();
+
+            if (shouldStopReadBarrier != null &&
+                (useSessionToken || checkMinLSN ||
+                    (entity.OperationType != OperationType.Head && entity.OperationType != OperationType.HeadFeed)))
+            {
+                throw new ArgumentException(
+                    "Read-barrier collection requires HEAD or HEADFEED without session-token handling.",
+                    nameof(shouldStopReadBarrier));
+            }
 
             string originalSessionToken = entity.Headers[HttpConstants.HttpHeaders.SessionToken];
             try
             {
                 using ReadReplicaResult readQuorumResult = await this.ReadMultipleReplicasInternalAsync(
-                    entity, includePrimary, replicaCountToRead, requiresValidLsn, useSessionToken, readMode, checkMinLSN, forceReadAll);
+                    entity, includePrimary, replicaCountToRead, requiresValidLsn, useSessionToken, readMode, checkMinLSN, forceReadAll, shouldStopReadBarrier);
                 if (entity.RequestContext.PerformLocalRefreshOnGoneException &&
                     readQuorumResult.RetryWithForceRefresh &&
                     !entity.RequestContext.ForceRefreshAddressCache)
@@ -86,7 +100,8 @@ namespace Microsoft.Azure.Documents
                         useSessionToken: useSessionToken,
                         readMode: readMode,
                         checkMinLSN: false,
-                        forceReadAll: forceReadAll);
+                        forceReadAll: forceReadAll,
+                        shouldStopReadBarrier: shouldStopReadBarrier);
                     return readQuorumResultSecondCall.StoreResultList.GetValueAndDereference();
                 }
 
@@ -158,6 +173,7 @@ namespace Microsoft.Azure.Documents
         /// <param name="readMode"> Read mode </param>
         /// <param name="checkMinLSN"> set minimum required session lsn </param>
         /// <param name="forceReadAll"> will read from all available replicas to put together result from readsToRead number of replicas </param>
+        /// <param name="shouldStopReadBarrier">Return early when the collected replies prove the read barrier.</param>
         /// <returns> ReadReplicaResult which indicates the LSN and whether Quorum was Met / Not Met etc </returns>
         private async Task<ReadReplicaResult> ReadMultipleReplicasInternalAsync(DocumentServiceRequest entity,
             bool includePrimary,
@@ -166,14 +182,13 @@ namespace Microsoft.Azure.Documents
             bool useSessionToken,
             ReadMode readMode,
             bool checkMinLSN = false,
-            bool forceReadAll = false)
+            bool forceReadAll = false,
+            Func<IList<ReferenceCountedDisposable<StoreResult>>, bool> shouldStopReadBarrier = null)
         {
             entity.RequestContext.TimeoutHelper.ThrowGoneIfElapsed();
 
             using StoreResultList storeResultList = new(new List<ReferenceCountedDisposable<StoreResult>>(replicaCountToRead));
             ReferenceCountedDisposable<StoreResult> sessionNotFoundStoreResult = null; // For 404/1002 exceptionless scenario
-
-            string requestedCollectionRid = entity.RequestContext.ResolvedCollectionRid;
 
             (IReadOnlyList<TransportAddressUri> resolveApiResults, IReadOnlyList<string> replicaHealthStatuses) = await this.addressSelector.ResolveAllTransportAddressUriAsync(
                      entity,
@@ -204,6 +219,11 @@ namespace Microsoft.Azure.Documents
                 return new ReadReplicaResult(retryWithForceRefresh: false, responses: storeResultList.GetValueAndDereference());
             }
 
+            using IEnumerator<TransportAddressUri> uriEnumerator = this.addressEnumerator.GetTransportAddresses(
+                resolveApiResults, entity.RequestContext.FailedEndpoints, this.isReplicaAddressValidationEnabled).GetEnumerator();
+            bool useLocalLsnBasedHeaders = this.canUseLocalLSNBasedHeaders && readMode != ReadMode.Strong;
+            bool isReadBarrier = shouldStopReadBarrier != null;
+            bool useEarlyCompletion = isReadBarrier && BarrierRequestHelper.IsReadBarrierEarlyCompletionEnabled;
             int replicasToRead = replicaCountToRead;
 
             string clientVersion = entity.Headers[HttpConstants.HttpHeaders.Version];
@@ -215,193 +235,277 @@ namespace Microsoft.Azure.Documents
             bool hasCancellationException = false;
             Exception cancellationException = null;
             Exception exceptionToThrow = null;
+            Exception deferredException = null;
+            int deferredExceptionDispatchOrder = int.MaxValue;
+            int nextDispatchOrder = 0;
+            int firstThrottledDispatchOrder = int.MaxValue;
+            int firstThrottledResponseIndex = 0;
             SubStatusCodes subStatusCodeForException = SubStatusCodes.Unknown;
-            IEnumerator<TransportAddressUri> uriEnumerator = this.addressEnumerator
-                                                            .GetTransportAddresses(transportAddressUris: resolveApiResults,
-                                                                                   failedEndpoints: entity.RequestContext.FailedEndpoints,
-                                                                                   replicaAddressValidationEnabled: this.isReplicaAddressValidationEnabled)
-                                                            .GetEnumerator();
+            DocumentServiceRequestContext requestContext = entity.RequestContext;
+            int backgroundRefreshStarted = requestContext.PerformedBackgroundAddressRefresh ? 1 : 0;
+            void StartBackgroundAddressRefresh(DocumentServiceRequest request)
+            {
+                if (!requestContext.PerformedBackgroundAddressRefresh &&
+                    (!useEarlyCompletion || Interlocked.CompareExchange(ref backgroundRefreshStarted, 1, 0) == 0))
+                {
+                    requestContext.PerformedBackgroundAddressRefresh = true;
+                    this.addressSelector.StartBackgroundAddressRefresh(request);
+                }
+            }
+
+            void ObserveRedundantRead(
+                Task<(StoreResponse response, DateTime endTime)> readTask,
+                TransportAddressUri uri,
+                DateTime startTime,
+                DocumentServiceRequest snapshot)
+            {
+                readTask.ContinueWith(completed =>
+                {
+                    using DocumentServiceRequest ownedSnapshot = snapshot;
+                    using ReferenceCountedDisposable<StoreResult> result = GetReplicaResult(
+                        completed, ownedSnapshot, uri, startTime, requiresValidLsn,
+                        useLocalLsnBasedHeaders, replicaHealthStatuses, out _);
+                    if (result != null && RequiresAddressRefresh(result.Target))
+                    {
+                        StartBackgroundAddressRefresh(ownedSnapshot);
+                    }
+                }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).ContinueWith(
+                    cleanup => DefaultTrace.TraceWarning("Read-barrier cleanup failed: {0}", cleanup.Exception),
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
 
             // Loop until we have the read quorum number of valid responses or if we have read all the replicas
             while (replicasToRead > 0 && uriEnumerator.MoveNext())
             {
-                entity.RequestContext.TimeoutHelper.ThrowGoneIfElapsed();
-                Dictionary<Task<(StoreResponse response, DateTime endTime)>, (TransportAddressUri, DateTime startTime)> readStoreTasks = new Dictionary<Task<(StoreResponse response, DateTime endTime)>, (TransportAddressUri, DateTime startTime)>();
-
-                do
-                {
-                    readStoreTasks.Add(this.ReadFromStoreAsync(
-                            physicalAddress: uriEnumerator.Current,
-                            request: entity),
-                        (uriEnumerator.Current, DateTime.UtcNow));
-
-                    if (!forceReadAll && readStoreTasks.Count == replicasToRead)
-                    {
-                        break;
-                    }
-                } while (uriEnumerator.MoveNext());
-
+                requestContext.TimeoutHelper.ThrowGoneIfElapsed(useEarlyCompletion
+                    ? SubStatusCodes.Server_ReadBarrierFailed : SubStatusCodes.TimeoutGenerated410);
+                Dictionary<Task<(StoreResponse response, DateTime endTime)>, (TransportAddressUri uri, DateTime startTime, DocumentServiceRequest snapshot, int dispatchOrder)> readStoreTasks = new();
+                CancellationTokenSource stopWaiting = null;
+                Task deadline = null;
                 try
                 {
-                    await Task.WhenAll(readStoreTasks.Keys);
-                }
-                catch (Exception exception)
-                {
-                    exceptionToThrow = exception;
-
-                    // Get SubStatusCode
-                    if (exception is DocumentClientException documentClientException)
+                    do
                     {
-                        subStatusCodeForException = documentClientException.GetSubStatus();
-                    }
-
-                    //All task exceptions are visited below.
-                    if (exception is DocumentClientException dce && 
-                        (dce.StatusCode == HttpStatusCode.NotFound
-                            || dce.StatusCode == HttpStatusCode.Conflict
-                            || (int)dce.StatusCode == (int)StatusCodes.TooManyRequests))
-                    {
-                        // Only trace message for common scenarios to avoid the overhead of computing the stack trace.
-                        DefaultTrace.TraceInformation("StoreReader.ReadMultipleReplicasInternalAsync exception thrown: StatusCode: {0}; SubStatusCode:{1}; Exception.Message: {2}",
-                            dce.StatusCode,
-                            dce.Headers?.Get(WFConstants.BackendHeaders.SubStatus),
-                            dce.Message);
-                    }
-                    else
-                    {
-                        DefaultTrace.TraceInformation("StoreReader.ReadMultipleReplicasInternalAsync exception thrown: Exception: {0}", exception.Message);
-                    }
-                }
-
-                foreach (KeyValuePair<Task<(StoreResponse response, DateTime endTime)>, (TransportAddressUri uri, DateTime startTime)> readTaskValuePair in readStoreTasks)
-                {
-                    Task<(StoreResponse response, DateTime endTime)> readTask = readTaskValuePair.Key;
-                    (StoreResponse storeResponse, DateTime endTime) = readTask.Status == TaskStatus.RanToCompletion ? readTask.Result : (null, DateTime.UtcNow);
-                    Exception storeException = readTask.Exception?.InnerException;
-                    TransportAddressUri targetUri = readTaskValuePair.Value.uri;
-
-                    if (storeException != null)
-                    {
-                        entity.RequestContext.AddToFailedEndpoints(storeException, targetUri);
-                    }
-
-                    // IsCanceled can be true with storeException being null if the async call
-                    // gets canceled before it gets scheduled.
-                    if (readTask.IsCanceled || storeException is OperationCanceledException)
-                    {
-                        hasCancellationException = true;
-                        cancellationException ??= storeException;
-                        continue;
-                    }
-
-                    using (ReferenceCountedDisposable<StoreResult> disposableStoreResult = StoreResult.CreateStoreResult(
-                        storeResponse,
-                        storeException, 
-                        requiresValidLsn,
-                        this.canUseLocalLSNBasedHeaders && readMode != ReadMode.Strong,
-                        replicaHealthStatuses,
-                        targetUri.Uri))
-                    {
-                        StoreResult storeResult = disposableStoreResult.Target;
-                        entity.RequestContext.RequestChargeTracker.AddCharge(storeResult.RequestCharge);
-
-                        // Stash max CRSS for centralized scale-up detection
-                        // in ReplicatedResourceClient.
-                        if (storeResult.CurrentReplicaSetSize
-                            > entity.RequestContext.MaxCurrentReplicaSetSizeFromResponse)
+                        DocumentServiceRequest snapshot = null;
+                        if (useEarlyCompletion)
                         {
-                            entity.RequestContext.MaxCurrentReplicaSetSizeFromResponse =
-                                storeResult.CurrentReplicaSetSize;
+                            snapshot = entity.Clone();
+                            snapshot.RequestContext.RegionName = requestContext.RegionName;
                         }
 
-                        if (storeResponse != null)
+                        readStoreTasks.Add(this.ReadFromStoreAsync(uriEnumerator.Current, snapshot ?? entity),
+                            (uriEnumerator.Current, DateTime.UtcNow, snapshot, nextDispatchOrder++));
+                    } while ((forceReadAll || readStoreTasks.Count < replicasToRead) && uriEnumerator.MoveNext());
+
+                    if (!useEarlyCompletion)
+                    {
+                        try
                         {
-                            entity.RequestContext.ClientRequestStatistics.AppendContactedReplica(targetUri);
+                            await Task.WhenAll(readStoreTasks.Keys);
                         }
-
-                        if (storeException != null && storeException.InnerException is TransportException)
+                        catch (Exception exception)
                         {
-                            entity.RequestContext.ClientRequestStatistics.AppendFailedReplica(targetUri);
-                        }
-
-                        entity.RequestContext.ClientRequestStatistics.RecordResponse(
-                            entity,
-                            storeResult,
-                            readTaskValuePair.Value.startTime,
-                            endTime);
-
-                        if (storeResult.Exception != null)
-                        {
-                            StoreResult.VerifyCanContinueOnException(storeResult.Exception);
-                        }
-
-                        // Valid results including exceptionless failures with required valid LSN
-                        if (storeResult.IsValid
-                            && (!entity.IsValidStatusCodeForExceptionlessRetry((int)storeResult.StatusCode, storeResult.SubStatusCode) || !requiresValidLsn || storeResult.LSN > 0))
-                        {
-                            if (requestSessionToken == null
-                                 || (storeResult.SessionToken != null && requestSessionToken.IsValid(storeResult.SessionToken))
-                                 || (!enforceSessionCheck && storeResult.StatusCode != StatusCodes.NotFound))
+                            // Individual failures are processed below in the original dispatch order.
+                            exceptionToThrow = exception;
+                            if (exception is DocumentClientException clientException)
                             {
-                                storeResultList.Add(disposableStoreResult.TryAddReference());
+                                subStatusCodeForException = clientException.GetSubStatus();
                             }
 
-                            // Exceptionless: Capture the 404/1002 
-                            // Will be used later once all the replicas enumration is complete
-                            if (storeResultList.Count == 0
-                                && sessionNotFoundStoreResult == null
-                                && entity.IsValidRequestFor4041002() 
-                                && storeResult.StatusCode == StatusCodes.NotFound && storeResult.SubStatusCode == SubStatusCodes.ReadSessionNotAvailable)
+                            if (exception is DocumentClientException dce &&
+                                (dce.StatusCode == HttpStatusCode.NotFound
+                                    || dce.StatusCode == HttpStatusCode.Conflict
+                                    || (int)dce.StatusCode == (int)StatusCodes.TooManyRequests))
                             {
-                                sessionNotFoundStoreResult = disposableStoreResult.TryAddReference();
+                                DefaultTrace.TraceInformation("StoreReader.ReadMultipleReplicasInternalAsync exception thrown: StatusCode: {0}; SubStatusCode:{1}; Exception.Message: {2}",
+                                    dce.StatusCode,
+                                    dce.Headers?.Get(WFConstants.BackendHeaders.SubStatus),
+                                    dce.Message);
+                            }
+                            else
+                            {
+                                DefaultTrace.TraceInformation("StoreReader.ReadMultipleReplicasInternalAsync exception thrown: Exception: {0}", exception.Message);
+                            }
+                        }
+                    }
+
+                    // Batch reads use dispatch order; barriers use completion order.
+                    var dispatched = readStoreTasks.Keys.GetEnumerator();
+                    while (useEarlyCompletion ? readStoreTasks.Count > 0 : dispatched.MoveNext())
+                    {
+                        Task<(StoreResponse response, DateTime endTime)> completed;
+                        if (useEarlyCompletion)
+                        {
+                            var next = Task.WhenAny(readStoreTasks.Keys);
+                            if (!next.IsCompleted)
+                            {
+                                stopWaiting ??= CancellationTokenSource.CreateLinkedTokenSource(requestContext.TimeoutHelper.CancellationToken);
+                                deadline ??= requestContext.TimeoutHelper.WaitForExpirationAsync(stopWaiting.Token);
+                                if (await Task.WhenAny(next, deadline) == deadline)
+                                {
+                                    requestContext.TimeoutHelper.CancellationToken.ThrowIfCancellationRequested();
+                                    await deadline;
+                                    throw new GoneException(RMResources.Gone, SubStatusCodes.Server_ReadBarrierFailed);
+                                }
+                            }
+
+                            completed = await next;
+                            requestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
+                        }
+                        else
+                        {
+                            completed = dispatched.Current;
+                        }
+
+                        var replica = readStoreTasks[completed];
+                        if (useEarlyCompletion)
+                        {
+                            readStoreTasks.Remove(completed);
+                        }
+
+                        using DocumentServiceRequest snapshot = replica.snapshot;
+                        ReferenceCountedDisposable<StoreResult> result;
+                        try
+                        {
+                            result = GetReplicaResult(completed, entity, replica.uri, replica.startTime,
+                                requiresValidLsn, useLocalLsnBasedHeaders, replicaHealthStatuses, out Exception exception);
+                            if (useEarlyCompletion && exception != null)
+                            {
+                                exceptionToThrow = exception;
+                                subStatusCodeForException = (exception as DocumentClientException)?.GetSubStatus() ?? SubStatusCodes.Unknown;
+                            }
+
+                            if (result == null)
+                            {
+                                hasCancellationException = true;
+                                cancellationException ??= exception;
+                                continue;
+                            }
+                        }
+                        catch (Exception failure) when (useEarlyCompletion && (
+                            failure is FormatException || failure is OverflowException ||
+                            failure is ArgumentException || failure is DocumentClientException))
+                        {
+                            // If proof never arrives, preserve the batch reader's dispatch-order precedence.
+                            if (replica.dispatchOrder < deferredExceptionDispatchOrder)
+                            {
+                                deferredException = failure;
+                                deferredExceptionDispatchOrder = replica.dispatchOrder;
+                            }
+
+                            DefaultTrace.TraceWarning("Read-barrier response from {0} cannot contribute to quorum: {1}", replica.uri, failure);
+                            continue;
+                        }
+
+                        using (result)
+                        {
+                            StoreResult storeResult = result.Target;
+                            if (IsValidReplicaResult(entity, storeResult, requiresValidLsn))
+                            {
+                                if (requestSessionToken == null
+                                    || (storeResult.SessionToken != null && requestSessionToken.IsValid(storeResult.SessionToken))
+                                    || (!enforceSessionCheck && storeResult.StatusCode != StatusCodes.NotFound))
+                                {
+                                    if (useEarlyCompletion && storeResult.StatusCode == StatusCodes.TooManyRequests &&
+                                        replica.dispatchOrder < firstThrottledDispatchOrder)
+                                    {
+                                        firstThrottledDispatchOrder = replica.dispatchOrder;
+                                        firstThrottledResponseIndex = storeResultList.Count;
+                                    }
+
+                                    storeResultList.Add(result.TryAddReference());
+                                }
+
+                                if (storeResultList.Count == 0 && sessionNotFoundStoreResult == null
+                                    && entity.IsValidRequestFor4041002() && storeResult.StatusCode == StatusCodes.NotFound
+                                    && storeResult.SubStatusCode == SubStatusCodes.ReadSessionNotAvailable)
+                                {
+                                    sessionNotFoundStoreResult = result.TryAddReference();
+                                }
+                            }
+                            else if (isReadBarrier && BarrierRequestHelper.IsGoneLeaseNotFound(storeResult))
+                            {
+                                storeResultList.Add(result.TryAddReference());
+                            }
+
+                            hasGoneException |= RequiresAddressRefresh(storeResult);
+                            if (hasGoneException)
+                            {
+                                StartBackgroundAddressRefresh(entity);
                             }
                         }
 
-                        hasGoneException |= storeResult.StatusCode == StatusCodes.Gone && storeResult.SubStatusCode != SubStatusCodes.NameCacheIsStale;
-                    }
-
-                    // Perform address refresh in the background as soon as we hit a GoneException
-                    if (hasGoneException && !entity.RequestContext.PerformedBackgroundAddressRefresh)
-                    {
-                        this.addressSelector.StartBackgroundAddressRefresh(entity);
-                        entity.RequestContext.PerformedBackgroundAddressRefresh = true;
+                        if (useEarlyCompletion && shouldStopReadBarrier(storeResultList.GetValue()))
+                        {
+                            requestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
+                            return new ReadReplicaResult(false, storeResultList.GetValueAndDereference());
+                        }
                     }
                 }
-
-                if (storeResultList.Count >= replicaCountToRead)
+                finally
                 {
-                    return new ReadReplicaResult(false, storeResultList.GetValueAndDereference());
+                    stopWaiting?.Cancel();
+                    stopWaiting?.Dispose();
+                    // RNTBD has no non-timeout per-call cancellation; retain ownership until completion.
+                    if (useEarlyCompletion)
+                    {
+                        foreach (var read in readStoreTasks)
+                        {
+                            var replica = read.Value;
+                            ObserveRedundantRead(read.Key, replica.uri, replica.startTime, replica.snapshot);
+                        }
+                    }
                 }
 
-                // Remaining replicas
-                replicasToRead = replicaCountToRead - storeResultList.Count;
+                // Global-only polling is sequential. Return lease loss to primary recovery
+                // without issuing another secondary request or suppressing an earlier fatal error.
+                if (isReadBarrier && !forceReadAll && hasGoneException && BarrierRequestHelper.IsGoneLeaseNotFound(storeResultList.GetValue()))
+                {
+                    break;
+                }
+
+                // A count of replies is not proof; a barrier may need to poll another replica.
+                replicasToRead = Math.Max(useEarlyCompletion ? 1 : 0, replicaCountToRead - storeResultList.Count);
             }
 
-            if (storeResultList.Count < replicaCountToRead)
+            if (useEarlyCompletion)
+            {
+                requestContext.TimeoutHelper.ThrowGoneIfElapsed(SubStatusCodes.Server_ReadBarrierFailed);
+                if (deferredException != null)
+                {
+                    ExceptionDispatchInfo.Capture(deferredException).Throw();
+                }
+
+                // An all-429 barrier yields the first dispatched response's retry-after.
+                IList<ReferenceCountedDisposable<StoreResult>> responses = storeResultList.GetValue();
+                if (firstThrottledResponseIndex > 0 && responses.All(response => response.Target.StatusCode == StatusCodes.TooManyRequests))
+                {
+                    (responses[0], responses[firstThrottledResponseIndex]) = (responses[firstThrottledResponseIndex], responses[0]);
+                }
+            }
+
+            if (storeResultList.Count < replicaCountToRead &&
+                (!isReadBarrier || !BarrierRequestHelper.IsGoneLeaseNotFound(storeResultList.GetValue())))
             {
                 DefaultTrace.TraceInformation("Could not get quorum number of responses. " +
                     "ValidResponsesReceived: {0} ResponsesExpected: {1}, ResolvedAddressCount: {2}, ResponsesString: {3}",
                     storeResultList.Count, replicaCountToRead, resolveApiResults.Count, String.Join(";", storeResultList.GetValue()));
-
                 if (hasGoneException)
                 {
-                    if (!entity.RequestContext.PerformLocalRefreshOnGoneException)
+                    if (!requestContext.PerformLocalRefreshOnGoneException)
                     {
-                        // If we are not supposed to act upon GoneExceptions here, just throw them
                         throw new GoneException(exceptionToThrow, subStatusCodeForException);
                     }
-                    else if (!entity.RequestContext.ForceRefreshAddressCache)
+
+                    if (!requestContext.ForceRefreshAddressCache)
                     {
-                        // We could not obtain valid read quorum number of responses even when we went through all the secondary addresses
-                        // Attempt force refresh and start over again.
                         return new ReadReplicaResult(retryWithForceRefresh: true, responses: storeResultList.GetValueAndDereference());
                     }
                 }
                 else if (hasCancellationException)
                 {
-                    // We did not get the required number of responses and we encountered task cancellation on some/all of the store read tasks.
-                    // We propagate the first cancellation exception we've found, or a new OperationCanceledException if none.
-                    // The latter case can happen when Task.IsCanceled = true.
                     throw cancellationException ?? new OperationCanceledException();
                 }
                 else if (sessionNotFoundStoreResult != null)
@@ -414,6 +518,99 @@ namespace Microsoft.Azure.Documents
             }
 
             return new ReadReplicaResult(false, storeResultList.GetValueAndDereference());
+        }
+
+        private static bool IsValidReplicaResult(DocumentServiceRequest request, StoreResult result, bool requiresValidLsn)
+        {
+            return result.IsValid && (!requiresValidLsn || result.LSN > 0 ||
+                !request.IsValidStatusCodeForExceptionlessRetry((int)result.StatusCode, result.SubStatusCode));
+        }
+
+        private static bool RequiresAddressRefresh(StoreResult result)
+        {
+            return result.StatusCode == StatusCodes.Gone && result.SubStatusCode != SubStatusCodes.NameCacheIsStale;
+        }
+
+        // Only called for a completed read. Cancellation has no StoreResult to record.
+        private static ReferenceCountedDisposable<StoreResult> GetReplicaResult(
+            Task<(StoreResponse response, DateTime endTime)> completed,
+            DocumentServiceRequest request,
+            TransportAddressUri targetUri,
+            DateTime startTime,
+            bool requiresValidLsn,
+            bool useLocalLsnBasedHeaders,
+            IReadOnlyList<string> replicaHealthStatuses,
+            out Exception storeException)
+        {
+            storeException = completed.Exception?.InnerException;
+            if (storeException != null)
+            {
+                request.RequestContext.AddToFailedEndpoints(storeException, targetUri);
+            }
+
+            if (completed.IsCanceled || storeException is OperationCanceledException)
+            {
+                return null;
+            }
+
+            (StoreResponse response, DateTime endTime) = completed.Status == TaskStatus.RanToCompletion
+                ? completed.Result : (null, DateTime.UtcNow);
+            ReferenceCountedDisposable<StoreResult> result = null;
+            try
+            {
+                result = StoreResult.CreateStoreResult(response, storeException, requiresValidLsn,
+                    useLocalLsnBasedHeaders, replicaHealthStatuses, targetUri.Uri);
+                RecordReplicaResponse(request, result.Target, targetUri, startTime, endTime, response != null, storeException);
+                if (result.Target.Exception != null)
+                {
+                    StoreResult.VerifyCanContinueOnException(result.Target.Exception);
+                }
+
+                return result;
+            }
+            catch
+            {
+                if (result == null)
+                {
+                    response?.ResponseBody?.Dispose();
+                }
+                else
+                {
+                    result.Dispose();
+                }
+
+                throw;
+            }
+        }
+
+        private static void RecordReplicaResponse(
+            DocumentServiceRequest request,
+            StoreResult storeResult,
+            TransportAddressUri targetUri,
+            DateTime startTime,
+            DateTime endTime,
+            bool hasResponse,
+            Exception storeException)
+        {
+            request.RequestContext.RequestChargeTracker.AddCharge(storeResult.RequestCharge);
+
+            if (storeResult.CurrentReplicaSetSize > request.RequestContext.MaxCurrentReplicaSetSizeFromResponse)
+            {
+                request.RequestContext.MaxCurrentReplicaSetSizeFromResponse = storeResult.CurrentReplicaSetSize;
+            }
+
+            if (hasResponse)
+            {
+                request.RequestContext.ClientRequestStatistics.AppendContactedReplica(targetUri);
+            }
+
+            if (storeException?.InnerException is TransportException)
+            {
+                request.RequestContext.ClientRequestStatistics.AppendFailedReplica(targetUri);
+            }
+
+            request.RequestContext.ClientRequestStatistics.RecordResponse(
+                request, storeResult, startTime, endTime);
         }
 
         private async Task<ReadReplicaResult> ReadPrimaryInternalAsync(
@@ -456,7 +653,7 @@ namespace Microsoft.Azure.Documents
                 StoreResult.VerifyCanContinueOnException(storeResult.Target.Exception);
             }
 
-            if (storeResult.Target.StatusCode == StatusCodes.Gone && storeResult.Target.SubStatusCode != SubStatusCodes.NameCacheIsStale)
+            if (RequiresAddressRefresh(storeResult.Target))
             {
                 if (isRetryAfterRefresh ||
                     !entity.RequestContext.PerformLocalRefreshOnGoneException ||
