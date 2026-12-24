@@ -584,29 +584,24 @@ namespace Microsoft.Azure.Documents
 
         internal static void VerifyCanContinueOnException(DocumentClientException ex)
         {
-            if (!StoreResult.CanContinueOnException(ex))
-            {
-                ExceptionDispatchInfo.Capture(ex).Throw();
-            }
-        }
-
-        internal static bool CanContinueOnException(DocumentClientException ex)
-        {
             if ((ex is PartitionKeyRangeGoneException) ||
                 (ex is PartitionKeyRangeIsSplittingException) ||
                 (ex is PartitionIsMigratingException))
             {
-                return false;
+                ExceptionDispatchInfo.Capture(ex).Throw();
             }
 
             string value = ex.Headers[HttpConstants.HttpHeaders.RequestValidationFailure];
             if (string.IsNullOrWhiteSpace(value))
             {
-                return true;
+                return;
             }
 
             int result;
-            return !int.TryParse(ex.Headers.GetValues(HttpConstants.HttpHeaders.RequestValidationFailure)[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out result) || result != 1;
+            if (int.TryParse(ex.Headers.GetValues(HttpConstants.HttpHeaders.RequestValidationFailure)[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out result) && result == 1)
+            {
+                ExceptionDispatchInfo.Capture(ex).Throw();
+            }
         }
 
         public static (string PartitionId, string ReplicaId) GetPartitionIdReplicaIdFromAddress(string storePhysicalAddress)
