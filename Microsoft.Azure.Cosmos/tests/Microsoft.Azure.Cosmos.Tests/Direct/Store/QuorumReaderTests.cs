@@ -2044,14 +2044,28 @@ namespace Microsoft.Azure.Documents
                 reader, request, useOldBarrier, globalCommittedLsn: globalTarget, readMode: (ReadMode)readMode);
             try
             {
-                Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess,
-                    "A complete barrier proof must not wait for the redundant third replica.");
-                Assert.IsFalse(redundant.Task.IsCompleted);
+                // Run this test in a separate testhost with the switch set to false to cover rollback.
+                if (bool.TryParse(Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.ReadBarrierEarlyCompletionEnabled),
+                    out bool earlyCompletionEnabled) && !earlyCompletionEnabled)
+                {
+                    Assert.IsFalse(barrier.IsCompleted, "With early completion disabled, the barrier must wait for the full batch.");
+                    redundant.SetException(new PartitionKeyRangeIsSplittingException());
+                    await Assert.ThrowsExceptionAsync<PartitionKeyRangeIsSplittingException>(
+                        () => barrier.WaitAsync(TimeSpan.FromSeconds(5)));
+                }
+                else
+                {
+                    Assert.IsTrue((await barrier.WaitAsync(TimeSpan.FromSeconds(5))).isSuccess,
+                        "A complete barrier proof must not wait for the redundant third replica.");
+                    Assert.IsFalse(redundant.Task.IsCompleted);
+                }
             }
             finally
             {
-                redundant.TrySetResult(CreateBarrierQuorumResponse());
-                await barrier;
+                if (redundant.TrySetResult(CreateBarrierQuorumResponse()))
+                {
+                    await barrier;
+                }
             }
         }
 

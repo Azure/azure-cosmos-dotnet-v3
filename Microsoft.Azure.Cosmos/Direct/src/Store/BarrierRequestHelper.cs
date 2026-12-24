@@ -25,6 +25,10 @@ namespace Microsoft.Azure.Documents
             Constants.EnvironmentVariables.OldBarrierRequestHandlingEnabled,
             OldBarrierRequestHandlingEnabledDefault);
 
+        internal static bool IsReadBarrierEarlyCompletionEnabled { get; } = Helpers.GetSafeEnvironmentVariable(
+            Constants.EnvironmentVariables.ReadBarrierEarlyCompletionEnabled,
+            defaultValue: true);
+
         public static async Task<DocumentServiceRequest> CreateAsync(
             DocumentServiceRequest request,
             IAuthorizationTokenProvider authorizationTokenProvider,

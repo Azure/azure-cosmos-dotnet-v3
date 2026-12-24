@@ -853,7 +853,8 @@ namespace Microsoft.Azure.Documents
             IList<ReferenceCountedDisposable<StoreResult>> responses = await this.storeReader.ReadMultipleReplicaAsync(
                 request, includePrimary: allowPrimary, replicaCountToRead: localQuorumEstablished ? 1 : readQuorum,
                 requiresValidLsn: !localQuorumEstablished, useSessionToken: false, readMode: readMode,
-                forceReadAll: !localQuorumEstablished, shouldStopReadBarrier: IsSatisfied);
+                forceReadAll: !localQuorumEstablished,
+                shouldStopReadBarrier: BarrierRequestHelper.IsReadBarrierEarlyCompletionEnabled ? IsSatisfied : null);
             var progress = GetReadBarrierProgress(responses, readQuorum, targetLsn, targetGlobalLsn, localQuorumEstablished);
             return (new StoreResultList(responses), progress.isSatisfied, progress.hasLocalQuorum, progress.maxGlobalCommittedLsn);
         }
