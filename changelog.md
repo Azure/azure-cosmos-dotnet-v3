@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Bugs Fixed
 
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
+- VectorIndexPath: Stops sending `0` for `IndexingSearchListSize` and `QuantizationByteSize` when they are assigned `0`, for example by an object mapper that copies every property. The service rejected such a container with HTTP 400.
 
 #### Other Changes
 

@@ -93,7 +93,7 @@ namespace Microsoft.Azure.Cosmos
         int QuantizationByteSize
         {
             get => this.quantizationByteSizeInternal == null ? 0 : this.quantizationByteSizeInternal.Value;
-            set => this.quantizationByteSizeInternal = value;
+            set => this.quantizationByteSizeInternal = value == 0 ? (int?)null : value;
         }
 
         /// <summary>
@@ -104,7 +104,7 @@ namespace Microsoft.Azure.Cosmos
         public int IndexingSearchListSize
         {
             get => this.indexingSearchListSizeInternal == null ? 0 : this.indexingSearchListSizeInternal.Value;
-            set => this.indexingSearchListSizeInternal = value;
+            set => this.indexingSearchListSizeInternal = value == 0 ? (int?)null : value;
         }
 
         /// <summary>
