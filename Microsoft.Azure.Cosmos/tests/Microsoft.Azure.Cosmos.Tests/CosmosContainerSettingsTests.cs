@@ -356,6 +356,54 @@ namespace Microsoft.Azure.Cosmos.Tests
         }
 
         [TestMethod]
+        public void ValidateVectorIndexSizesCopiedFromUnsetPropertiesAreNotSerialized()
+        {
+            Cosmos.VectorIndexPath source = new Cosmos.VectorIndexPath()
+            {
+                Path = "/v",
+                Type = Cosmos.VectorIndexType.Flat,
+            };
+
+            // An object mapper copies every property, so a size that was never set arrives as 0.
+            Cosmos.VectorIndexPath copy = new Cosmos.VectorIndexPath()
+            {
+                Path = source.Path,
+                Type = source.Type,
+                IndexingSearchListSize = source.IndexingSearchListSize,
+                QuantizationByteSize = source.QuantizationByteSize,
+            };
+
+            string json = JsonConvert.SerializeObject(copy);
+            Assert.AreEqual(JsonConvert.SerializeObject(source), json);
+
+            Cosmos.VectorIndexPath deserialized = JsonConvert.DeserializeObject<Cosmos.VectorIndexPath>(json);
+            Assert.AreEqual(0, deserialized.IndexingSearchListSize);
+            Assert.AreEqual(0, deserialized.QuantizationByteSize);
+        }
+
+        [TestMethod]
+        public void ValidateVectorIndexSizesRoundTripUntilTheyAreReset()
+        {
+            Cosmos.VectorIndexPath path = new Cosmos.VectorIndexPath()
+            {
+                Path = "/v",
+                Type = Cosmos.VectorIndexType.DiskANN,
+                IndexingSearchListSize = 100,
+                QuantizationByteSize = 64,
+            };
+
+            Cosmos.VectorIndexPath deserialized = JsonConvert.DeserializeObject<Cosmos.VectorIndexPath>(JsonConvert.SerializeObject(path));
+            Assert.AreEqual(100, deserialized.IndexingSearchListSize);
+            Assert.AreEqual(64, deserialized.QuantizationByteSize);
+
+            path.IndexingSearchListSize = 0;
+            path.QuantizationByteSize = 0;
+            JObject reset = JObject.Parse(JsonConvert.SerializeObject(path));
+            Assert.IsFalse(reset.ContainsKey("indexingSearchListSize"));
+            Assert.IsFalse(reset.ContainsKey("quantizationByteSize"));
+        }
+
+        [TestMethod]
         public void ValidateFullTextPathsAndIndexes()
         {
             string defaultLanguage = "en-US", fullTextPath1 = "/fts1", fullTextPath2 = "/fts2", fullTextPath3 = "/fts3";
