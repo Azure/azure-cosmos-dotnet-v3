@@ -5,7 +5,9 @@
 namespace Microsoft.Azure.Cosmos.Tests
 {
     using System;
+    using System.Collections.Generic;
     using System.IO;
+    using System.Net;
     using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
@@ -13,10 +15,12 @@ namespace Microsoft.Azure.Cosmos.Tests
     using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
+    using Moq;
+    using PartitionKey = Microsoft.Azure.Cosmos.PartitionKey;
 
     /// <summary>
-    /// Unit tests for the three <c>internal static</c> helpers that the ReadMany
-    /// point-read fast path (PR #5905) leans on:
+    /// Unit tests for ReadMany partition dispatch, cancellation, and the three
+    /// helpers used by the point-read fast path (PR #5905):
     ///
     ///   * <c>ReadManyQueryHelper.ReadStreamAsCosmosElementAsync</c> — converts a
     ///     <see cref="ResponseMessage.Content"/> into a <see cref="CosmosElement"/>,
@@ -59,6 +63,90 @@ namespace Microsoft.Azure.Cosmos.Tests
 
         private static readonly string SampleDocumentJson =
             "{\"id\":\"a\",\"pk\":\"x\",\"_rid\":\"" + SampleDocumentRid + "\"}";
+
+        [TestMethod]
+        public async Task ReadManyTaskHelperAsync_ThrottledSecondPage_StopsAndDisposesPartialResults()
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+            using MemoryStream firstPage = new MemoryStream();
+            using ResponseMessage throttled = new ResponseMessage(HttpStatusCode.TooManyRequests);
+            throttled.Headers.SubStatusCode = SubStatusCodes.RUBudgetExceeded;
+            Mock<FeedIteratorInternal> iterator = new Mock<FeedIteratorInternal>();
+            // A retriable failure leaves the iterator positioned on the same page.
+            iterator.SetupGet(i => i.HasMoreResults).Returns(true);
+            iterator.SetupSequence(i => i.ReadNextAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ResponseMessage(HttpStatusCode.OK) { Content = firstPage })
+                .ReturnsAsync(throttled)
+                .Throws(new AssertFailedException("ReadMany retried a page after the request exhausted its retries."));
+
+            List<ResponseMessage>[] results = await CreateHelper(client, iterator.Object).ReadManyTaskHelperAsync(
+                CreateQueryPartition(), null, NoOpTrace.Singleton, CancellationToken.None);
+
+            Assert.AreEqual(1, results.Length);
+            Assert.AreEqual(1, results[0].Count);
+            Assert.AreSame(throttled, results[0][0]);
+            Assert.IsFalse(firstPage.CanRead, "The buffered successful page must be disposed.");
+        }
+
+        [TestMethod]
+        public async Task ReadManyTaskHelperAsync_PointReadFails_CancelsQueryAndPreservesPointReadError()
+        {
+            TaskCompletionSource<CancellationToken> queryStarted = new TaskCompletionSource<CancellationToken>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            TestHandler pointRead = new TestHandler(async (request, token) =>
+            {
+                await queryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+                return new ResponseMessage(HttpStatusCode.BadRequest);
+            });
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(builder => builder.AddCustomHandlers(pointRead));
+            Mock<FeedIteratorInternal> iterator = new Mock<FeedIteratorInternal>();
+            iterator.SetupGet(i => i.HasMoreResults).Returns(true);
+            iterator.Setup(i => i.ReadNextAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .Returns(async (ITrace trace, CancellationToken token) =>
+                {
+                    queryStarted.SetResult(token);
+                    await Task.Delay(TimeSpan.FromSeconds(5), token);
+                    throw new AssertFailedException("The point-read failure did not cancel the query.");
+                });
+            Dictionary<PartitionKeyRange, List<(string, PartitionKey)>> partitions = CreateQueryPartition();
+            partitions.Add(
+                new PartitionKeyRange { Id = "1", MinInclusive = "80", MaxExclusive = "FF" },
+                new List<(string, PartitionKey)> { ("c", new PartitionKey("other")) });
+
+            using CancellationTokenSource caller = new CancellationTokenSource();
+            List<ResponseMessage>[] results = await CreateHelper(client, iterator.Object).ReadManyTaskHelperAsync(
+                partitions, null, NoOpTrace.Singleton, caller.Token);
+
+            Assert.AreEqual(1, results.Length);
+            Assert.AreEqual(1, results[0].Count);
+            using ResponseMessage failure = results[0][0];
+            Assert.AreEqual(HttpStatusCode.BadRequest, failure.StatusCode);
+            Assert.IsTrue((await queryStarted.Task).IsCancellationRequested);
+            Assert.IsFalse(caller.IsCancellationRequested);
+        }
+
+        [TestMethod]
+        public async Task ReadManyTaskHelperAsync_CallerCancelsDuringLastPage_ThrowsAndDisposesResponse()
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+            using CancellationTokenSource caller = new CancellationTokenSource();
+            using MemoryStream content = new MemoryStream();
+            Mock<FeedIteratorInternal> iterator = new Mock<FeedIteratorInternal>();
+            iterator.SetupSequence(i => i.HasMoreResults).Returns(true).Returns(false);
+            iterator.Setup(i => i.ReadNextAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    caller.Cancel();
+                    return Task.FromResult(new ResponseMessage(HttpStatusCode.OK) { Content = content });
+                });
+
+            ReadManyQueryHelper helper = CreateHelper(client, iterator.Object);
+            OperationCanceledException exception = await Assert.ThrowsExceptionAsync<OperationCanceledException>(
+                () => helper.ReadManyTaskHelperAsync(CreateQueryPartition(), null, NoOpTrace.Singleton, caller.Token));
+
+            Assert.AreEqual(caller.Token, exception.CancellationToken);
+            Assert.IsFalse(content.CanRead, "A late response must be disposed rather than returned after caller cancellation.");
+        }
 
         // -----------------------------------------------------------------
         //  ReadStreamAsCosmosElementAsync — null & empty inputs
@@ -540,6 +628,29 @@ namespace Microsoft.Azure.Cosmos.Tests
         // -----------------------------------------------------------------
         //  Helpers
         // -----------------------------------------------------------------
+
+        private static ReadManyQueryHelper CreateHelper(CosmosClient client, FeedIteratorInternal iterator)
+        {
+            ContainerInternal original = (ContainerInternal)client.GetContainer("db", "items");
+            ContainerProperties properties = new ContainerProperties(original.Id, "/pk");
+            Mock<ContainerCore> container = new Mock<ContainerCore>(
+                original.ClientContext, (DatabaseInternal)original.Database, original.Id, null) { CallBase = true };
+            container.Setup(c => c.GetCachedContainerPropertiesAsync(false, It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(properties);
+            container.Setup(c => c.GetItemQueryStreamIterator(It.IsAny<Cosmos.FeedRange>(), It.IsAny<QueryDefinition>(), null, null))
+                .Returns(iterator);
+            return new ReadManyQueryHelper(properties.PartitionKey, container.Object);
+        }
+
+        private static Dictionary<PartitionKeyRange, List<(string, PartitionKey)>> CreateQueryPartition()
+        {
+            PartitionKey key = new PartitionKey("shared");
+            return new Dictionary<PartitionKeyRange, List<(string, PartitionKey)>>
+            {
+                [new PartitionKeyRange { Id = "0", MinInclusive = "", MaxExclusive = "80" }] =
+                    new List<(string, PartitionKey)> { ("a", key), ("b", key) },
+            };
+        }
 
         private static void AssertElementMatchesSampleDocument(CosmosElement element)
         {

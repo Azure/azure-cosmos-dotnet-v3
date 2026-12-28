@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Bugs Fixed
 
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
+- ReadMany: After the configured retries are exhausted, `ReadManyItemsAsync` throws a `CosmosException` with HTTP 429 and `ReadManyItemsStreamAsync` returns the 429 response instead of retrying the same query page indefinitely. A terminal failure also cancels outstanding reads in the same call.
 
 #### Other Changes
 

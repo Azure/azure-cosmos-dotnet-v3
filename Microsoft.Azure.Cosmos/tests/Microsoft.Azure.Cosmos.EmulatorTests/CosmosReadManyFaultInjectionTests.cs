@@ -9,6 +9,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
     using System.Collections.Generic;
     using System.Linq;
     using System.Net;
+    using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.FaultInjection;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -17,26 +18,117 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
     public class CosmosReadManyFaultInjectionTests
     {
         [TestMethod]
-        [DataRow(false, DisplayName = "Typed ReadMany retries only the throttled partition and returns all items")]
-        [DataRow(true, DisplayName = "Stream ReadMany retries only the throttled partition and returns all items")]
-        public async Task ReadManyRetriesOnlyThrottledPartitionAndReturnsAllItems(bool useStream)
+        [DataRow(false, DisplayName = "Typed ReadMany cancels the sibling query and throws the terminal 429")]
+        [DataRow(true, DisplayName = "Stream ReadMany cancels the sibling query and returns the terminal 429")]
+        public async Task ReadManyCancelsConcurrentQueryOnTerminal429(bool useStream)
         {
-            using CosmosClient setupClient = TestCommon.CreateCosmosClient();
-            Database database = await setupClient.CreateDatabaseAsync(Guid.NewGuid().ToString());
+            FaultInjectionRule throttle = new FaultInjectionRuleBuilder(
+                id: "throttle-concurrent-query",
+                condition: new FaultInjectionConditionBuilder().WithOperationType(FaultInjectionOperationType.QueryItem).Build(),
+                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.TooManyRequests).Build())
+                .WithHitLimit(2)
+                .Build();
+            FaultInjector injector = new FaultInjector(new List<FaultInjectionRule> { throttle });
+            BlockFirstQueryHandler handler = new BlockFirstQueryHandler();
+            CosmosClientOptions options = new CosmosClientOptions
+            {
+                ConnectionMode = ConnectionMode.Direct,
+                ConsistencyLevel = ConsistencyLevel.Eventual,
+                MaxRetryAttemptsOnRateLimitedRequests = 1,
+            };
+            options.CustomHandlers.Add(handler);
+            using CosmosClient client = TestCommon.CreateCosmosClient(injector.GetFaultInjectionClientOptions(options));
+            Database database = await client.CreateDatabaseAsync(Guid.NewGuid().ToString());
             try
             {
                 ContainerResponse created = await database.CreateContainerAsync("items", "/pk", throughput: 20000);
                 Dictionary<string, string> keysByRange = await CosmosReadManyItemsTests.PickOnePkPerPhysicalPartitionAsync(
                     created.Container, created.Resource, i => $"pk-{i}", candidatePkCount: 100);
                 Assert.IsTrue(keysByRange.Count >= 2, "The test requires two physical partitions.");
-                string[] rangeIds = keysByRange.Keys.Take(2).ToArray();
-                string throttledRangeId = rangeIds[0];
-                string healthyRangeId = rangeIds[1];
+                List<(string, PartitionKey)> items = new List<(string, PartitionKey)>();
+                foreach (string pk in keysByRange.Values.Take(2))
+                {
+                    items.Add(("a", new PartitionKey(pk)));
+                    items.Add(("b", new PartitionKey(pk)));
+                }
+
+                using CancellationTokenSource caller = new CancellationTokenSource();
+                if (useStream)
+                {
+                    using ResponseMessage response = await created.Container.ReadManyItemsStreamAsync(items, cancellationToken: caller.Token);
+                    Assert.AreEqual(HttpStatusCode.TooManyRequests, response.StatusCode);
+                }
+                else
+                {
+                    CosmosException exception = await Assert.ThrowsExceptionAsync<CosmosException>(
+                        () => created.Container.ReadManyItemsAsync<object>(items, cancellationToken: caller.Token));
+                    Assert.AreEqual(HttpStatusCode.TooManyRequests, exception.StatusCode);
+                }
+
+                Assert.AreEqual(2L, throttle.GetHitCount());
+                Assert.IsTrue(handler.BlockedQueryToken.IsCancellationRequested, "The in-flight sibling query must be canceled.");
+                Assert.IsFalse(caller.IsCancellationRequested);
+            }
+            finally
+            {
+                await database.DeleteAsync();
+            }
+        }
+
+        private sealed class BlockFirstQueryHandler : RequestHandler
+        {
+            private int queryCount;
+
+            public CancellationToken BlockedQueryToken { get; private set; }
+
+            public override async Task<ResponseMessage> SendAsync(RequestMessage request, CancellationToken cancellationToken)
+            {
+                // Only the second query reaches fault injection, regardless of partition scheduling order.
+                if (request.OperationType == Documents.OperationType.Query && Interlocked.Increment(ref this.queryCount) == 1)
+                {
+                    this.BlockedQueryToken = cancellationToken;
+                    await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
+                    Assert.Fail("The sibling query did not observe cancellation after the terminal 429.");
+                }
+
+                return await base.SendAsync(request, cancellationToken);
+            }
+        }
+
+        [TestMethod]
+        [DataRow(false, DisplayName = "Typed ReadMany retries only the throttled partition and returns all items")]
+        [DataRow(true, DisplayName = "Stream ReadMany retries only the throttled partition and returns all items")]
+        public Task ReadManyRetriesOnlyThrottledPartitionAndReturnsAllItems(bool useStream)
+        {
+            return VerifyReadManyRetriesAsync(useStream, maxRetries: 3, throttlesPerPartition: new[] { 2, 0 });
+        }
+
+        [TestMethod]
+        public Task ReadManyAppliesRetryBudgetIndependentlyPerPhysicalPartition()
+        {
+            // Three retries would exceed a shared budget of two, but each partition needs only one.
+            return VerifyReadManyRetriesAsync(useStream: false, maxRetries: 2, throttlesPerPartition: new[] { 1, 1, 1 });
+        }
+
+        private static async Task VerifyReadManyRetriesAsync(bool useStream, int maxRetries, int[] throttlesPerPartition)
+        {
+            using CosmosClient setupClient = TestCommon.CreateCosmosClient();
+            Database database = await setupClient.CreateDatabaseAsync(Guid.NewGuid().ToString());
+            try
+            {
+                int partitionCount = throttlesPerPartition.Length;
+                ContainerResponse created = await database.CreateContainerAsync("items", "/pk", throughput: 10000 * partitionCount);
+                Dictionary<string, string> keysByRange = await CosmosReadManyItemsTests.PickOnePkPerPhysicalPartitionAsync(
+                    created.Container, created.Resource, i => $"pk-{i}", candidatePkCount: 100);
+                Assert.IsTrue(keysByRange.Count >= partitionCount, $"The test requires {partitionCount} physical partitions.");
+                string[] rangeIds = keysByRange.Keys.Take(partitionCount).ToArray();
 
                 // Two items per physical partition keep both requests on the query path.
                 List<(string id, PartitionKey partitionKey)> items = new List<(string, PartitionKey)>();
-                foreach (string rangeId in rangeIds)
+                List<FaultInjectionRule> rules = new List<FaultInjectionRule>();
+                for (int rangeIndex = 0; rangeIndex < partitionCount; rangeIndex++)
                 {
+                    string rangeId = rangeIds[rangeIndex];
                     string pk = keysByRange[rangeId];
                     for (int i = 0; i < 2; i++)
                     {
@@ -44,21 +136,23 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                         await created.Container.CreateItemAsync(new { id, pk });
                         items.Add((id, new PartitionKey(pk)));
                     }
-                }
 
-                const int throttles = 2;
-                FaultInjectionRule throttleQueries = new FaultInjectionRuleBuilder(
-                    id: "throttle-one-read-many-partition",
-                    condition: new FaultInjectionConditionBuilder()
-                        .WithOperationType(FaultInjectionOperationType.QueryItem)
-                        .WithConnectionType(FaultInjectionConnectionType.Direct)
-                        .WithEndpoint(new FaultInjectionEndpointBuilder(
-                            database.Id, created.Container.Id, new FeedRangePartitionKeyRange(throttledRangeId)).Build())
-                        .Build(),
-                    result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.TooManyRequests)
-                        .Build())
-                    .WithHitLimit(throttles)
-                    .Build();
+                    if (throttlesPerPartition[rangeIndex] > 0)
+                    {
+                        rules.Add(new FaultInjectionRuleBuilder(
+                            id: $"throttle-read-many-partition-{rangeId}",
+                            condition: new FaultInjectionConditionBuilder()
+                                .WithOperationType(FaultInjectionOperationType.QueryItem)
+                                .WithConnectionType(FaultInjectionConnectionType.Direct)
+                                .WithEndpoint(new FaultInjectionEndpointBuilder(
+                                    database.Id, created.Container.Id, new FeedRangePartitionKeyRange(rangeId)).Build())
+                                .Build(),
+                            result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.TooManyRequests)
+                                .Build())
+                            .WithHitLimit(throttlesPerPartition[rangeIndex])
+                            .Build());
+                    }
+                }
 
                 // Count physical attempts below the retry policy, including the injected failures.
                 ConcurrentBag<string> queryAttempts = new ConcurrentBag<string>();
@@ -66,7 +160,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 {
                     ConnectionMode = ConnectionMode.Direct,
                     ConsistencyLevel = ConsistencyLevel.Eventual,
-                    MaxRetryAttemptsOnRateLimitedRequests = 3,
+                    MaxRetryAttemptsOnRateLimitedRequests = maxRetries,
                     TransportClientHandlerFactory = transport => new TransportClientHelper.TransportClientWrapper(
                         transport,
                         interceptor: (uri, operation, request) =>
@@ -77,7 +171,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                             }
                         }),
                 };
-                FaultInjector injector = new FaultInjector(new List<FaultInjectionRule> { throttleQueries });
+                FaultInjector injector = new FaultInjector(rules);
                 using CosmosClient client = TestCommon.CreateCosmosClient(injector.GetFaultInjectionClientOptions(options));
                 Container container = client.GetContainer(database.Id, created.Container.Id);
 
@@ -95,9 +189,16 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 }
 
                 CollectionAssert.AreEquivalent(items.Select(item => item.id).ToArray(), results.Select(item => item.id).ToArray());
-                Assert.AreEqual((long)throttles, throttleQueries.GetHitCount());
-                Assert.AreEqual(1, queryAttempts.Count(id => id == healthyRangeId), "The healthy partition must not be retried.");
-                Assert.AreEqual(throttles + 1, queryAttempts.Count(id => id == throttledRangeId));
+                foreach (FaultInjectionRule rule in rules)
+                {
+                    Assert.AreEqual((long)rule.GetHitLimit(), rule.GetHitCount(), rule.GetId());
+                }
+
+                for (int i = 0; i < partitionCount; i++)
+                {
+                    Assert.AreEqual(1 + throttlesPerPartition[i], queryAttempts.Count(id => id == rangeIds[i]),
+                        $"Unexpected number of query attempts for physical partition {rangeIds[i]}.");
+                }
             }
             finally
             {
