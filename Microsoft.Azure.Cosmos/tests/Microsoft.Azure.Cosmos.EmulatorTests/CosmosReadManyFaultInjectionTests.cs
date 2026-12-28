@@ -7,6 +7,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
     using System;
     using System.Collections.Concurrent;
     using System.Collections.Generic;
+    using System.Globalization;
     using System.IO;
     using System.Linq;
     using System.Net;
@@ -21,26 +22,22 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
     public class CosmosReadManyFaultInjectionTests
     {
         [TestMethod]
-        [DataRow(false, DisplayName = "Typed ReadMany cancels the sibling query and throws the terminal 429")]
-        [DataRow(true, DisplayName = "Stream ReadMany cancels the sibling query and returns the terminal 429")]
-        public async Task ReadManyCancelsConcurrentQueryOnTerminal429(bool useStream)
+        [DataRow(ConnectionMode.Direct, false)]
+        [DataRow(ConnectionMode.Direct, true)]
+        [DataRow(ConnectionMode.Gateway, false)]
+        [DataRow(ConnectionMode.Gateway, true)]
+        public async Task ReadManyCancelsConcurrentQueryOnTerminal429(ConnectionMode mode, bool useStream)
         {
-            FaultInjectionRule throttle = new FaultInjectionRuleBuilder(
-                id: "throttle-concurrent-query",
-                condition: new FaultInjectionConditionBuilder().WithOperationType(FaultInjectionOperationType.QueryItem).Build(),
-                result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.TooManyRequests).Build())
-                .WithHitLimit(2)
-                .Build();
-            FaultInjector injector = new FaultInjector(new List<FaultInjectionRule> { throttle });
             BlockFirstQueryHandler handler = new BlockFirstQueryHandler();
             CosmosClientOptions options = new CosmosClientOptions
             {
-                ConnectionMode = ConnectionMode.Direct,
+                ConnectionMode = mode,
                 ConsistencyLevel = ConsistencyLevel.Eventual,
                 MaxRetryAttemptsOnRateLimitedRequests = 1,
             };
             options.CustomHandlers.Add(handler);
-            using CosmosClient client = TestCommon.CreateCosmosClient(injector.GetFaultInjectionClientOptions(options));
+            (Action Enable, Func<long> GetHitCount) throttle = ConfigureQueryThrottle(options, hitLimit: 2);
+            using CosmosClient client = TestCommon.CreateCosmosClient(options);
             Database database = await client.CreateDatabaseAsync(Guid.NewGuid().ToString());
             try
             {
@@ -56,6 +53,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 }
 
                 using CancellationTokenSource caller = new CancellationTokenSource();
+                throttle.Enable();
                 if (useStream)
                 {
                     using ResponseMessage response = await created.Container.ReadManyItemsStreamAsync(items, cancellationToken: caller.Token);
@@ -99,18 +97,22 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         }
 
         [TestMethod]
-        [DataRow(false, DisplayName = "Typed ReadMany retries only the throttled partition and returns all items")]
-        [DataRow(true, DisplayName = "Stream ReadMany retries only the throttled partition and returns all items")]
-        public Task ReadManyRetriesOnlyThrottledPartitionAndReturnsAllItems(bool useStream)
+        [DataRow(ConnectionMode.Direct, false)]
+        [DataRow(ConnectionMode.Direct, true)]
+        [DataRow(ConnectionMode.Gateway, false)]
+        [DataRow(ConnectionMode.Gateway, true)]
+        public Task ReadManyRetriesOnlyThrottledPartitionAndReturnsAllItems(ConnectionMode mode, bool useStream)
         {
-            return VerifyReadManyRetriesAsync(useStream, maxRetries: 3, faultsPerPartition: new[] { 2, 0 });
+            return VerifyReadManyRetriesAsync(mode, useStream, maxRetries: 3, faultsPerPartition: new[] { 2, 0 });
         }
 
         [TestMethod]
-        public Task ReadManyAppliesRetryBudgetIndependentlyPerPhysicalPartition()
+        [DataRow(ConnectionMode.Direct)]
+        [DataRow(ConnectionMode.Gateway)]
+        public Task ReadManyAppliesRetryBudgetIndependentlyPerPhysicalPartition(ConnectionMode mode)
         {
             // Three retries would exceed a shared budget of two, but each partition needs only one.
-            return VerifyReadManyRetriesAsync(useStream: false, maxRetries: 2, faultsPerPartition: new[] { 1, 1, 1 });
+            return VerifyReadManyRetriesAsync(mode, useStream: false, maxRetries: 2, faultsPerPartition: new[] { 1, 1, 1 });
         }
 
         [TestMethod]
@@ -118,7 +120,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         [DataRow(FaultInjectionServerErrorType.ReadSessionNotAvailable)]
         public Task ReadManyDirectRetriesOnlyAffectedPartition(FaultInjectionServerErrorType fault)
         {
-            return VerifyReadManyRetriesAsync(useStream: false, maxRetries: 0, faultsPerPartition: new[] { 1, 0 }, fault: fault);
+            return VerifyReadManyRetriesAsync(ConnectionMode.Direct, useStream: false, maxRetries: 0, faultsPerPartition: new[] { 1, 0 }, fault: fault);
         }
 
         private static async Task<(string[] RangeIds, List<(string id, PartitionKey partitionKey)> Items)> SeedPartitionsAsync(
@@ -145,7 +147,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         }
 
         private static async Task VerifyReadManyRetriesAsync(
-            bool useStream, int maxRetries, int[] faultsPerPartition,
+            ConnectionMode mode, bool useStream, int maxRetries, int[] faultsPerPartition,
             FaultInjectionServerErrorType fault = FaultInjectionServerErrorType.TooManyRequests)
         {
             using CosmosClient setupClient = TestCommon.CreateCosmosClient();
@@ -155,12 +157,37 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 int partitionCount = faultsPerPartition.Length;
                 ContainerResponse created = await database.CreateContainerAsync("items", "/pk", throughput: 10000 * partitionCount);
                 (string[] rangeIds, List<(string id, PartitionKey partitionKey)> items) = await SeedPartitionsAsync(created, partitionCount);
-                List<FaultInjectionRule> rules = new List<FaultInjectionRule>();
-                for (int rangeIndex = 0; rangeIndex < partitionCount; rangeIndex++)
+                // Count physical attempts below the retry policy, including the injected failures.
+                ConcurrentDictionary<string, int> queryAttempts = new ConcurrentDictionary<string, int>();
+                CosmosClientOptions options = new CosmosClientOptions
                 {
-                    string rangeId = rangeIds[rangeIndex];
-                    if (faultsPerPartition[rangeIndex] > 0)
+                    ConnectionMode = mode,
+                    ConsistencyLevel = fault == FaultInjectionServerErrorType.ReadSessionNotAvailable
+                        ? ConsistencyLevel.Session
+                        : ConsistencyLevel.Eventual,
+                    MaxRetryAttemptsOnRateLimitedRequests = maxRetries,
+                };
+                List<FaultInjectionRule> rules = new List<FaultInjectionRule>();
+                if (mode == ConnectionMode.Gateway)
+                {
+                    options.HttpClientFactory = () => new HttpClient(CreateGatewayQueryHandler(
+                        HttpStatusCode.TooManyRequests,
+                        (range, endpoint) =>
+                        {
+                            int attempt = queryAttempts.AddOrUpdate(range, 1, (_, count) => count + 1);
+                            return attempt <= faultsPerPartition[Array.IndexOf(rangeIds, range)];
+                        }));
+                }
+                else
+                {
+                    for (int rangeIndex = 0; rangeIndex < partitionCount; rangeIndex++)
                     {
+                        if (faultsPerPartition[rangeIndex] == 0)
+                        {
+                            continue;
+                        }
+
+                        string rangeId = rangeIds[rangeIndex];
                         rules.Add(new FaultInjectionRuleBuilder(
                             id: $"{fault}-read-many-partition-{rangeId}",
                             condition: new FaultInjectionConditionBuilder()
@@ -173,29 +200,20 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                             .WithHitLimit(faultsPerPartition[rangeIndex])
                             .Build());
                     }
-                }
 
-                // Count physical attempts below the retry policy, including the injected failures.
-                ConcurrentBag<string> queryAttempts = new ConcurrentBag<string>();
-                CosmosClientOptions options = new CosmosClientOptions
-                {
-                    ConnectionMode = ConnectionMode.Direct,
-                    ConsistencyLevel = fault == FaultInjectionServerErrorType.ReadSessionNotAvailable
-                        ? ConsistencyLevel.Session
-                        : ConsistencyLevel.Eventual,
-                    MaxRetryAttemptsOnRateLimitedRequests = maxRetries,
-                    TransportClientHandlerFactory = transport => new TransportClientHelper.TransportClientWrapper(
+                    options.FaultInjector = new FaultInjector(rules);
+                    options.TransportClientHandlerFactory = transport => new TransportClientHelper.TransportClientWrapper(
                         transport,
                         interceptor: (uri, operation, request) =>
                         {
                             if (request.OperationType == Documents.OperationType.Query)
                             {
-                                queryAttempts.Add(request.RequestContext.ResolvedPartitionKeyRange.Id);
+                                queryAttempts.AddOrUpdate(request.RequestContext.ResolvedPartitionKeyRange.Id, 1, (_, count) => count + 1);
                             }
-                        }),
-                };
-                FaultInjector injector = new FaultInjector(rules);
-                using CosmosClient client = TestCommon.CreateCosmosClient(injector.GetFaultInjectionClientOptions(options));
+                        });
+                }
+
+                using CosmosClient client = TestCommon.CreateCosmosClient(options);
                 Container container = client.GetContainer(database.Id, created.Container.Id);
 
                 IEnumerable<ToDoActivity> results;
@@ -219,7 +237,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
 
                 for (int i = 0; i < partitionCount; i++)
                 {
-                    Assert.AreEqual(1 + faultsPerPartition[i], queryAttempts.Count(id => id == rangeIds[i]),
+                    Assert.AreEqual(1 + faultsPerPartition[i], queryAttempts[rangeIds[i]],
                         $"Unexpected number of query attempts for physical partition {rangeIds[i]}.");
                 }
             }
@@ -330,6 +348,41 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             return (primary, secondary);
         }
 
+        private static HttpClientHandlerHelper CreateGatewayQueryHandler(HttpStatusCode status, Func<string, Uri, bool> injectFailure)
+        {
+            return new HttpClientHandlerHelper
+            {
+                RequestCallBack = (request, token) =>
+                {
+                    if (request.Method == HttpMethod.Post && request.Headers.Contains(Documents.HttpConstants.HttpHeaders.IsQuery) &&
+                        request.Headers.TryGetValues(
+                        Documents.HttpConstants.HttpHeaders.PartitionKeyRangeId, out IEnumerable<string> values))
+                    {
+                        string range = Documents.PartitionKeyRangeIdentity.FromHeader(values.Single()).PartitionKeyRangeId;
+                        Uri endpoint = new Uri(request.RequestUri.GetLeftPart(UriPartial.Authority));
+                        if (injectFailure(range, endpoint))
+                        {
+                            HttpResponseMessage response = new HttpResponseMessage(status)
+                            {
+                                RequestMessage = request,
+                                Content = new StringContent("{}"),
+                            };
+                            if (status == HttpStatusCode.TooManyRequests)
+                            {
+                                response.Headers.Add(Documents.HttpConstants.HttpHeaders.RetryAfterInMilliseconds, "500");
+                                response.Headers.Add(Documents.WFConstants.BackendHeaders.SubStatus,
+                                    ((int)Documents.SubStatusCodes.RUBudgetExceeded).ToString(CultureInfo.InvariantCulture));
+                            }
+
+                            return Task.FromResult(response);
+                        }
+                    }
+
+                    return null;
+                },
+            };
+        }
+
         private static CosmosClient CreateRegionalClient(
             ConnectionMode mode,
             HttpStatusCode status,
@@ -339,42 +392,21 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             Func<string, Uri, bool> injectFailure)
         {
             // Advertise the same emulator under two loopback aliases to exercise SDK region selection.
-            HttpClientHandlerHelper http = new HttpClientHandlerHelper
+            HttpClientHandlerHelper http = CreateGatewayQueryHandler(status, injectFailure);
+            http.ResponseIntercepter = async (response, request) =>
             {
-                ResponseIntercepter = async (response, request) =>
+                if (request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath == "/" && response.IsSuccessStatusCode)
                 {
-                    if (request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath == "/" && response.IsSuccessStatusCode)
-                    {
-                        using HttpContent content = response.Content;
-                        JObject account = JObject.Parse(await content.ReadAsStringAsync());
-                        JObject first = new JObject { ["name"] = Regions.EastUS, ["databaseAccountEndpoint"] = primary.AbsoluteUri };
-                        JObject second = new JObject { ["name"] = Regions.WestUS, ["databaseAccountEndpoint"] = secondary.AbsoluteUri };
-                        account["writableLocations"] = new JArray(first);
-                        account["readableLocations"] = new JArray(first, second);
-                        response.Content = new StringContent(account.ToString());
-                    }
+                    using HttpContent content = response.Content;
+                    JObject account = JObject.Parse(await content.ReadAsStringAsync());
+                    JObject first = new JObject { ["name"] = Regions.EastUS, ["databaseAccountEndpoint"] = primary.AbsoluteUri };
+                    JObject second = new JObject { ["name"] = Regions.WestUS, ["databaseAccountEndpoint"] = secondary.AbsoluteUri };
+                    account["writableLocations"] = new JArray(first);
+                    account["readableLocations"] = new JArray(first, second);
+                    response.Content = new StringContent(account.ToString());
+                }
 
-                    return response;
-                },
-                RequestCallBack = (request, token) =>
-                {
-                    if (request.Method == HttpMethod.Post && request.Headers.TryGetValues(
-                        Documents.HttpConstants.HttpHeaders.PartitionKeyRangeId, out IEnumerable<string> values))
-                    {
-                        string range = Documents.PartitionKeyRangeIdentity.FromHeader(values.Single()).PartitionKeyRangeId;
-                        Uri endpoint = new Uri(request.RequestUri.GetLeftPart(UriPartial.Authority));
-                        if (injectFailure(range, endpoint))
-                        {
-                            return Task.FromResult(new HttpResponseMessage(status)
-                            {
-                                RequestMessage = request,
-                                Content = new StringContent("{}"),
-                            });
-                        }
-                    }
-
-                    return null;
-                },
+                return response;
             };
 
             return TestCommon.CreateCosmosClient(new CosmosClientOptions
@@ -462,14 +494,18 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             }
         }
 
-        [TestMethod]
-        [DataRow(false, false, DisplayName = "Typed ReadMany throws 429 on the first page")]
-        [DataRow(false, true, DisplayName = "Typed ReadMany throws 429 instead of returning partial results")]
-        [DataRow(true, false, DisplayName = "Stream ReadMany returns 429 on the first page")]
-        [DataRow(true, true, DisplayName = "Stream ReadMany returns 429 instead of returning partial results")]
-        public async Task ReadManySurfaces429AfterQueryRetriesAreExhausted(bool useStream, bool throttleSecondPage)
+        private static (Action Enable, Func<long> GetHitCount) ConfigureQueryThrottle(CosmosClientOptions options, int hitLimit)
         {
-            const int maxRetries = 1;
+            if (options.ConnectionMode == ConnectionMode.Gateway)
+            {
+                bool enabled = false;
+                long hits = 0;
+                options.HttpClientFactory = () => new HttpClient(CreateGatewayQueryHandler(
+                    HttpStatusCode.TooManyRequests,
+                    (range, endpoint) => enabled && Interlocked.Increment(ref hits) <= hitLimit));
+                return (() => enabled = true, () => Math.Min(Interlocked.Read(ref hits), hitLimit));
+            }
+
             FaultInjectionRule throttleQueries = new FaultInjectionRuleBuilder(
                 id: "throttle-read-many-queries",
                 condition: new FaultInjectionConditionBuilder()
@@ -477,19 +513,34 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                     .Build(),
                 result: FaultInjectionResultBuilder.GetResultBuilder(FaultInjectionServerErrorType.TooManyRequests)
                     .Build())
-                // Let the query succeed after three retry cycles so a regression cannot loop forever.
-                .WithHitLimit(3 * (1 + maxRetries))
+                .WithHitLimit(hitLimit)
                 .IsEnabled(false)
                 .Build();
+            options.FaultInjector = new FaultInjector(new List<FaultInjectionRule> { throttleQueries });
+            return (throttleQueries.Enable, throttleQueries.GetHitCount);
+        }
 
-            FaultInjector injector = new FaultInjector(new List<FaultInjectionRule> { throttleQueries });
+        [TestMethod]
+        [DataRow(ConnectionMode.Direct, false, false)]
+        [DataRow(ConnectionMode.Direct, false, true)]
+        [DataRow(ConnectionMode.Direct, true, false)]
+        [DataRow(ConnectionMode.Direct, true, true)]
+        [DataRow(ConnectionMode.Gateway, false, false)]
+        [DataRow(ConnectionMode.Gateway, false, true)]
+        [DataRow(ConnectionMode.Gateway, true, false)]
+        [DataRow(ConnectionMode.Gateway, true, true)]
+        public async Task ReadManySurfaces429AfterQueryRetriesAreExhausted(ConnectionMode mode, bool useStream, bool throttleSecondPage)
+        {
+            const int maxRetries = 1;
             CosmosClientOptions options = new CosmosClientOptions
             {
-                ConnectionMode = ConnectionMode.Direct,
+                ConnectionMode = mode,
                 // Session consistency can turn injected 429s with LSN 0 into session errors.
                 ConsistencyLevel = ConsistencyLevel.Eventual,
                 MaxRetryAttemptsOnRateLimitedRequests = maxRetries,
             };
+            // Let the query succeed after three retry cycles so a regression cannot loop forever.
+            (Action Enable, Func<long> GetHitCount) throttleQueries = ConfigureQueryThrottle(options, 3 * (1 + maxRetries));
 
             if (throttleSecondPage)
             {
@@ -516,7 +567,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                 });
             }
 
-            using CosmosClient client = TestCommon.CreateCosmosClient(injector.GetFaultInjectionClientOptions(options));
+            using CosmosClient client = TestCommon.CreateCosmosClient(options);
             Database database = await client.CreateDatabaseAsync(Guid.NewGuid().ToString());
             try
             {
