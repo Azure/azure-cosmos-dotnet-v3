@@ -1101,7 +1101,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
         /// -> <see cref="Microsoft.Azure.Cosmos.Routing.CollectionRoutingMap.GetRangeByEffectivePartitionKey"/>).
         /// Returns a dictionary keyed by PartitionKeyRange id.
         /// </summary>
-        private static async Task<Dictionary<string, string>> PickOnePkPerPhysicalPartitionAsync(
+        internal static async Task<Dictionary<string, string>> PickOnePkPerPhysicalPartitionAsync(
             Container container,
             ContainerProperties containerProperties,
             Func<int, string> candidatePkFactory,
