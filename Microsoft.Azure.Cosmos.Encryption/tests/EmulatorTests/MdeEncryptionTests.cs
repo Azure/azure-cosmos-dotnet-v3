@@ -421,10 +421,12 @@ namespace Microsoft.Azure.Cosmos.Encryption.EmulatorTests
         }
 
         [DataTestMethod]
-        [DataRow("A256KW", "RSA-OAEP-256", false)]
-        [DataRow("RSA-OAEP-256", "A256KW", false)]
-        [DataRow("RSA-OAEP", "RSA-OAEP-256", true)]
-        public async Task EncryptionRewrapClientEncryptionKeyAcrossAlgorithms(string sourceAlgorithm, string targetAlgorithm, bool reuseKey)
+        [DataRow("A256KW", "RSA-OAEP-256", false, false)]
+        [DataRow("RSA-OAEP-256", "A256KW", false, false)]
+        [DataRow("RSA-OAEP", "RSA-OAEP-256", true, false)]
+        [DataRow("RSA-OAEP", "RSA-OAEP-256", true, true)]
+        public async Task EncryptionRewrapClientEncryptionKeyAcrossAlgorithms(
+            string sourceAlgorithm, string targetAlgorithm, bool reuseKey, bool omitSourceAlgorithm)
         {
             const string versionedRsaKeyUri = "https://example.vault.azure.net/keys/test-rsa/0123456789abcdef0123456789abcdef";
             string cekId = Guid.NewGuid().ToString();
@@ -472,6 +474,19 @@ namespace Microsoft.Azure.Cosmos.Encryption.EmulatorTests
             TestDoc doc = TestDoc.Create();
             PartitionKey partitionKey = new PartitionKey(doc.PK);
             await container.CreateItemAsync(doc, partitionKey);
+
+            if (omitSourceAlgorithm)
+            {
+                // Simulate restored metadata without changing the wrapped key bytes.
+                JObject restoredMetadata = JObject.FromObject(sourceMetadata);
+                restoredMetadata.Remove("algorithm");
+                ClientEncryptionKey sourceKey = writerDatabase.GetClientEncryptionKey(cekId);
+                await sourceKey.ReplaceAsync(new ClientEncryptionKeyProperties(
+                    cekId, DataEncryptionAlgorithm.AeadAes256CbcHmacSha256,
+                    keyResponse.Resource.WrappedDataEncryptionKey, restoredMetadata.ToObject<EncryptionKeyWrapMetadata>()));
+                Assert.IsNull((await sourceKey.ReadAsync()).Resource.EncryptionKeyWrapMetadata.Algorithm);
+            }
+
             await writerDatabase.RewrapClientEncryptionKeyAsync(cekId, targetMetadata);
 
             // A fresh client must use the persisted metadata instead of the original cached key.

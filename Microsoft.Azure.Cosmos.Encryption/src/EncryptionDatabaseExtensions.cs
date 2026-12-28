@@ -217,11 +217,15 @@ namespace Microsoft.Azure.Cosmos.Encryption
                 IfMatchEtag = clientEncryptionKeyProperties.ETag,
             };
 
+            EncryptionKeyWrapMetadata sourceMetadata = clientEncryptionKeyProperties.EncryptionKeyWrapMetadata;
+            KeyEncryptionKeyAlgorithm sourceWrapAlgorithm = string.IsNullOrEmpty(sourceMetadata.Algorithm)
+                ? KeyEncryptionKeyAlgorithm.RSA_OAEP
+                : EncryptionKeyStoreProviderImpl.ParseWrapAlgorithm(sourceMetadata.Algorithm);
             KeyEncryptionKey keyEncryptionKey = KeyEncryptionKey.GetOrCreate(
-                clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Name,
-                clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Value,
+                sourceMetadata.Name,
+                sourceMetadata.Value,
                 encryptionCosmosClient.EncryptionKeyStoreProviderImpl,
-                encryptionAlgorithm: EncryptionKeyStoreProviderImpl.ParseWrapAlgorithm(clientEncryptionKeyProperties.EncryptionKeyWrapMetadata.Algorithm));
+                encryptionAlgorithm: sourceWrapAlgorithm);
 
             byte[] unwrappedKey = keyEncryptionKey.DecryptEncryptionKey(clientEncryptionKeyProperties.WrappedDataEncryptionKey);
 
