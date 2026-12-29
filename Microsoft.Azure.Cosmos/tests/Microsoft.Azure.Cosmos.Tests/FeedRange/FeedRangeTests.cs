@@ -349,6 +349,101 @@ namespace Microsoft.Azure.Cosmos.Tests.FeedRange
             }
         }
 
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task GetFeedRangesAsync_UsesCachedRangesOrRefreshesIncrementally(bool forceRefreshOnColdCache)
+        {
+            const string databaseName = "mockDbName";
+            const string containerName = "mockContainerName";
+            const string containerRid = "ccZ1ANCszwk=";
+            const string initialETag = "\"initial\"";
+            const string firstSplitETag = "\"split-1\"";
+            const string secondSplitETag = "\"split-2\"";
+            Mock<IHttpHandler> mockHttpHandler = new Mock<IHttpHandler>();
+            Uri endpoint = MockSetupsHelper.SetupSingleRegionAccount(
+                "mockAccountInfo",
+                consistencyLevel: ConsistencyLevel.Session,
+                mockHttpHandler,
+                out string primaryRegionEndpoint);
+            MockSetupsHelper.SetupContainerProperties(
+                mockHttpHandler, primaryRegionEndpoint, databaseName, containerName, containerRid);
+
+            Documents.ResourceId rid = Documents.ResourceId.Parse(containerRid);
+            Uri partitionKeyUri = new Uri($"{primaryRegionEndpoint}/dbs/{rid.DatabaseId}/colls/{rid.DocumentCollectionId}/pkranges");
+            List<string> requestETags = new List<string>();
+            mockHttpHandler
+                .Setup(handler => handler.SendAsync(
+                    It.Is<HttpRequestMessage>(request => request.RequestUri == partitionKeyUri),
+                    It.IsAny<CancellationToken>()))
+                .Returns<HttpRequestMessage, CancellationToken>((request, _) =>
+                {
+                    requestETags.Add(request.Headers.TryGetValues(Documents.HttpConstants.HttpHeaders.IfNoneMatch, out IEnumerable<string> values)
+                        ? values.Single()
+                        : null);
+
+                    HttpResponseMessage response = requestETags.Count switch
+                    {
+                        1 => CreatePage(initialETag, "{\"id\":\"0\",\"minInclusive\":\"\",\"maxExclusive\":\"FF\",\"parents\":[]}"),
+                        2 => new HttpResponseMessage(HttpStatusCode.NotModified),
+                        3 => new HttpResponseMessage(HttpStatusCode.NotModified),
+                        4 => CreatePage(firstSplitETag, "{\"id\":\"1\",\"minInclusive\":\"\",\"maxExclusive\":\"80\",\"parents\":[\"0\"]}"),
+                        5 => CreatePage(secondSplitETag, "{\"id\":\"2\",\"minInclusive\":\"80\",\"maxExclusive\":\"FF\",\"parents\":[\"0\"]}"),
+                        6 => new HttpResponseMessage(HttpStatusCode.NotModified),
+                        _ => throw new AssertFailedException("Unexpected partition key range request."),
+                    };
+                    return Task.FromResult(response);
+                });
+
+            using CosmosClient client = new CosmosClient(
+                endpoint.ToString(),
+                Convert.ToBase64String(Encoding.UTF8.GetBytes(Guid.NewGuid().ToString())),
+                new CosmosClientOptions
+                {
+                    HttpClientFactory = () => new HttpClient(new HttpHandlerHelper(mockHttpHandler.Object)),
+                });
+            Container container = client.GetContainer(databaseName, containerName);
+            IReadOnlyList<Cosmos.FeedRange> initialRanges = await container.GetFeedRangesAsync(forceRefreshOnColdCache, default);
+            Assert.AreEqual(2, requestETags.Count, "The cold lookup must stop at the first 304.");
+            Assert.AreEqual(FeedRangeEpk.FullRange.Range, ((FeedRangeEpk)initialRanges.Single()).Range);
+
+            IReadOnlyList<Cosmos.FeedRange> cachedRanges = await container.GetFeedRangesAsync(forceRefresh: false, default);
+            Assert.AreEqual(2, requestETags.Count, "A warm cache-first lookup must not call Gateway for partition key ranges.");
+            Assert.AreEqual(initialRanges.Single().ToJsonString(), cachedRanges.Single().ToJsonString());
+
+            IReadOnlyList<Cosmos.FeedRange> unchangedRanges = await container.GetFeedRangesAsync(default);
+            Assert.AreEqual(3, requestETags.Count, "The existing overload must still refresh a warm cache.");
+            Assert.AreEqual(initialRanges.Single().ToJsonString(), unchangedRanges.Single().ToJsonString());
+
+            IReadOnlyList<Cosmos.FeedRange> splitRanges = await container.GetFeedRangesAsync(forceRefresh: true, default);
+            CollectionAssert.AreEqual(
+                new[] { null, initialETag, initialETag, initialETag, firstSplitETag, secondSplitETag },
+                requestETags);
+            CollectionAssert.AreEqual(
+                new[]
+                {
+                    new Documents.Routing.Range<string>("", "80", true, false),
+                    new Documents.Routing.Range<string>("80", "FF", true, false),
+                },
+                splitRanges.Cast<FeedRangeEpk>().Select(range => range.Range).ToArray());
+
+            IReadOnlyList<Cosmos.FeedRange> cachedSplitRanges = await container.GetFeedRangesAsync(forceRefresh: false, default);
+            Assert.AreEqual(6, requestETags.Count);
+            CollectionAssert.AreEqual(
+                splitRanges.Select(range => range.ToJsonString()).ToArray(),
+                cachedSplitRanges.Select(range => range.ToJsonString()).ToArray());
+
+            static HttpResponseMessage CreatePage(string eTag, string rangeJson)
+            {
+                HttpResponseMessage response = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"_rid\":\"{containerRid}\",\"PartitionKeyRanges\":[{rangeJson}],\"_count\":1}}"),
+                };
+                response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue(eTag);
+                return response;
+            }
+        }
+
         /// <summary>
         /// RangeJsonConverter accepts only (minInclusive=True, maxInclusive=False) combination
         ///     In its serialization its not including minInclusive, maxInclusive combination 

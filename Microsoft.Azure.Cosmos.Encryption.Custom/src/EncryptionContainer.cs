@@ -757,6 +757,15 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             return this.container.GetFeedRangesAsync(cancellationToken);
         }
 
+#if SDKPROJECTREF
+        public override Task<IReadOnlyList<FeedRange>> GetFeedRangesAsync(
+            bool forceRefresh,
+            CancellationToken cancellationToken)
+        {
+            return this.container.GetFeedRangesAsync(forceRefresh, cancellationToken);
+        }
+#endif
+
         public override FeedIterator GetItemQueryStreamIterator(
             FeedRange feedRange,
             QueryDefinition queryDefinition,

@@ -32,11 +32,6 @@ namespace Microsoft.Azure.Cosmos
     internal abstract partial class ContainerCore : ContainerInternal
     {
         private readonly Lazy<BatchAsyncContainerExecutor> lazyBatchExecutor;
-        private static readonly Range<string> allRanges = new Range<string>(
-                            PartitionKeyInternal.MinimumInclusiveEffectivePartitionKey,
-                            PartitionKeyInternal.MaximumExclusiveEffectivePartitionKey,
-                            isMinInclusive: true,
-                            isMaxInclusive: false);
 
         protected ContainerCore(
             CosmosClientContext clientContext,
@@ -260,25 +255,31 @@ namespace Microsoft.Azure.Cosmos
                 cancellationToken: cancellationToken);
         }
 
-        public async Task<IReadOnlyList<FeedRange>> GetFeedRangesAsync(
+        public Task<IReadOnlyList<FeedRange>> GetFeedRangesAsync(
             ITrace trace,
             CancellationToken cancellationToken = default)
         {
+            return this.GetFeedRangesAsync(forceRefresh: true, trace, cancellationToken);
+        }
+
+        protected async Task<IReadOnlyList<FeedRange>> GetFeedRangesAsync(
+            bool forceRefresh,
+            ITrace trace,
+            CancellationToken cancellationToken)
+        {
             PartitionKeyRangeCache partitionKeyRangeCache = await this.ClientContext.DocumentClient.GetPartitionKeyRangeCacheAsync(trace);
 
-            string containerRId;
-            containerRId = await this.GetCachedRIDAsync(
+            string containerRId = await this.GetCachedRIDAsync(
                 forceRefresh: false,
                 trace,
                 cancellationToken);
 
             try
             {
-                IReadOnlyList<PartitionKeyRange> partitionKeyRanges = await partitionKeyRangeCache.TryGetOverlappingRangesAsync(
+                IReadOnlyList<PartitionKeyRange> partitionKeyRanges = await partitionKeyRangeCache.TryGetAllRangesAsync(
                         containerRId,
-                        ContainerCore.allRanges,
                         trace,
-                        forceRefresh: true);
+                        forceRefresh);
 
                 if (partitionKeyRanges == null)
                 {
@@ -296,11 +297,10 @@ namespace Microsoft.Azure.Cosmos
                             trace: trace);
                     }
 
-                    partitionKeyRanges = await partitionKeyRangeCache.TryGetOverlappingRangesAsync(
+                    partitionKeyRanges = await partitionKeyRangeCache.TryGetAllRangesAsync(
                         refreshedContainerRId,
-                        ContainerCore.allRanges,
                         trace,
-                        forceRefresh: true);
+                        forceRefresh);
 
                     if (partitionKeyRanges == null)
                     {
