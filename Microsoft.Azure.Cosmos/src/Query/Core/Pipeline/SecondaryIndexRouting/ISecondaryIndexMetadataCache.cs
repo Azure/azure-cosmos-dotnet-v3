@@ -15,9 +15,9 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
     internal interface ISecondaryIndexMetadataCache
     {
         /// <summary>
-        /// Gets secondary index metadata cached by the source resource identifier or discovers it using
-        /// the supplied source container properties when no cached snapshot exists, the source container's
-        /// referenced GSI list changes, or the three-minute snapshot lifetime expires.
+        /// Gets secondary index metadata cached by the source resource identifier. A cache miss uses the
+        /// supplied source container properties. A changed GSI reference list or expired snapshot refreshes
+        /// the source and referenced candidate metadata from the service.
         /// Expiration is evaluated lazily when the snapshot is read.
         /// </summary>
         /// <returns>The cached or newly discovered secondary index metadata.</returns>
@@ -25,10 +25,5 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             ContainerProperties source,
             ITrace trace,
             CancellationToken cancellationToken);
-
-        /// <summary>
-        /// Invalidates all cached secondary index metadata for a source collection.
-        /// </summary>
-        void Invalidate(string sourceCollectionRid);
     }
 }

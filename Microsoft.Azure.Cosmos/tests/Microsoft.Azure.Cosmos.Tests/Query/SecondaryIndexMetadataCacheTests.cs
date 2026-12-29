@@ -154,7 +154,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         }
 
         [TestMethod]
-        public async Task ExpiredRefreshFailureEvictsStaleSnapshotAndIsNotCached()
+        public async Task ExpiredRefreshFailureRetainsRefreshRequirementAndIsNotCached()
         {
             List<bool> forceRefreshes = new List<bool>();
             CosmosException refreshException = new CosmosException(
@@ -194,107 +194,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
             Assert.AreEqual(refreshException.ActivityId, exception.ActivityId);
             Assert.AreEqual(3, provider.CallCount);
             Assert.AreNotSame(initial, recovered);
-            CollectionAssert.AreEqual(new[] { false, true, false }, forceRefreshes);
-        }
-
-        [TestMethod]
-        public async Task FailedRefreshDoesNotRemoveSnapshotPopulatedAfterInvalidation()
-        {
-            TaskCompletionSource<bool> refreshStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            TaskCompletionSource<bool> releaseRefresh = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            TestProvider provider = new TestProvider(async (_, _, _, forceRefresh) =>
-            {
-                if (forceRefresh)
-                {
-                    refreshStarted.SetResult(true);
-                    await releaseRefresh.Task;
-                    throw new InvalidOperationException("refresh failed");
-                }
-
-                return new[] { CreateMetadata($"gsi{providerCallSequence++}") };
-            });
-            TestClock clock = new TestClock();
-            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider, utcNowProvider: clock.GetUtcNow);
-            ContainerProperties source = CreateSource();
-
-            await cache.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
-            clock.Advance(SecondaryIndexMetadataCache.SnapshotTimeToLive);
-            Task<IEnumerable<ISecondaryIndexMetadata>> failedRefresh = cache.GetSecondaryIndexMetadataAsync(
-                source,
-                NoOpTrace.Singleton,
-                CancellationToken.None);
-            await refreshStarted.Task;
-
-            cache.Invalidate(source.ResourceId);
-            IEnumerable<ISecondaryIndexMetadata> replacement = await cache.GetSecondaryIndexMetadataAsync(
-                source,
-                NoOpTrace.Singleton,
-                CancellationToken.None);
-            releaseRefresh.SetResult(true);
-            await Assert.ThrowsExceptionAsync<InvalidOperationException>(async () => await failedRefresh);
-            IEnumerable<ISecondaryIndexMetadata> cached = await cache.GetSecondaryIndexMetadataAsync(
-                source,
-                NoOpTrace.Singleton,
-                CancellationToken.None);
-
-            Assert.AreSame(replacement, cached);
-            Assert.AreEqual("gsi1", cached.Single().Rid);
-            Assert.AreEqual(3, provider.CallCount);
-        }
-
-        [TestMethod]
-        public async Task InvalidationReplacesWholeSnapshot()
-        {
-            ContainerProperties source = CreateSource();
-            ContainerProperties updatedSource = CreateSource();
-            List<ContainerProperties> discoveredSources = new List<ContainerProperties>();
-            TestProvider provider = new TestProvider((container, _, _) =>
-            {
-                discoveredSources.Add(container);
-                return Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(new[] { CreateMetadata($"gsi{providerCallSequence++}") });
-            });
-            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
-
-            IEnumerable<ISecondaryIndexMetadata> first = await cache.GetSecondaryIndexMetadataAsync(source, NoOpTrace.Singleton, CancellationToken.None);
-            IEnumerable<ISecondaryIndexMetadata> cached = await cache.GetSecondaryIndexMetadataAsync(updatedSource, NoOpTrace.Singleton, CancellationToken.None);
-
-            cache.Invalidate(source.ResourceId);
-            IEnumerable<ISecondaryIndexMetadata> repopulated = await cache.GetSecondaryIndexMetadataAsync(updatedSource, NoOpTrace.Singleton, CancellationToken.None);
-
-            Assert.AreSame(first, cached);
-            Assert.AreNotSame(first, repopulated);
-            Assert.AreEqual(2, provider.CallCount);
-            Assert.AreEqual("gsi0", first.ElementAt(0).Rid);
-            Assert.AreEqual("gsi1", repopulated.ElementAt(0).Rid);
-            Assert.AreSame(source, discoveredSources[0]);
-            Assert.AreSame(updatedSource, discoveredSources[1]);
-        }
-
-        [TestMethod]
-        public void InvalidationRejectsNullResourceId()
-        {
-            TestProvider provider = new TestProvider((_, _, _) =>
-                Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(Array.Empty<ISecondaryIndexMetadata>()));
-            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
-
-            ArgumentNullException exception = Assert.ThrowsException<ArgumentNullException>(() => cache.Invalidate(null));
-
-            Assert.AreEqual("sourceCollectionRid", exception.ParamName);
-        }
-
-        [DataTestMethod]
-        [DataRow("")]
-        [DataRow(" ")]
-        [DataRow("\t\r\n")]
-        public void InvalidationAcceptsEmptyAndWhitespaceResourceIds(string sourceCollectionRid)
-        {
-            TestProvider provider = new TestProvider((_, _, _) =>
-                Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(Array.Empty<ISecondaryIndexMetadata>()));
-            SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
-
-            cache.Invalidate(sourceCollectionRid);
-
-            Assert.AreEqual(0, provider.CallCount);
+            CollectionAssert.AreEqual(new[] { false, true, true }, forceRefreshes);
         }
 
         [TestMethod]
@@ -364,13 +264,10 @@ namespace Microsoft.Azure.Cosmos.Tests.Query
         }
 
         [TestMethod]
-        public async Task CallerCancellationIsForwarded()
+        public async Task PreCanceledCallerDoesNotStartDiscovery()
         {
-            TestProvider provider = new TestProvider((_, _, cancellationToken) =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                return Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(Array.Empty<ISecondaryIndexMetadata>());
-            });
+            TestProvider provider = new TestProvider((_, _, _) =>
+                Task.FromResult<IReadOnlyList<ISecondaryIndexMetadata>>(Array.Empty<ISecondaryIndexMetadata>()));
             SecondaryIndexMetadataCache cache = new SecondaryIndexMetadataCache(provider);
             using CancellationTokenSource cancellationSource = new CancellationTokenSource();
             cancellationSource.Cancel();

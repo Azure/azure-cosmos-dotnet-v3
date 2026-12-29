@@ -45,35 +45,26 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
 
             string sourceCollectionRid = source.ResourceId;
             cancellationToken.ThrowIfCancellationRequested();
+            string membershipFingerprint = CreateMembershipFingerprint(source);
 
             if (this.entries.TryGetValue(sourceCollectionRid, out CacheEntry currentEntry)
                 && !currentEntry.IsExpired(this.utcNowProvider())
                 && string.Equals(
                     currentEntry.MembershipFingerprint,
-                    CreateMembershipFingerprint(source),
+                    membershipFingerprint,
                     StringComparison.Ordinal))
             {
                 return currentEntry.Metadata;
             }
 
-            IEnumerable<ISecondaryIndexMetadata> metadata;
-            try
-            {
-                metadata = await this.provider.GetSecondaryIndexMetadataAsync(
-                    source,
-                    forceRefresh: currentEntry != null,
-                    trace,
-                    cancellationToken);
-            }
-            catch
-            {
-                this.TryRemoveEntry(sourceCollectionRid, currentEntry);
-                throw;
-            }
-
+            IEnumerable<ISecondaryIndexMetadata> metadata = await this.provider.GetSecondaryIndexMetadataAsync(
+                source,
+                forceRefresh: currentEntry != null,
+                trace,
+                cancellationToken);
             CacheEntry refreshedEntry = new CacheEntry(
                 metadata,
-                CreateMembershipFingerprint(source),
+                membershipFingerprint,
                 this.utcNowProvider());
             if (currentEntry == null)
             {
@@ -87,30 +78,9 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             return metadata;
         }
 
-        public void Invalidate(string sourceCollectionRid)
-        {
-            if (sourceCollectionRid == null)
-            {
-                throw new ArgumentNullException(nameof(sourceCollectionRid));
-            }
-
-            this.entries.TryRemove(sourceCollectionRid, out _);
-        }
-
         private static string CreateMembershipFingerprint(ContainerProperties source)
         {
             return string.Join(",", source.MaterializedViews.Select(view => view.ResourceId));
-        }
-
-        private bool TryRemoveEntry(string sourceCollectionRid, CacheEntry entry)
-        {
-            if (entry == null)
-            {
-                return false;
-            }
-
-            ICollection<KeyValuePair<string, CacheEntry>> entries = this.entries;
-            return entries.Remove(new KeyValuePair<string, CacheEntry>(sourceCollectionRid, entry));
         }
 
         private sealed class CacheEntry
