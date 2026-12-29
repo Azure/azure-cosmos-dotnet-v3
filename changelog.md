@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Features Added
 
-- Added a `Container.GetFeedRangesAsync` overload that lets callers reuse cached physical partition ranges or refresh them incrementally before returning. If no ranges are cached, either mode loads them from the service.
+- [6356](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6356) Added a `Container.GetFeedRangesAsync` overload that lets callers reuse cached physical partition ranges or refresh them incrementally before returning. If no ranges are cached, either mode loads them from the service.
 - [6150](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6150) Query: Adds `COMBINEDSCORE` support to rank full-text search results by a weighted sum of scores.
 
 - [6196](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6196) Added preview APIs to prepare feed-range ownership once and perform repeated synchronous partition-key lookups. `Container.CreateFeedRangeOwnershipContextAsync` captures and validates caller-supplied ranges and partition-key metadata without changing the source order. `Container.GetFeedRangeForPartitionKey` reuses that context on the same container instance, returning the original owning range or null without repeating preparation or accessing metadata. Create a new context when the assignment or metadata changes; lookups do not refresh physical partition ownership.
