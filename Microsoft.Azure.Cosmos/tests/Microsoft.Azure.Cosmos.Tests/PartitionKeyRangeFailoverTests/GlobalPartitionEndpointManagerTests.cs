@@ -17,6 +17,8 @@ namespace Microsoft.Azure.Cosmos.Tests
     using Microsoft.Azure.Cosmos.Query.Core.QueryClient;
     using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
+    using Microsoft.Azure.Documents.Collections;
+    using Microsoft.Azure.Documents.Routing;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Moq;
 
@@ -253,6 +255,125 @@ namespace Microsoft.Azure.Cosmos.Tests
 
             response = await container.CreateItemAsync(toDoActivity2, new Cosmos.PartitionKey(toDoActivity2.Pk));
             Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+        }
+
+        [DataTestMethod]
+        [DataRow(true, false, false, DisplayName = "PPAF: typed lease loss retries in West US")]
+        [DataRow(true, false, true, DisplayName = "PPAF: wrapped lease loss retries in West US")]
+        [DataRow(false, true, false, DisplayName = "Multi-master: typed lease loss retries in West US")]
+        [DataRow(false, true, true, DisplayName = "Multi-master: wrapped lease loss retries in West US")]
+        [DataRow(false, false, false, DisplayName = "Single write region without PPAF: typed lease loss returns 503/1022")]
+        [DataRow(false, false, true, DisplayName = "Single write region without PPAF: wrapped lease loss returns 503/1022")]
+        [Timeout(10000)]
+        public async Task CreateItemAsync_LeaseNotFound_SkipsLocalRetryAndRespectsWriteFailover(bool enablePpaf, bool multiMaster, bool wrapped)
+        {
+            SetupAccountAndCacheOperations(
+                enablePpaf, out string alternateRegion, out string globalEndpoint, out string alternateEndpoint,
+                out string databaseName, out string containerName, out ResourceId containerRid,
+                out Mock<IHttpHandler> http, out IReadOnlyList<string> ranges, out TransportAddressUri eastPrimary,
+                multiMaster: multiMaster);
+            MockSetupsHelper.SetupAddresses(http, ranges.First(), alternateEndpoint, alternateRegion, containerRid, out TransportAddressUri westPrimary);
+
+            Mock<TransportClient> transport = new Mock<TransportClient>(MockBehavior.Strict);
+            transport.Setup(t => t.Dispose());
+            // Inject both exception shapes at the transport boundary so the real Direct and regional policies run.
+            DocumentClientException failure = wrapped
+                ? new GoneException(new LeaseNotFoundException(), SubStatusCodes.LeaseNotFound)
+                : new LeaseNotFoundException();
+            transport.Setup(t => t.InvokeResourceOperationAsync(eastPrimary, It.Is<DocumentServiceRequest>(r => r.OperationType == OperationType.Create)))
+                .ThrowsAsync(failure);
+            MockSetupsHelper.SetupCreateItemResponse(transport, westPrimary);
+
+            using CosmosClient client = CreateLeaseLossClient(globalEndpoint, http, transport);
+            Container container = client.GetContainer(databaseName, containerName);
+            ToDoActivity item = new ToDoActivity { Id = "TestItem", Pk = "TestPk" };
+            Task<ItemResponse<ToDoActivity>> write = container.CreateItemAsync(item, new Cosmos.PartitionKey(item.Pk));
+
+            bool expectRegionalRetry = enablePpaf || multiMaster;
+            if (expectRegionalRetry)
+            {
+                ItemResponse<ToDoActivity> response = await write;
+                Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+                if (multiMaster)
+                {
+                    // A Direct in-backoff fallback can also reach West US without an outer 503 retry.
+                    CollectionAssert.AreEqual(new[]
+                    {
+                        new RequestedRegion(Regions.EastUS, RequestedRegionReason.Initial),
+                        new RequestedRegion(Regions.WestUS, RequestedRegionReason.RegionFailover),
+                    }, response.Diagnostics.GetRequestedRegions().ToArray());
+                }
+            }
+            else
+            {
+                CosmosException error = await Assert.ThrowsExceptionAsync<CosmosException>(() => write);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, error.StatusCode);
+                Assert.AreEqual((int)SubStatusCodes.LeaseNotFound, error.SubStatusCode);
+            }
+
+            // Count attempts rather than elapsed time: even the first ordinary Gone retry has zero delay.
+            transport.Verify(t => t.InvokeResourceOperationAsync(eastPrimary, It.IsAny<DocumentServiceRequest>()), Times.Once());
+            transport.Verify(t => t.InvokeResourceOperationAsync(westPrimary, It.Is<DocumentServiceRequest>(r => r.OperationType == OperationType.Create)),
+                expectRegionalRetry ? Times.Once() : Times.Never());
+            transport.VerifyNoOtherCalls();
+        }
+
+        [TestMethod]
+        [Timeout(10000)]
+        public async Task StrongWriteBarrier_LeaseLossOnRefreshedPrimary_Returns503WithoutReplayingWrite()
+        {
+            SetupAccountAndCacheOperations(
+                shouldEnablePPAF: false, out _, out string globalEndpoint, out _,
+                out string databaseName, out string containerName, out _,
+                out Mock<IHttpHandler> http, out _, out TransportAddressUri eastPrimary);
+            Mock<TransportClient> transport = new Mock<TransportClient>(MockBehavior.Strict);
+            transport.Setup(t => t.Dispose());
+            // The write was locally acknowledged, but its global commit still needs confirmation.
+            transport.Setup(t => t.InvokeResourceOperationAsync(eastPrimary, It.Is<DocumentServiceRequest>(r => r.OperationType == OperationType.Create)))
+                .ReturnsAsync(new StoreResponse
+                {
+                    Status = (int)HttpStatusCode.Created,
+                    Headers = new StoreResponseNameValueCollection
+                    {
+                        LSN = "42",
+                        GlobalCommittedLSN = "41",
+                        NumberOfReadRegions = "2",
+                        PartitionKeyRangeId = "1",
+                    },
+                });
+
+            // Let StoreReader wrap the primary's lease failure, rather than injecting a wrapped exception.
+            List<(TransportAddressUri Address, bool ForceRefresh)> probes = new();
+            transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), It.Is<DocumentServiceRequest>(r => r.OperationType == OperationType.Head)))
+                .Callback<TransportAddressUri, DocumentServiceRequest>((uri, request) => probes.Add((uri, request.RequestContext.ForceRefreshAddressCache)))
+                .Returns(() => Task.FromException<StoreResponse>(new LeaseNotFoundException()));
+
+            using CosmosClient client = CreateLeaseLossClient(globalEndpoint, http, transport);
+            Container container = client.GetContainer(databaseName, containerName);
+            ToDoActivity item = new ToDoActivity { Id = "TestItem", Pk = "TestPk" };
+            CosmosException error = await Assert.ThrowsExceptionAsync<CosmosException>(
+                () => container.CreateItemAsync(item, new Cosmos.PartitionKey(item.Pk)));
+
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, error.StatusCode);
+            Assert.AreEqual((int)SubStatusCodes.LeaseNotFound, error.SubStatusCode);
+            Assert.AreEqual(2, probes.Count, "Only the initial barrier and primary confirmation should run.");
+            Assert.AreEqual(eastPrimary, probes[1].Address);
+            Assert.IsTrue(probes[1].ForceRefresh, "Primary confirmation must force an address refresh.");
+            transport.Verify(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(),
+                It.Is<DocumentServiceRequest>(r => r.OperationType == OperationType.Create)), Times.Once());
+        }
+
+        private static CosmosClient CreateLeaseLossClient(string endpoint, Mock<IHttpHandler> http, Mock<TransportClient> transport)
+        {
+            return new CosmosClient(endpoint, MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey, new CosmosClientOptions
+            {
+                ConnectionMode = ConnectionMode.Direct,
+                ApplicationPreferredRegions = new List<string> { Regions.EastUS, Regions.WestUS },
+                AvailabilityStrategy = AvailabilityStrategy.DisabledStrategy(),
+                EnablePartitionLevelCircuitBreaker = false,
+                HttpClientFactory = () => new HttpClient(new HttpHandlerHelper(http.Object)),
+                TransportClientHandlerFactory = _ => transport.Object,
+            });
         }
 
         [DataTestMethod]
