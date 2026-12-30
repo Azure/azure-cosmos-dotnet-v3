@@ -20,6 +20,7 @@ namespace Microsoft.Azure.Cosmos
     using Microsoft.Azure.Cosmos.Routing;
     using Microsoft.Azure.Cosmos.Tests;
     using Microsoft.Azure.Cosmos.Tracing;
+    using Microsoft.Azure.Cosmos.Tracing.TraceData;
     using Microsoft.Azure.Documents;
     using Microsoft.Azure.Documents.Collections;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -196,6 +197,128 @@ namespace Microsoft.Azure.Cosmos
 
             Assert.IsTrue(run > 0);
 
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task GatewaySessionRetry_RecordsActualAttemptRegions(bool regionalDefaultEndpoint)
+        {
+            Uri east = new Uri("https://account-east.documents.azure.com/");
+            Uri west = new Uri("https://account-west.documents.azure.com/");
+            Uri defaultEndpoint = regionalDefaultEndpoint ? east : new Uri("https://account.documents.azure.com/");
+            AccountProperties account = new AccountProperties
+            {
+                EnableMultipleWriteLocations = false,
+                WriteLocationsInternal = new Collection<AccountRegion>
+                {
+                    new AccountRegion { Name = "East", Endpoint = east.ToString() }
+                },
+                ReadLocationsInternal = new Collection<AccountRegion>
+                {
+                    new AccountRegion { Name = "East", Endpoint = east.ToString() },
+                    new AccountRegion { Name = "West", Endpoint = west.ToString() }
+                }
+            };
+            Mock<IDocumentClientInternal> client = new Mock<IDocumentClientInternal>();
+            client.Setup(c => c.ServiceEndpoint).Returns(defaultEndpoint);
+            client.Setup(c => c.GetDatabaseAccountInternalAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(account);
+            ConnectionPolicy connectionPolicy = new ConnectionPolicy();
+            connectionPolicy.PreferredLocations.Add("West");
+            connectionPolicy.PreferredLocations.Add("East");
+            using GlobalEndpointManager endpointManager = new GlobalEndpointManager(client.Object, connectionPolicy);
+            endpointManager.InitializeAccountPropertiesAndStartBackgroundRefresh(account);
+            int attempts = 0;
+            using HttpMessageHandler handler = new MockMessageHandler(httpRequest =>
+            {
+                HttpResponseMessage response = new HttpResponseMessage(++attempts == 1 ? HttpStatusCode.NotFound : HttpStatusCode.OK)
+                {
+                    RequestMessage = httpRequest,
+                    Content = new StringContent("{}")
+                };
+                if (attempts == 1)
+                {
+                    response.Headers.Add(WFConstants.BackendHeaders.SubStatus, ((int)SubStatusCodes.ReadSessionNotAvailable).ToString());
+                }
+
+                return Task.FromResult(response);
+            });
+            using GatewayStoreModel storeModel = new GatewayStoreModel(
+                endpointManager, new SessionContainer(defaultEndpoint.Host), ConsistencyLevel.Session,
+                DocumentClientEventSource.Instance, null,
+                MockCosmosUtil.CreateCosmosHttpClient(() => new HttpClient(handler)),
+                GlobalPartitionEndpointManagerNoOp.Instance);
+            TestUtils.SetupCachesInGatewayStoreModel(storeModel, endpointManager);
+            using ITrace trace = Tracing.Trace.GetRootTrace(nameof(GatewaySessionRetry_RecordsActualAttemptRegions));
+            ClientSideRequestStatisticsTraceDatum statistics = new ClientSideRequestStatisticsTraceDatum(DateTime.UtcNow, trace);
+            using ActivityScope activity = new ActivityScope(Guid.NewGuid());
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Read, ResourceType.Document,
+                new Uri(defaultEndpoint, "dbs/db1/colls/coll1/docs/doc1"),
+                null, AuthorizationTokenType.PrimaryMasterKey, null);
+            request.RequestContext.ClientRequestStatistics = statistics;
+            ClientRetryPolicy policy = new ClientRetryPolicy(
+                endpointManager, GlobalPartitionEndpointManagerNoOp.Instance, new RetryOptions(), true, false);
+            policy.OnBeforeSendRequest(request);
+            Assert.AreEqual(west, request.RequestContext.LocationEndpointToRoute);
+            DocumentClientException failure = await Assert.ThrowsExceptionAsync<DocumentClientException>(
+                () => storeModel.ProcessMessageAsync(request));
+            Assert.AreEqual(HttpStatusCode.NotFound, failure.StatusCode);
+            Assert.AreEqual(SubStatusCodes.ReadSessionNotAvailable, failure.GetSubStatus());
+            Assert.IsTrue((await policy.ShouldRetryAsync(failure, CancellationToken.None)).ShouldRetry);
+
+            policy.OnBeforeSendRequest(request);
+            Assert.AreEqual(east, request.RequestContext.LocationEndpointToRoute);
+            using (DocumentServiceResponse success = await storeModel.ProcessMessageAsync(request))
+            {
+                Assert.AreEqual(HttpStatusCode.OK, success.StatusCode);
+            }
+
+            Assert.AreEqual(2, attempts);
+            Assert.AreEqual(2, statistics.HttpResponseStatisticsList.Count);
+            Assert.AreEqual("West", statistics.HttpResponseStatisticsList[0].Region);
+            Assert.AreEqual(west.Host, statistics.HttpResponseStatisticsList[0].RequestUri.Host);
+            Assert.AreEqual("East", statistics.HttpResponseStatisticsList[1].Region);
+            Assert.AreEqual(east.Host, statistics.HttpResponseStatisticsList[1].RequestUri.Host);
+            IReadOnlyList<(string regionName, Uri uri)> contacted = new Diagnostics.CosmosTraceDiagnostics(trace).GetContactedRegions();
+            Assert.AreEqual(2, contacted.Count);
+            Assert.IsTrue(contacted.Any(pair => pair.regionName == "West" && pair.uri.Host == west.Host));
+            Assert.IsTrue(contacted.Any(pair => pair.regionName == "East" && pair.uri.Host == east.Host));
+        }
+
+        [DataTestMethod]
+        [DataRow("West")]
+        [DataRow(null)]
+        public async Task GatewayUnknownRegion_DoesNotRetainPreviousAttemptRegion(string previousRegion)
+        {
+            Uri endpoint = new Uri("https://account.documents.azure.com/");
+            Mock<IDocumentClientInternal> client = new Mock<IDocumentClientInternal>();
+            client.Setup(c => c.ServiceEndpoint).Returns(endpoint);
+            using GlobalEndpointManager endpointManager = new GlobalEndpointManager(client.Object, new ConnectionPolicy());
+            using HttpMessageHandler handler = new MockMessageHandler(httpRequest => Task.FromResult(
+                new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = httpRequest, Content = new StringContent("{}") }));
+            using GatewayStoreModel storeModel = new GatewayStoreModel(
+                endpointManager, new SessionContainer(endpoint.Host), ConsistencyLevel.Eventual,
+                DocumentClientEventSource.Instance, null,
+                MockCosmosUtil.CreateCosmosHttpClient(() => new HttpClient(handler)),
+                GlobalPartitionEndpointManagerNoOp.Instance);
+            TestUtils.SetupCachesInGatewayStoreModel(storeModel, endpointManager);
+            using ITrace trace = Tracing.Trace.GetRootTrace(nameof(GatewayUnknownRegion_DoesNotRetainPreviousAttemptRegion));
+            ClientSideRequestStatisticsTraceDatum statistics = new ClientSideRequestStatisticsTraceDatum(DateTime.UtcNow, trace);
+            using ActivityScope activity = new ActivityScope(Guid.NewGuid());
+            using DocumentServiceRequest request = DocumentServiceRequest.Create(
+                OperationType.Read, ResourceType.Document, new Uri(endpoint, "dbs/db1/colls/coll1/docs/doc1"),
+                null, AuthorizationTokenType.PrimaryMasterKey, null);
+            request.RequestContext.RouteToLocation(endpoint);
+            request.RequestContext.RegionName = previousRegion;
+            request.RequestContext.ClientRequestStatistics = statistics;
+            using DocumentServiceResponse response = await storeModel.ProcessMessageAsync(request);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.IsNull(request.RequestContext.RegionName);
+            Assert.AreEqual(1, statistics.HttpResponseStatisticsList.Count);
+            Assert.IsTrue(string.IsNullOrEmpty(statistics.HttpResponseStatisticsList[0].Region));
+            Assert.AreEqual(0, new Diagnostics.CosmosTraceDiagnostics(trace).GetContactedRegions().Count);
         }
 
         /// <summary>

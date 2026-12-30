@@ -204,8 +204,8 @@ namespace Microsoft.Azure.Cosmos.Routing
 
         /// <summary>
         /// Set region name for a location if present in the locationcache otherwise set region name as null.
-        /// For multi-master accounts, if endpoint's hostname is same as default endpoint hostname,
-        /// set regionName to the first available write region.
+        /// A regional default endpoint uses its known region. For a global default endpoint,
+        /// only multi-master accounts use the first available write region.
         /// </summary>
         /// <param name="endpoint"></param>
         /// <param name="regionName"></param>
@@ -221,10 +221,10 @@ namespace Microsoft.Azure.Cosmos.Routing
             {
                 // Use account-level enableMultipleWriteLocations (not CanUseMultipleWriteLocations which also
                 // requires client opt-in) because diagnostics should resolve the region regardless of whether
-                // the client uses multi-write. The default endpoint routes to the first write region server-side.
-                regionName = this.enableMultipleWriteLocations
+                // the client uses multi-write. A global default endpoint routes to the first write region server-side.
+                regionName = this.GetExactLocation(this.defaultEndpoint) ?? (this.enableMultipleWriteLocations
                     ? this.GetLocation(this.defaultEndpoint)
-                    : null;
+                    : null);
                 return regionName != null;
             }
 
