@@ -292,15 +292,11 @@ namespace Microsoft.Azure.Cosmos.Tracing.TraceData
                 // expected — see internal-spec §3.1 and AC14).
                 this.TraceSummary?.HedgingDetectionState?.AppendResponded(regionName);
 
-                if (responseStatistics.StoreResult != null && !((HttpStatusCode)responseStatistics.StoreResult.StatusCode).IsSuccess()
-                    && !(responseStatistics.StoreResult.StatusCode == StatusCodes.NotFound && responseStatistics.StoreResult.SubStatusCode == SubStatusCodes.Unknown)
-                    && !(responseStatistics.StoreResult.StatusCode == StatusCodes.Conflict && responseStatistics.StoreResult.SubStatusCode == SubStatusCodes.Unknown)
-                    && !(responseStatistics.StoreResult.StatusCode == StatusCodes.PreconditionFailed && responseStatistics.StoreResult.SubStatusCode == SubStatusCodes.Unknown))
+                if (responseStatistics.StoreResult != null && ClientSideRequestStatisticsTraceDatum.IsFailedResponse(
+                    (HttpStatusCode)responseStatistics.StoreResult.StatusCode,
+                    responseStatistics.StoreResult.SubStatusCode))
                 {
-                    if (this.TraceSummary != null)
-                    {
-                        this.TraceSummary.IncrementFailedCount();
-                    }
+                    this.TraceSummary?.IncrementFailedCount();
                 }
                 
                 // Reset the shallow copy
@@ -448,6 +444,19 @@ namespace Microsoft.Azure.Cosmos.Tracing.TraceData
                                                                            exception: null,
                                                                            region: Convert.ToString(regionName),
                                                                            requestMessage: request));
+
+                if (response != null && !response.StatusCode.IsSuccess())
+                {
+                    SubStatusCodes subStatusCode = response.Headers.TryGetValues(
+                        WFConstants.BackendHeaders.SubStatus,
+                        out IEnumerable<string> values)
+                        ? Headers.GetSubStatusCodes(values.FirstOrDefault())
+                        : SubStatusCodes.Unknown;
+                    if (ClientSideRequestStatisticsTraceDatum.IsFailedResponse(response.StatusCode, subStatusCode))
+                    {
+                        this.TraceSummary?.IncrementFailedCount();
+                    }
+                }
             }
         }
 
@@ -481,7 +490,21 @@ namespace Microsoft.Azure.Cosmos.Tracing.TraceData
                                                                            exception: exception,
                                                                            region: Convert.ToString(regionName),
                                                                            requestMessage: request));
+
+                if (exception != null)
+                {
+                    this.TraceSummary?.IncrementFailedCount();
+                }
             }
+        }
+
+        private static bool IsFailedResponse(HttpStatusCode statusCode, SubStatusCodes subStatusCode)
+        {
+            return !statusCode.IsSuccess()
+                && !(subStatusCode == SubStatusCodes.Unknown
+                    && (statusCode == HttpStatusCode.NotFound
+                        || statusCode == HttpStatusCode.Conflict
+                        || statusCode == HttpStatusCode.PreconditionFailed));
         }
 
         private DateTime UpdateRequestEndTime(DateTime requestEndTimeUtc)

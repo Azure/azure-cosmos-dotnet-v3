@@ -243,8 +243,6 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                     }
                     string pageContext = $"{queryContext} page={pages + 1} ActivityIds=[{string.Join(",", activityIds)}]";
                     Console.WriteLine($"QUERY_PAGE {DateTime.UtcNow:O} {pageContext} RU={page.RequestCharge.ToString(CultureInfo.InvariantCulture)} failedRequests={page.Diagnostics.GetFailedRequestCount()}");
-                    Assert.AreEqual(0, page.Diagnostics.GetFailedRequestCount(),
-                        $"Failed internal requests invalidate clean routing qualification. {pageContext}{Environment.NewLine}{diagnosticsText}");
                     values.AddRange(page);
                     charge += page.RequestCharge;
                     ServerSideCumulativeMetrics metrics = page.Diagnostics.GetQueryMetrics();

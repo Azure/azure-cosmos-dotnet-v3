@@ -34,9 +34,14 @@ namespace Microsoft.Azure.Cosmos
         }
 
         /// <summary>
-        ///  This represents the count of failed requests.
+        /// Gets the count of failed service request attempts in Direct and Gateway modes.
         /// </summary>
-        /// <returns>The count of failed requests with cosmos service.</returns>
+        /// <remarks>
+        /// Each recorded attempt, including retries, is counted separately. Non-2xx responses
+        /// are counted except HTTP 404, 409, and 412 with no nonzero substatus code.
+        /// Recorded HTTP transport exceptions are also counted.
+        /// </remarks>
+        /// <returns>The count of failed request attempts with the Cosmos service.</returns>
         public virtual int GetFailedRequestCount()
         {
             // Default implementation avoids breaking change for users upgrading.
