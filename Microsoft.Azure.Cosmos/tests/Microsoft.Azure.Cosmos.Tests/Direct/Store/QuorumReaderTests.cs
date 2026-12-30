@@ -1349,17 +1349,20 @@ namespace Microsoft.Azure.Documents
         }
 
         [DataTestMethod]
-        [DataRow(false, false)]
-        [DataRow(true, false)]
-        [DataRow(true, true, DisplayName = "Sequential and primary 410/1022 propagate as 503/1022 without local retry")]
-        public async Task ReadBarrier_AfterLsnConvergence_LeaseLossChecksPrimary(bool throwLeaseException, bool failPrimary)
+        [DataRow(false, false, false)]
+        [DataRow(true, false, false)]
+        [DataRow(true, true, false, DisplayName = "Sequential and primary 410/1022 propagate as 503/1022 without local retry")]
+        [DataRow(false, false, true, DisplayName = "Database HEADFEED: a returned 410/1022 triggers primary confirmation")]
+        [DataRow(true, false, true, DisplayName = "Database HEADFEED: secondary lease loss recovers on the refreshed primary")]
+        [DataRow(true, true, true, DisplayName = "Database HEADFEED: confirmed primary lease loss propagates as 503/1022")]
+        public async Task ReadBarrier_AfterLsnConvergence_LeaseLossChecksPrimary(bool throwLeaseException, bool failPrimary, bool databaseRead)
         {
             if (BarrierRequestHelper.IsOldBarrierRequestHandlingEnabled)
             {
                 Assert.Inconclusive("The legacy barrier does not use sequential GCLSN probes.");
             }
 
-            using DocumentServiceRequest request = GetRequestEntity();
+            using DocumentServiceRequest request = GetRequestEntity(resourceType: databaseRead ? ResourceType.Database : ResourceType.Document);
             request.RequestContext.OriginalRequestConsistencyLevel = ConsistencyLevel.Strong;
             int secondaryHeads = 0;
             int primaryHeads = 0;
@@ -1367,7 +1370,8 @@ namespace Microsoft.Azure.Documents
             QuorumReader reader = GetQuorumReader((uri, probe) =>
             {
                 bool primary = uri.AbsolutePath.EndsWith("/0p/", StringComparison.Ordinal);
-                if (probe.OperationType == OperationType.Head)
+                if (probe.OperationType == (databaseRead ? OperationType.HeadFeed : OperationType.Head) &&
+                    probe.ResourceType == (databaseRead ? ResourceType.Database : ResourceType.Collection))
                 {
                     if (primary)
                     {
@@ -2218,19 +2222,23 @@ namespace Microsoft.Azure.Documents
         /// Get a dummy request entity.
         /// </summary>
         /// <param name="cancellationToken">Cancellation token.</param>
+        /// <param name="resourceType">The original read resource, which determines the generated barrier probe.</param>
         /// <returns>Dummy request entity.</returns>
-        private static DocumentServiceRequest GetRequestEntity(CancellationToken cancellationToken = default)
+        private static DocumentServiceRequest GetRequestEntity(
+            CancellationToken cancellationToken = default,
+            ResourceType resourceType = ResourceType.Document)
         {
+            bool databaseRead = resourceType == ResourceType.Database;
             DocumentServiceRequest entity = DocumentServiceRequest.Create(
                 OperationType.Read,
-                ResourceType.Document,
+                resourceType,
                 AuthorizationTokenType.SystemAll);
-            entity.ResourceId = "1-MxAPlgMgA=";
-            entity.Headers[HttpConstants.HttpHeaders.ConsistencyLevel] = ConsistencyLevel.BoundedStaleness.ToString();
+            entity.ResourceId = databaseRead ? "1-MxAA==" : "1-MxAPlgMgA=";
+            entity.Headers[HttpConstants.HttpHeaders.ConsistencyLevel] = (databaseRead ? ConsistencyLevel.Strong : ConsistencyLevel.BoundedStaleness).ToString();
             entity.RequestContext = new DocumentServiceRequestContext
             {
                 RequestChargeTracker = new RequestChargeTracker(),
-                TargetIdentity = new ServiceIdentity("dummyTargetIdentity1", new Uri("http://dummyTargetIdentity1"), false),
+                TargetIdentity = new ServiceIdentity("dummyTargetIdentity1", new Uri("http://dummyTargetIdentity1"), databaseRead),
                 ResolvedPartitionKeyRange = new PartitionKeyRange(),
                 ClientRequestStatistics = new ClientSideRequestStatistics(),
                 TimeoutHelper = new TimeoutHelper(TimeSpan.FromMinutes(5), cancellationToken)

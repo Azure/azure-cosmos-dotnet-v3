@@ -442,10 +442,11 @@ namespace Microsoft.Azure.Documents
             return new ReadReplicaResult(false, storeResultList.GetValueAndDereference());
         }
 
-        // Only collection HEAD probes bypass the lease-loss cutoff.
+        // Preserve primary confirmation for both probe shapes created by BarrierRequestHelper.CreateAsync.
         private static bool IsBarrierRequest(DocumentServiceRequest request)
         {
-            return request.OperationType == OperationType.Head && request.ResourceType == ResourceType.Collection;
+            return (request.OperationType == OperationType.Head && request.ResourceType == ResourceType.Collection)
+                || (request.OperationType == OperationType.HeadFeed && request.ResourceType == ResourceType.Database);
         }
 
         private void StartBackgroundAddressRefreshOnce(DocumentServiceRequest entity)

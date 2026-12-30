@@ -174,6 +174,82 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
+        [DataRow(nameof(ReadMode.Strong), false)]
+        [DataRow(nameof(ReadMode.Strong), true)]
+        [DataRow(nameof(ReadMode.BoundedStaleness), false)]
+        [DataRow(nameof(ReadMode.BoundedStaleness), true)]
+        public async Task QuorumRead_ThreeReplicas_LeaseLossStopsOnlyForPrimaryAsync(string mode, bool failPrimary)
+        {
+            using DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Read);
+            request.RequestContext.ResolvedPartitionTargetReplicaSetSize = 3;
+            request.RequestContext.PerformLocalRefreshOnGoneException = true;
+            AddressInformation[] addresses = CreateAddressInformation(3);
+            Uri[] replicas = addresses.Select(address => new Uri(address.PhysicalUri)).ToArray();
+            Uri failedReplica = replicas[failPrimary ? 0 : 1];
+            Mock<IAddressResolver> resolver = new Mock<IAddressResolver>();
+            resolver.Setup(r => r.ResolveAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new PartitionAddressInformation(addresses, false, partitionTargetReplicaSetSize: 3));
+
+            // Order only the replicas selected by QuorumReader. P and S1 form the first batch; S2 is spare.
+            Mock<IAddressEnumerator> enumerator = new Mock<IAddressEnumerator>();
+            enumerator.Setup(e => e.GetTransportAddresses(It.IsAny<IReadOnlyList<TransportAddressUri>>(),
+                It.IsAny<Lazy<ConcurrentDictionary<TransportAddressUri, bool>>>(), It.IsAny<bool>()))
+                .Returns<IReadOnlyList<TransportAddressUri>, Lazy<ConcurrentDictionary<TransportAddressUri, bool>>, bool>(
+                    (uris, _, _) => uris.OrderBy(uri => Array.IndexOf(replicas, uri.Uri)));
+
+            List<Uri> calls = new List<Uri>();
+            Mock<TransportClient> transport = new Mock<TransportClient>(MockBehavior.Strict);
+            transport.Setup(t => t.InvokeResourceOperationAsync(It.IsAny<TransportAddressUri>(), request))
+                .Returns<TransportAddressUri, DocumentServiceRequest>((address, _) =>
+                {
+                    calls.Add(address.Uri);
+                    if (address.Uri == failedReplica)
+                    {
+                        throw new LeaseNotFoundException();
+                    }
+
+                    return Task.FromResult(new StoreResponse
+                    {
+                        Status = (int)StatusCodes.Ok,
+                        Headers = new StoreResponseNameValueCollection { LSN = "100", LocalLSN = "100", GlobalCommittedLSN = "100", NumberOfReadRegions = "1" }
+                    });
+                });
+
+            List<(Uri, StatusCodes)> recorded = new List<(Uri, StatusCodes)>();
+            Mock<IClientSideRequestStatistics> statistics = new Mock<IClientSideRequestStatistics>();
+            statistics.SetupGet(s => s.ContactedReplicas).Returns(new List<TransportAddressUri>());
+            statistics.Setup(s => s.RecordResponse(request, It.IsAny<StoreResult>(), It.IsAny<DateTime>(), It.IsAny<DateTime>()))
+                .Callback<DocumentServiceRequest, StoreResult, DateTime, DateTime>((_, result, _, _) =>
+                    recorded.Add((result.StorePhysicalAddress, result.StatusCode)));
+            request.RequestContext.ClientRequestStatistics = statistics.Object;
+
+            Mock<IServiceConfigurationReader> config = new Mock<IServiceConfigurationReader>();
+            config.SetupGet(c => c.DefaultConsistencyLevel).Returns(Enum.Parse<ConsistencyLevel>(mode));
+            AddressSelector selector = new AddressSelector(resolver.Object, Protocol.Tcp);
+            StoreReader storeReader = new StoreReader(transport.Object, selector, enumerator.Object, new NullSessionContainer(), enableReplicaValidation: false);
+            QuorumReader reader = new QuorumReader(transport.Object, selector, storeReader, config.Object, authorizationTokenProvider: null);
+            Task<StoreResponse> read = reader.ReadStrongAsync(request, readQuorumValue: 2, readMode: Enum.Parse<ReadMode>(mode));
+
+            if (failPrimary)
+            {
+                GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => read);
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+            }
+            else
+            {
+                Assert.AreEqual(HttpStatusCode.OK, (await read).StatusCode);
+            }
+
+            Uri[] expected = failPrimary ? new[] { replicas[0], replicas[1] } : replicas;
+            CollectionAssert.AreEqual(expected, calls);
+            CollectionAssert.AreEquivalent(expected.Select(uri => (uri, uri == failedReplica ? StatusCodes.Gone : StatusCodes.Ok)).ToArray(),
+                recorded, "Record the entire batch, including the healthy secondary after primary lease loss.");
+            resolver.Verify(r => r.ResolveAsync(request, false, It.IsAny<CancellationToken>()), Times.Once);
+            resolver.Verify(r => r.ResolveAsync(request, true, It.IsAny<CancellationToken>()), Times.Never);
+            resolver.Verify(r => r.ResolveAsync(It.Is<DocumentServiceRequest>(clone => clone != request), true, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        [TestMethod]
         [DataRow(nameof(ConsistencyLevel.Strong), 4, 2)]
         [DataRow(nameof(ConsistencyLevel.BoundedStaleness), 4, 2)]
         [DataRow(nameof(ConsistencyLevel.Strong), 5, 3)]
@@ -245,11 +321,12 @@ namespace Microsoft.Azure.Documents
 
         [TestMethod]
         [DataRow(nameof(OperationType.Head), nameof(ResourceType.Collection), true)]
-        [DataRow(nameof(OperationType.HeadFeed), nameof(ResourceType.Database), false)]
+        [DataRow(nameof(OperationType.HeadFeed), nameof(ResourceType.Database), true)]
         [DataRow(nameof(OperationType.Head), nameof(ResourceType.Database), false)]
         [DataRow(nameof(OperationType.HeadFeed), nameof(ResourceType.Collection), false)]
         [DataRow(nameof(OperationType.Head), nameof(ResourceType.Document), false)]
         [DataRow(nameof(OperationType.HeadFeed), nameof(ResourceType.Document), false)]
+        [DataRow(nameof(OperationType.Read), nameof(ResourceType.Database), false)]
         public async Task Barrier_LeaseNotFound_OnlyBarrierProbesReturnResponseForPrimaryConfirmationAsync(
             string operation, string resource, bool isBarrier)
         {
@@ -282,9 +359,11 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
-        public async Task PrimaryBarrier_CachedLeaseLoss_RefreshesAndRetriesOnceAsync()
+        [DataRow(nameof(OperationType.Head), nameof(ResourceType.Collection))]
+        [DataRow(nameof(OperationType.HeadFeed), nameof(ResourceType.Database))]
+        public async Task PrimaryBarrier_CachedLeaseLoss_RefreshesAndRetriesOnceAsync(string operation, string resource)
         {
-            using DocumentServiceRequest request = CreateLeaseReadRequest(OperationType.Head, ResourceType.Collection);
+            using DocumentServiceRequest request = CreateLeaseReadRequest(Enum.Parse<OperationType>(operation), Enum.Parse<ResourceType>(resource));
             request.RequestContext.PerformLocalRefreshOnGoneException = true;
             Mock<IAddressResolver> resolver = this.GetMockAddressCache(CreateAddressInformation(4));
             Mock<TransportClient> transport = new Mock<TransportClient>();
