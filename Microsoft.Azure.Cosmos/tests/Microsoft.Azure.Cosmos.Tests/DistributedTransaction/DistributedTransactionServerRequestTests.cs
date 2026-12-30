@@ -135,7 +135,7 @@ namespace Microsoft.Azure.Cosmos.Tests.DistributedTransaction
             private readonly TaskCompletionSource<bool> release;
 
             public GatedStreamOperation(
-                DistributedTransactionRequestOptions options,
+                DistributedTransactionItemRequestOptions options,
                 Stream payload,
                 TaskCompletionSource<bool> entered,
                 TaskCompletionSource<bool> release)

@@ -92,7 +92,7 @@ namespace Microsoft.Azure.Cosmos.Tests
         [DataRow("  ")]
         public void Constructor_SessionToken_IsNormalizedWhenRead(string sessionToken)
         {
-            DistributedTransactionRequestOptions options = new DistributedTransactionRequestOptions { SessionToken = sessionToken };
+            DistributedTransactionItemRequestOptions options = new DistributedTransactionItemRequestOptions { SessionToken = sessionToken };
             DistributedTransactionOperation operation = new DistributedTransactionOperation(
                 OperationType.Read, 0, "db", "container", new PartitionKey("pk"), "id", options);
 

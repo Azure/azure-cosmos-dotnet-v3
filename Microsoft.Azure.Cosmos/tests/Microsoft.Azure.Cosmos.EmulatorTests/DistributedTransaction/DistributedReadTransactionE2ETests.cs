@@ -182,48 +182,61 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
             response.Dispose();
         }
 
-        [TestMethod]
-        public async Task ReadTransaction_AllItemsMissing_AllReturnNotFound()
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadTransaction_AllItemsMissing_RespectsIfExists(bool ifExists)
         {
             string pk1 = Guid.NewGuid().ToString();
             string pk2 = Guid.NewGuid().ToString();
 
-            DistributedTransactionResponse response = await this.client
+            using DistributedTransactionResponse response = await this.client
                 .CreateDistributedReadTransaction()
                 .ReadItem(this.container, new PartitionKey(pk1), Guid.NewGuid().ToString())
                 .ReadItem(this.container, new PartitionKey(pk2), Guid.NewGuid().ToString())
-                .ExecuteTransactionAsync(CancellationToken.None);
+                .ExecuteTransactionAsync(new DistributedReadTransactionRequestOptions { IfExists = ifExists }, CancellationToken.None);
 
-            // Pin the coordinator contract: envelope is 200 (multi-status), each missing item surfaces as a per-op 404.
-            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, "Envelope status should be 200 even when all per-op results are 404.");
+            Assert.AreEqual(ifExists, response.IsSuccessStatusCode, "Missing items should succeed only when IfExists is enabled.");
+            Assert.AreEqual(ifExists ? HttpStatusCode.OK : HttpStatusCode.NotFound, response.StatusCode);
             Assert.AreEqual(2, response.Count);
             for (int i = 0; i < response.Count; i++)
             {
-                Assert.AreEqual(HttpStatusCode.NotFound, response[i].StatusCode, $"Op[{i}] should be 404 NotFound for a missing item.");
+                Assert.AreEqual(ifExists ? HttpStatusCode.NoContent : HttpStatusCode.NotFound, response[i].StatusCode);
+                Assert.IsNull(response.GetOperationResultAtIndex<ToDoActivity>(i).Resource);
             }
-
-            response.Dispose();
         }
 
-        [TestMethod]
-        public async Task ReadTransaction_OneExistsOneMissing_ReturnsMixedResults()
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadTransaction_OneExistsOneMissing_RespectsIfExists(bool ifExists)
         {
             ToDoActivity existing = await this.SeedItemAsync(this.container);
             string missingPk = Guid.NewGuid().ToString();
             string missingId = Guid.NewGuid().ToString();
 
-            DistributedTransactionResponse response = await this.client
+            using DistributedTransactionResponse response = await this.client
                 .CreateDistributedReadTransaction()
                 .ReadItem(this.container, new PartitionKey(existing.pk), existing.id)
                 .ReadItem(this.container, new PartitionKey(missingPk), missingId)
-                .ExecuteTransactionAsync(CancellationToken.None);
+                .ExecuteTransactionAsync(new DistributedReadTransactionRequestOptions { IfExists = ifExists }, CancellationToken.None);
 
-            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, "Envelope status should be 200 even with mixed per-op results.");
+            Assert.AreEqual(ifExists, response.IsSuccessStatusCode, "A missing item should succeed only when IfExists is enabled.");
+            Assert.AreEqual(ifExists ? HttpStatusCode.MultiStatus : HttpStatusCode.NotFound, response.StatusCode);
             Assert.AreEqual(2, response.Count);
-            Assert.AreEqual(HttpStatusCode.OK, response[0].StatusCode, "The existing item should be 200 OK at index 0.");
-            Assert.AreEqual(HttpStatusCode.NotFound, response[1].StatusCode, "The missing item should be 404 NotFound at index 1.");
+            if (ifExists)
+            {
+                Assert.AreEqual(HttpStatusCode.OK, response[0].StatusCode);
+                Assert.AreEqual(existing.id, response.GetOperationResultAtIndex<ToDoActivity>(0).Resource?.id);
+            }
+            else
+            {
+                Assert.AreEqual(HttpStatusCode.FailedDependency, response[0].StatusCode);
+                Assert.IsNull(response[0].ResourceStream);
+            }
 
-            response.Dispose();
+            Assert.AreEqual(ifExists ? HttpStatusCode.NoContent : HttpStatusCode.NotFound, response[1].StatusCode);
+            Assert.IsNull(response.GetOperationResultAtIndex<ToDoActivity>(1).Resource);
         }
 
         [TestMethod]

@@ -37,7 +37,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null);
+            DistributedTransactionItemRequestOptions requestOptions = null);
 
         /// <summary>
         /// Adds a create operation to the distributed transaction using a pre-serialized JSON stream.
@@ -58,7 +58,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null);
+            DistributedTransactionItemRequestOptions requestOptions = null);
 
         /// <summary>
         /// Adds a replace operation to the distributed transaction.
@@ -80,7 +80,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null);
+            DistributedTransactionItemRequestOptions requestOptions = null);
 
         /// <summary>
         /// Adds a replace operation to the distributed transaction using a pre-serialized JSON stream.
@@ -101,7 +101,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null);
+            DistributedTransactionItemRequestOptions requestOptions = null);
 
         /// <summary>
         /// Adds a delete operation to the distributed transaction.
@@ -120,7 +120,7 @@ namespace Microsoft.Azure.Cosmos
             Container container,
             PartitionKey partitionKey,
             string id,
-            DistributedTransactionRequestOptions requestOptions = null);
+            DistributedTransactionItemRequestOptions requestOptions = null);
 
         /// <summary>
         /// Adds a patch operation to the distributed transaction.
@@ -165,7 +165,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null);
+            DistributedTransactionItemRequestOptions requestOptions = null);
 
         /// <summary>
         /// Adds an upsert operation to the distributed transaction.
@@ -188,7 +188,7 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             T resource,
-            DistributedTransactionRequestOptions requestOptions = null);
+            DistributedTransactionItemRequestOptions requestOptions = null);
 
         /// <summary>
         /// Adds an upsert operation to the distributed transaction using a pre-serialized JSON stream.
@@ -210,6 +210,6 @@ namespace Microsoft.Azure.Cosmos
             PartitionKey partitionKey,
             string id,
             Stream streamPayload,
-            DistributedTransactionRequestOptions requestOptions = null);
+            DistributedTransactionItemRequestOptions requestOptions = null);
     }
 }

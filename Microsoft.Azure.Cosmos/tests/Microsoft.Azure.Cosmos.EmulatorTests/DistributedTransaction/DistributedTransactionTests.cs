@@ -469,7 +469,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                     new PartitionKey(doc.pk),
                     doc.id,
                     doc,
-                    new DistributedTransactionRequestOptions { IfMatchEtag = expectedEtag })
+                    new DistributedTransactionItemRequestOptions { IfMatchEtag = expectedEtag })
                 .ExecuteTransactionAsync(CancellationToken.None);
 
             Assert.IsTrue(response.IsSuccessStatusCode);
@@ -499,7 +499,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                     this.GetContainerForClient(client, this.container),
                     new PartitionKey("delete-pk"),
                     "delete-id",
-                    new DistributedTransactionRequestOptions { IfMatchEtag = expectedEtag })
+                    new DistributedTransactionItemRequestOptions { IfMatchEtag = expectedEtag })
                 .ExecuteTransactionAsync(CancellationToken.None);
 
             Assert.IsTrue(response.IsSuccessStatusCode);
@@ -602,7 +602,7 @@ namespace Microsoft.Azure.Cosmos.SDK.EmulatorTests
                     new PartitionKey(doc.pk),
                     doc.id,
                     doc,
-                    new DistributedTransactionRequestOptions { IfMatchEtag = "\"stale-etag\"" })
+                    new DistributedTransactionItemRequestOptions { IfMatchEtag = "\"stale-etag\"" })
                 .ExecuteTransactionAsync(CancellationToken.None);
 
             Assert.AreEqual(HttpStatusCode.PreconditionFailed, response.StatusCode);
