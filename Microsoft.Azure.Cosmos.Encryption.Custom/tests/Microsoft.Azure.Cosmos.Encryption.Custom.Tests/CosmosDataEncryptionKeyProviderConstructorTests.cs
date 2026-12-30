@@ -5,6 +5,8 @@
 namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
 {
     using System;
+    using System.Linq.Expressions;
+    using System.Reflection;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Encryption.Tests;
@@ -13,9 +15,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
     using Moq;
 
     /// <summary>
-    /// Tests for the public <see cref="CosmosDataEncryptionKeyProvider"/> constructor surface:
-    /// the three legacy ctors (WrapProvider, StoreProvider, dual) plus the canonical
-    /// <see cref="DekCacheOptions"/> overload.
+    /// Tests the public <see cref="CosmosDataEncryptionKeyProvider"/> constructors.
     /// </summary>
     [TestClass]
     public class CosmosDataEncryptionKeyProviderConstructorTests
@@ -89,13 +89,27 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
         }
 
         [TestMethod]
-        public void StoreProviderOnly_DefaultTTL_CreatesSuccessfully()
+        public async Task StoreProviderOnly_SingleParameterConstructor_MatchesDefaultCacheSettings()
         {
-            TestEncryptionKeyStoreProvider storeProvider = new TestEncryptionKeyStoreProvider();
+            TestEncryptionKeyStoreProvider storeProvider = new TestEncryptionKeyStoreProvider
+            {
+                DataEncryptionKeyCacheTimeToLive = TimeSpan.FromMinutes(10),
+            };
 
-            CosmosDataEncryptionKeyProvider provider = new CosmosDataEncryptionKeyProvider(storeProvider);
+            Expression<Func<CosmosDataEncryptionKeyProvider>> create = () => new CosmosDataEncryptionKeyProvider(storeProvider);
+            Assert.AreEqual(1, ((NewExpression)create.Body).Constructor.GetParameters().Length);
 
-            Assert.IsNotNull(provider.DekCache);
+            using CosmosDataEncryptionKeyProvider oneParameter = new CosmosDataEncryptionKeyProvider(storeProvider);
+            using CosmosDataEncryptionKeyProvider ttl = new CosmosDataEncryptionKeyProvider(storeProvider, (TimeSpan?)null);
+            using CosmosDataEncryptionKeyProvider nullOptions = new CosmosDataEncryptionKeyProvider(storeProvider, dekCacheOptions: null);
+            using CosmosDataEncryptionKeyProvider emptyOptions = new CosmosDataEncryptionKeyProvider(storeProvider, new DekCacheOptions());
+
+            foreach (CosmosDataEncryptionKeyProvider provider in new[] { oneParameter, ttl, nullOptions, emptyOptions })
+            {
+                Assert.AreSame(storeProvider, provider.EncryptionKeyStoreProvider);
+                Assert.AreEqual(storeProvider.DataEncryptionKeyCacheTimeToLive, provider.PdekCacheTimeToLive);
+                await AssertDefaultCacheSettingsAsync(provider.DekCache);
+            }
         }
 
         #endregion
@@ -165,6 +179,31 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
         #endregion
 
         #region DekCacheOptions overload (canonical distributed-cache configuration)
+
+        [TestMethod]
+        public async Task DualProviderWithOptions_NullOptions_UsesDefaults()
+        {
+            TestKeyWrapProvider wrapProvider = new TestKeyWrapProvider();
+            TestEncryptionKeyStoreProvider storeProvider = new TestEncryptionKeyStoreProvider();
+
+            using CosmosDataEncryptionKeyProvider provider = new CosmosDataEncryptionKeyProvider(wrapProvider, storeProvider, dekCacheOptions: null);
+
+            Assert.AreSame(wrapProvider, provider.EncryptionKeyWrapProvider);
+            Assert.AreSame(storeProvider, provider.EncryptionKeyStoreProvider);
+            await AssertDefaultCacheSettingsAsync(provider.DekCache);
+        }
+
+        [TestMethod]
+        public void DualProviderWithOptions_NullProviders_ThrowArgumentNullException()
+        {
+            ArgumentNullException nullWrapProvider = Assert.ThrowsException<ArgumentNullException>(() =>
+                new CosmosDataEncryptionKeyProvider(null, new TestEncryptionKeyStoreProvider(), dekCacheOptions: null));
+            ArgumentNullException nullStoreProvider = Assert.ThrowsException<ArgumentNullException>(() =>
+                new CosmosDataEncryptionKeyProvider(new TestKeyWrapProvider(), null, dekCacheOptions: null));
+
+            Assert.AreEqual("encryptionKeyWrapProvider", nullWrapProvider.ParamName);
+            Assert.AreEqual("encryptionKeyStoreProvider", nullStoreProvider.ParamName);
+        }
 
         [TestMethod]
         public void StoreProviderWithOptions_NullOptions_UsesDefaults()
@@ -321,23 +360,26 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
 
         #region DekCache integration — distributed cache is actually wired through
 
-        [TestMethod]
-        public async Task StoreProvider_DistributedCacheIsWiredToDekCache()
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task OptionsConstructor_DistributedCacheIsWiredToDekCache(bool useLegacyWrapProvider)
         {
             InMemoryDistributedCache distributedCache = new InMemoryDistributedCache();
             TestEncryptionKeyStoreProvider storeProvider = new TestEncryptionKeyStoreProvider();
 
-            CosmosDataEncryptionKeyProvider provider = new CosmosDataEncryptionKeyProvider(
-                storeProvider,
-                new DekCacheOptions
+            DekCacheOptions options = new DekCacheOptions
+            {
+                DekPropertiesTimeToLive = TimeSpan.FromMinutes(30),
+                DistributedCache = new DistributedCacheOptions
                 {
-                    DekPropertiesTimeToLive = TimeSpan.FromMinutes(30),
-                    DistributedCache = new DistributedCacheOptions
-                    {
-                        Cache = distributedCache,
-                        KeyPrefix = "test-dek",
-                    },
-                });
+                    Cache = distributedCache,
+                    KeyPrefix = "test-dek",
+                },
+            };
+            using CosmosDataEncryptionKeyProvider provider = useLegacyWrapProvider
+                ? new CosmosDataEncryptionKeyProvider(new TestKeyWrapProvider(), storeProvider, options)
+                : new CosmosDataEncryptionKeyProvider(storeProvider, options);
 
             int fetchCount = 0;
             DataEncryptionKeyProperties props = await provider.DekCache.GetOrAddDekPropertiesAsync(
@@ -495,6 +537,24 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Tests
         #endregion
 
         #region Helpers
+
+        private static async Task AssertDefaultCacheSettingsAsync(DekCache cache)
+        {
+            const string id = "default-ttl";
+            TimeSpan lifetime = TimeSpan.FromMinutes(Constants.DekPropertiesDefaultTTLInMinutes);
+            DateTime earliestExpiry = DateTime.UtcNow + lifetime;
+            cache.SetDekProperties(id, CreateDekProperties(id));
+            DateTime latestExpiry = DateTime.UtcNow + lifetime;
+
+            CachedDekProperties cached = await cache.DekPropertiesCache.GetAsync(
+                id,
+                null,
+                () => throw new InvalidOperationException("The properties should already be cached."),
+                CancellationToken.None);
+            Assert.IsTrue(cached.ServerPropertiesExpiryUtc >= earliestExpiry && cached.ServerPropertiesExpiryUtc <= latestExpiry);
+            Assert.IsNull(typeof(DekCache).GetField("refreshBeforeExpiry", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(cache));
+            Assert.IsNull(typeof(DekCache).GetField("distributedCache", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(cache));
+        }
 
         private static DataEncryptionKeyProperties CreateDekProperties(string id)
         {
