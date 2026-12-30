@@ -111,7 +111,7 @@ namespace Microsoft.Azure.Cosmos
             string globalDatabaseAccountName,
             ClientCollectionCache clientCollectionCache)
         {
-            HttpRequestMessage requestMessage = base.PrepareRequestMessageAsync(request, physicalAddress).Result;
+            HttpRequestMessage requestMessage = await base.PrepareRequestMessageAsync(request, physicalAddress);
             requestMessage.Version = new Version(2, 0);
 
             BufferProviderWrapper bufferProviderWrapper = this.bufferProviderWrapperPool.Get();

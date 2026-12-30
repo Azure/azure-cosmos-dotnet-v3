@@ -83,66 +83,74 @@ namespace Microsoft.Azure.Cosmos
                                   ITrace trace,
                                   CancellationToken cancellationToken)
         {
-            SemaphoreSlim semaphore = new SemaphoreSlim(this.maxConcurrency, this.maxConcurrency);
+            using CancellationTokenSource batchCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using SemaphoreSlim semaphore = new SemaphoreSlim(this.maxConcurrency, this.maxConcurrency);
             List<Task<List<ResponseMessage>>> tasks = new List<Task<List<ResponseMessage>>>();
+            List<ResponseMessage> failure = null;
 
             foreach (KeyValuePair<PartitionKeyRange, List<(string, PartitionKey)>> entry in partitionKeyRangeItemMap)
             {
-                // Per-partition optimization: when a physical partition has exactly one
-                // requested (id, partitionKey) tuple, issue a point read instead of a query.
-                // A point read on a small (<32 KB) document is ~1 RU, while any query pays
-                // a fixed cover charge (~2.82 RU). Matches the existing Java and Python
-                // SDK behavior. IfMatchEtag / IfNoneMatchEtag are intentionally stripped
-                // by ConvertToItemRequestOptions, so this branch is safe to take regardless
-                // of whether the caller set them -- the wire-level behavior matches the
-                // query path's existing silent-ignore.
-                if (entry.Value.Count == 1)
+                if (batchCancellation.IsCancellationRequested)
                 {
-                    await semaphore.WaitAsync();
-
-                    ITrace childTrace = trace.StartChild("Point read for a partitionkeyrange", TraceComponent.Query, TraceLevel.Info);
-                    (string itemId, PartitionKey itemPartitionKey) = entry.Value[0];
-                    tasks.Add(Task.Run(async () =>
-                    {
-                        try
-                        {
-                            return await this.GeneratePointReadResponseForPartitionAsync(itemId,
-                                                                                         itemPartitionKey,
-                                                                                         readManyRequestOptions,
-                                                                                         childTrace,
-                                                                                         cancellationToken);
-                        }
-                        finally
-                        {
-                            semaphore.Release();
-                            childTrace.Dispose();
-                        }
-                    }));
-
-                    continue;
+                    break;
                 }
 
-                // Fit MaxItemsPerQuery items in a single query to BE
+                // A single tuple in a physical partition can use a cheaper point read.
+                bool isPointRead = entry.Value.Count == 1;
                 for (int startIndex = 0; startIndex < entry.Value.Count; startIndex += this.maxItemsPerQuery)
                 {
-                    // Only allow 'maxConcurrency' number of queries at a time
+                    // Always drain the started tasks before disposing their semaphore and token source.
                     await semaphore.WaitAsync();
+                    if (batchCancellation.IsCancellationRequested)
+                    {
+                        semaphore.Release();
+                        break;
+                    }
 
-                    ITrace childTrace = trace.StartChild("Execute query for a partitionkeyrange", TraceComponent.Query, TraceLevel.Info);
+                    ITrace childTrace = trace.StartChild(
+                        isPointRead ? "Point read for a partitionkeyrange" : "Execute query for a partitionkeyrange",
+                        TraceComponent.Query,
+                        TraceLevel.Info);
                     int indexCopy = startIndex;
                     tasks.Add(Task.Run(async () =>
                     {
                         try
                         {
-                            QueryDefinition queryDefinition = ((this.partitionKeySelectors.Count == 1) && (this.partitionKeySelectors[0] == "[\"id\"]")) ?
-                                               this.CreateReadManyQueryDefinitionForId(entry.Value, indexCopy) :
-                                               this.CreateReadManyQueryDefinitionForOther(entry.Value, indexCopy);
+                            batchCancellation.Token.ThrowIfCancellationRequested();
+                            List<ResponseMessage> responses;
+                            if (isPointRead)
+                            {
+                                (string itemId, PartitionKey itemPartitionKey) = entry.Value[0];
+                                responses = await this.GeneratePointReadResponseForPartitionAsync(
+                                    itemId, itemPartitionKey, readManyRequestOptions, childTrace, batchCancellation.Token);
+                            }
+                            else
+                            {
+                                QueryDefinition queryDefinition = this.partitionKeySelectors.Count == 1 && this.partitionKeySelectors[0] == "[\"id\"]"
+                                    ? this.CreateReadManyQueryDefinitionForId(entry.Value, indexCopy)
+                                    : this.CreateReadManyQueryDefinitionForOther(entry.Value, indexCopy);
+                                responses = await this.GenerateStreamResponsesForPartitionAsync(
+                                    queryDefinition, entry.Key, readManyRequestOptions, childTrace, batchCancellation.Token);
+                            }
 
-                            return await this.GenerateStreamResponsesForPartitionAsync(queryDefinition,
-                                                                       entry.Key,
-                                                                       readManyRequestOptions,
-                                                                       childTrace,
-                                                                       cancellationToken);
+                            // Both paths return only the failed response on error. Publish it before
+                            // signaling siblings so their cancellation cannot mask the original failure.
+                            if (responses.Count == 1 && !responses[0].IsSuccessStatusCode &&
+                                Interlocked.CompareExchange(ref failure, responses, null) == null)
+                            {
+                                batchCancellation.Cancel();
+                            }
+
+                            return responses;
+                        }
+                        catch (OperationCanceledException) when (batchCancellation.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                        {
+                            return null;
+                        }
+                        catch
+                        {
+                            batchCancellation.Cancel();
+                            throw;
                         }
                         finally
                         {
@@ -152,8 +160,47 @@ namespace Microsoft.Azure.Cosmos
                     }));
                 }
             }
-            
-            return await Task.WhenAll(tasks);
+
+            List<ResponseMessage>[] results;
+            Task<List<ResponseMessage>[]> allTasks = Task.WhenAll(tasks);
+            try
+            {
+                results = await allTasks;
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            catch (Exception exception)
+            {
+                foreach (Task<List<ResponseMessage>> task in tasks)
+                {
+                    if (task.Status == TaskStatus.RanToCompletion && task.Result != null)
+                    {
+                        DisposePages(task.Result);
+                    }
+                }
+
+                if (allTasks.IsCanceled && cancellationToken.IsCancellationRequested &&
+                    exception is OperationCanceledException canceled && canceled.CancellationToken != cancellationToken)
+                {
+                    throw new CosmosOperationCanceledException(canceled, trace, cancellationToken);
+                }
+
+                throw;
+            }
+
+            if (failure == null)
+            {
+                return results;
+            }
+
+            foreach (List<ResponseMessage> pages in results)
+            {
+                if (pages != null && pages != failure)
+                {
+                    DisposePages(pages);
+                }
+            }
+
+            return new[] { failure };
         }
 
         private async Task<IDictionary<PartitionKeyRange, List<(string, PartitionKey)>>> CreatePartitionKeyRangeItemListMapAsync(
@@ -400,36 +447,35 @@ namespace Microsoft.Azure.Cosmos
                                                                                   ITrace trace,
                                                                                   CancellationToken cancellationToken)
         {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return null;
-            }
-
             List<ResponseMessage> pages = new List<ResponseMessage>();
-            FeedIteratorInternal feedIterator = (FeedIteratorInternal)this.container.GetItemQueryStreamIterator(
+            using FeedIteratorInternal feedIterator = (FeedIteratorInternal)this.container.GetItemQueryStreamIterator(
                                                     new FeedRangeEpk(partitionKeyRange.ToRange()),
                                                     queryDefinition,
                                                     continuationToken: null,
                                                     requestOptions: readManyRequestOptions?.ConvertToQueryRequestOptions());
-            while (feedIterator.HasMoreResults)
+            try
             {
-                try
+                while (feedIterator.HasMoreResults)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     ResponseMessage responseMessage = await feedIterator.ReadNextAsync(trace, cancellationToken);
                     if (!responseMessage.IsSuccessStatusCode)
                     {
-                        this.CancelCancellationToken(cancellationToken);
+                        // Reading again would restart the failed page's retry budget.
+                        DisposePages(pages);
+                        return new List<ResponseMessage> { responseMessage };
                     }
+
                     pages.Add(responseMessage);
                 }
-                catch
-                {
-                    this.CancelCancellationToken(cancellationToken);
-                    throw;
-                }
-            }
 
-            return pages;
+                return pages;
+            }
+            catch
+            {
+                DisposePages(pages);
+                throw;
+            }
         }
 
         /// <summary>
@@ -449,27 +495,13 @@ namespace Microsoft.Azure.Cosmos
             ITrace trace,
             CancellationToken cancellationToken)
         {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return null;
-            }
-
             ItemRequestOptions itemRequestOptions = readManyRequestOptions?.ConvertToItemRequestOptions();
-            ResponseMessage pointReadResponse;
-            try
-            {
-                pointReadResponse = await this.container.ReadItemStreamAsync(
-                    id: itemId,
-                    partitionKey: partitionKey,
-                    trace: trace,
-                    requestOptions: itemRequestOptions,
-                    cancellationToken: cancellationToken);
-            }
-            catch
-            {
-                this.CancelCancellationToken(cancellationToken);
-                throw;
-            }
+            ResponseMessage pointReadResponse = await this.container.ReadItemStreamAsync(
+                id: itemId,
+                partitionKey: partitionKey,
+                trace: trace,
+                requestOptions: itemRequestOptions,
+                cancellationToken: cancellationToken);
 
             using (pointReadResponse)
             {
@@ -499,7 +531,6 @@ namespace Microsoft.Azure.Cosmos
                 // exactly as the query path does today.
                 if (!pointReadResponse.IsSuccessStatusCode)
                 {
-                    this.CancelCancellationToken(cancellationToken);
                     return new List<ResponseMessage>
                     {
                         QueryResponse.CreateFailure(
@@ -651,11 +682,11 @@ namespace Microsoft.Azure.Cosmos
             return CosmosElement.CreateFromBuffer(buffer);
         }
 
-        private void CancelCancellationToken(CancellationToken cancellationToken)
+        private static void DisposePages(List<ResponseMessage> pages)
         {
-            using (CancellationTokenSource cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            foreach (ResponseMessage page in pages)
             {
-                cancellationTokenSource.Cancel();
+                page.Dispose();
             }
         }
 
