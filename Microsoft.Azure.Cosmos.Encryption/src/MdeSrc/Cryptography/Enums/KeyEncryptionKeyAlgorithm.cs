@@ -15,6 +15,16 @@ namespace Microsoft.Data.Encryption.Cryptography
         /// <summary>
         /// RSA public key cryptography algorithm with Optimal Asymmetric Encryption Padding (OAEP) padding.
         /// </summary>
-        RSA_OAEP
+        RSA_OAEP,
+
+        /// <summary>
+        /// RSA-OAEP with SHA-256.
+        /// </summary>
+        RSA_OAEP_256,
+
+        /// <summary>
+        /// AES Key Wrap with a 256-bit key.
+        /// </summary>
+        AES_256_KW
     }
 }
