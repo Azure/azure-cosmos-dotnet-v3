@@ -563,6 +563,55 @@ namespace Microsoft.Azure.Cosmos.ChangeFeed.Tests
         }
 
         [TestMethod]
+        [Timeout(10000)]
+        public async Task StopAsyncAwaitsShutdownBeforePartitionManagerFailure()
+        {
+            InvalidOperationException startupFailure = new InvalidOperationException("Cannot load owned leases");
+            Mock<DocumentServiceLeaseStore> leaseStore = new Mock<DocumentServiceLeaseStore>();
+            leaseStore.Setup(l => l.IsInitializedAsync()).ReturnsAsync(true);
+            Mock<DocumentServiceLeaseContainer> leaseContainer = new Mock<DocumentServiceLeaseContainer>();
+            leaseContainer.Setup(l => l.GetAllLeasesAsync()).ReturnsAsync(new List<DocumentServiceLease>());
+            leaseContainer.Setup(l => l.GetOwnedLeasesAsync()).ThrowsAsync(startupFailure);
+
+            TaskCompletionSource<bool> shutdownStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> finishShutdown = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool shutdownCompleted = false;
+            Mock<DocumentServiceLeaseStoreManager> manager = new Mock<DocumentServiceLeaseStoreManager>();
+            manager.Setup(l => l.LeaseContainer).Returns(leaseContainer.Object);
+            manager.Setup(l => l.LeaseManager).Returns(Mock.Of<DocumentServiceLeaseManager>);
+            manager.Setup(l => l.LeaseStore).Returns(leaseStore.Object);
+            manager.Setup(l => l.LeaseCheckpointer).Returns(Mock.Of<DocumentServiceLeaseCheckpointer>);
+            manager.Setup(l => l.ShutdownAsync()).Returns(async () =>
+            {
+                shutdownStarted.SetResult(true);
+                await finishShutdown.Task;
+                shutdownCompleted = true;
+            });
+            ChangeFeedProcessorCore processor = ChangeFeedProcessorCoreTests.CreateProcessor(out _, out _);
+            processor.ApplyBuildConfiguration(
+                manager.Object, null, "instanceName", new ChangeFeedLeaseOptions(), new ChangeFeedProcessorOptions(),
+                ChangeFeedProcessorCoreTests.GetMockedContainer("monitored"));
+            Assert.AreSame(startupFailure, await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => processor.StartAsync()));
+
+            // Failed initialization leaves the real partition manager unable to stop its unstarted load balancer.
+            Task stop = processor.StopAsync();
+            try
+            {
+                Assert.AreSame(shutdownStarted.Task, await Task.WhenAny(shutdownStarted.Task, stop));
+                Assert.IsFalse(stop.IsCompleted, "Partition-manager failure must wait for persistence to finish.");
+            }
+            finally
+            {
+                finishShutdown.TrySetResult(true);
+            }
+
+            InvalidOperationException failure = await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => stop);
+            Assert.AreEqual("Start has to be called before stop", failure.Message);
+            Assert.IsTrue(shutdownCompleted);
+            manager.Verify(l => l.ShutdownAsync(), Times.Once);
+        }
+
+        [TestMethod]
         public async Task StopAsync_CallsShutdownAsync()
         {
             Mock<DocumentServiceLeaseStore> leaseStore = new Mock<DocumentServiceLeaseStore>();

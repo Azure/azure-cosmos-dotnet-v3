@@ -24,6 +24,58 @@ namespace Microsoft.Azure.Cosmos.Tests
     [TestClass]
     public class CosmosItemUnitTests
     {
+        [DataTestMethod]
+        [Timeout(10000)]
+        [DataRow((int)OperationType.Create)]
+        [DataRow((int)OperationType.Upsert)]
+        [DataRow((int)OperationType.Replace)]
+        [DataRow((int)OperationType.Delete)]
+        [DataRow((int)OperationType.Read)]
+        [DataRow((int)OperationType.Patch)]
+        public async Task PublicPointOperationRejectsThroughputBucketOnlyWithBulk(int operationValue)
+        {
+            OperationType operation = (OperationType)operationValue;
+            foreach (bool bulk in new[] { true, false })
+            {
+                int requests = 0;
+                TestHandler transport = new TestHandler((request, cancellationToken) =>
+                {
+                    requests++;
+                    Assert.AreEqual(operation, request.OperationType);
+                    Assert.AreEqual("1", request.Headers[HttpConstants.HttpHeaders.ThroughputBucket]);
+                    return Task.FromResult(new ResponseMessage(HttpStatusCode.OK));
+                });
+                using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(
+                    builder => builder.WithBulkExecution(bulk).AddCustomHandlers(transport));
+                Container container = client.GetContainer("db", "coll");
+                ItemRequestOptions options = new ItemRequestOptions { ThroughputBucket = 1 };
+                Cosmos.PartitionKey pk = new Cosmos.PartitionKey("pk");
+                object item = new { id = "item", pk = "pk" };
+                Func<Task> execute = operation switch
+                {
+                    OperationType.Create => async () => await container.CreateItemAsync(item, pk, options),
+                    OperationType.Upsert => async () => await container.UpsertItemAsync(item, pk, options),
+                    OperationType.Replace => async () => await container.ReplaceItemAsync(item, "item", pk, options),
+                    OperationType.Delete => async () => await container.DeleteItemAsync<object>("item", pk, options),
+                    OperationType.Read => async () => await container.ReadItemAsync<object>("item", pk, options),
+                    OperationType.Patch => async () => await container.PatchItemAsync<object>("item", pk,
+                        new[] { PatchOperation.Set("/value", 1) }, new PatchItemRequestOptions { ThroughputBucket = 1 }),
+                    _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+                };
+                if (bulk)
+                {
+                    InvalidOperationException error = await Assert.ThrowsExceptionAsync<InvalidOperationException>(execute);
+                    Assert.AreEqual(ClientResources.UnsupportedBulkRequestOptions, error.Message);
+                    Assert.AreEqual(0, requests);
+                }
+                else
+                {
+                    await execute();
+                    Assert.AreEqual(1, requests);
+                }
+            }
+        }
+
         [TestMethod]
         [DataRow(false, true, false, DisplayName = "Test scenario with CosmosJsonDotNetSerializer when binary encoding is disabled at client level and enabled in container level.")]
         [DataRow(true, true, false, DisplayName = "Test scenario with CosmosJsonDotNetSerializer when binary encoding is enabled at client level and enabled in container level.")]
