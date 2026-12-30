@@ -24,6 +24,104 @@ namespace Microsoft.Azure.Cosmos.Tests
     public class BatchAsyncContainerExecutorTests
     {
         [TestMethod]
+        [DoNotParallelize]
+        [Timeout(60000)]
+        public async Task MaxOperationsEnvVarControlsBulkBatchSize()
+        {
+            const string variable = "AZURE_COSMOS_MAX_OPERATIONS_IN_BATCH_REQUEST";
+            string original = Environment.GetEnvironmentVariable(variable);
+            Environment.SetEnvironmentVariable(variable, "5");
+            ConfigurationManager.ResetMaxOperationsInDirectModeBatchRequestCacheForTesting();
+            try
+            {
+                List<int> counts = new List<int>();
+                Mock<CosmosClientContext> context = this.MockClientContext();
+                context.Setup(c => c.ClientOptions).Returns(new CosmosClientOptions { AllowBulkExecution = true });
+                context.Setup(c => c.SerializerCore).Returns(MockCosmosUtil.Serializer);
+                context.Setup(c => c.ProcessResourceOperationStreamAsync(
+                    It.IsAny<string>(), It.IsAny<ResourceType>(), It.IsAny<OperationType>(),
+                    It.IsAny<RequestOptions>(), It.IsAny<ContainerInternal>(), It.IsAny<Cosmos.FeedRange>(),
+                    It.IsAny<Stream>(), It.IsAny<Action<RequestMessage>>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                    .Returns(async (string link, ResourceType resource, OperationType operation, RequestOptions options,
+                        ContainerInternal container, Cosmos.FeedRange range, Stream payload,
+                        Action<RequestMessage> enricher, ITrace trace, CancellationToken token) =>
+                    {
+                        List<ItemBatchOperation> operations = await new BatchRequestPayloadReader().ReadPayloadAsync(payload);
+                        lock (counts)
+                        {
+                            counts.Add(operations.Count);
+                        }
+
+                        List<TransactionalBatchOperationResult> results = new List<TransactionalBatchOperationResult>();
+                        foreach (ItemBatchOperation item in operations)
+                        {
+                            results.Add(new TransactionalBatchOperationResult(HttpStatusCode.Created));
+                        }
+
+                        return new ResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = await new BatchResponsePayloadWriter(results).GeneratePayloadAsync()
+                        };
+                    });
+                using BatchAsyncContainerExecutorCache cache = new BatchAsyncContainerExecutorCache();
+                BatchAsyncContainerExecutor executor = cache.GetExecutorForContainer(this.CreateMockContainer().Object, context.Object);
+                List<Task<TransactionalBatchOperationResult>> tasks = new List<Task<TransactionalBatchOperationResult>>();
+                for (int i = 0; i < 6; i++)
+                {
+                    tasks.Add(executor.AddAsync(CreateItem("same-partition"), NoOpTrace.Singleton));
+                }
+
+                TransactionalBatchOperationResult[] responses = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(30));
+                CollectionAssert.AreEqual(new[] { 5, 1 }, counts);
+                foreach (TransactionalBatchOperationResult response in responses)
+                {
+                    Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+                }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(variable, original);
+                ConfigurationManager.ResetMaxOperationsInDirectModeBatchRequestCacheForTesting();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("ConsistencyLevel")]
+        [DataRow("ReadConsistencyStrategy")]
+        [DataRow("PreTriggers")]
+        [DataRow("PostTriggers")]
+        public async Task ValidateEachUnsupportedOptionThrows(string option)
+        {
+            ItemRequestOptions options = new ItemRequestOptions();
+            switch (option)
+            {
+                case "ConsistencyLevel":
+                    options.ConsistencyLevel = Cosmos.ConsistencyLevel.Session;
+                    break;
+                case "ReadConsistencyStrategy":
+                    options.ReadConsistencyStrategy = Cosmos.ReadConsistencyStrategy.LatestCommitted;
+                    break;
+                case "PreTriggers":
+                    options.PreTriggers = new[] { "pre" };
+                    break;
+                case "PostTriggers":
+                    options.PostTriggers = new[] { "post" };
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(option));
+            }
+
+            Mock<CosmosClientContext> context = this.MockClientContext();
+            context.Setup(c => c.ClientOptions).Returns(new CosmosClientOptions());
+            context.Setup(c => c.SerializerCore).Returns(MockCosmosUtil.Serializer);
+            using BatchAsyncContainerExecutor executor = new BatchAsyncContainerExecutor(
+                this.CreateMockContainer().Object, context.Object, 100, 220201);
+            InvalidOperationException exception = await Assert.ThrowsExceptionAsync<InvalidOperationException>(() =>
+                executor.ValidateOperationAsync(CreateItem("id"), options));
+            Assert.AreEqual(ClientResources.UnsupportedBulkRequestOptions, exception.Message);
+        }
+
+        [TestMethod]
         public async Task RetryOnSplit()
         {
             ItemBatchOperation itemBatchOperation = CreateItem("test");
