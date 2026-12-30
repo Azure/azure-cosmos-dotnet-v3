@@ -38,7 +38,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryPlan
                     }
         };
 
-        private readonly object serviceProviderStateLock;
+        private readonly object serviceProviderStateLock = new object();
 
         private IntPtr serviceProvider;
         private bool disposed;
@@ -63,8 +63,6 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryPlan
             this.queryengineConfiguration = JsonConvert.SerializeObject(queryengineConfiguration);
             this.ClientDisableOptimisticDirectExecution = GetClientDisableOptimisticDirectExecution((IReadOnlyDictionary<string, object>)queryengineConfiguration);
             this.serviceProvider = IntPtr.Zero;
-
-            this.serviceProviderStateLock = new object();
         }
 
         public void Dispose()
