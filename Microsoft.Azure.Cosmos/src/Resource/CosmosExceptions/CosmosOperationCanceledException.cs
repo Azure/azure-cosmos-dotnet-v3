@@ -7,6 +7,7 @@ namespace Microsoft.Azure.Cosmos
     using System;
     using System.Collections;
     using System.Runtime.Serialization;
+    using System.Threading;
     using global::Azure.Core;
     using Microsoft.Azure.Cosmos.Diagnostics;
     using Microsoft.Azure.Cosmos.Telemetry;
@@ -35,11 +36,30 @@ namespace Microsoft.Azure.Cosmos
         public CosmosOperationCanceledException(
             OperationCanceledException originalException,
             CosmosDiagnostics diagnostics)
-            : base(originalException.CancellationToken)
+            : this(originalException, diagnostics, originalException.CancellationToken)
+        {
+        }
+
+        internal CosmosOperationCanceledException(
+            OperationCanceledException originalException,
+            ITrace trace,
+            CancellationToken cancellationToken)
+            : this(
+                originalException is CosmosOperationCanceledException cosmosException ? cosmosException.originalException : originalException,
+                (originalException as CosmosOperationCanceledException)?.Diagnostics ?? new CosmosTraceDiagnostics(trace),
+                cancellationToken)
+        {
+        }
+
+        private CosmosOperationCanceledException(
+            OperationCanceledException originalException,
+            CosmosDiagnostics diagnostics,
+            CancellationToken cancellationToken)
+            : base(cancellationToken)
         {
             this.originalException = originalException ?? throw new ArgumentNullException(nameof(originalException));
             this.Diagnostics = diagnostics ?? throw new ArgumentNullException(nameof(diagnostics));
-            this.tokenCancellationRequested = originalException.CancellationToken.IsCancellationRequested;
+            this.tokenCancellationRequested = cancellationToken.IsCancellationRequested;
             this.toStringMessage = null;
             this.lazyMessage = null;
         }

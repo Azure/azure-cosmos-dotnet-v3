@@ -12,6 +12,7 @@ namespace Microsoft.Azure.Cosmos.Tests
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.CosmosElements;
+    using Microsoft.Azure.Cosmos.Diagnostics;
     using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -123,6 +124,66 @@ namespace Microsoft.Azure.Cosmos.Tests
             Assert.AreEqual(HttpStatusCode.BadRequest, failure.StatusCode);
             Assert.IsTrue((await queryStarted.Task).IsCancellationRequested);
             Assert.IsFalse(caller.IsCancellationRequested);
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ReadManyTaskHelperAsync_CallerCancelsInFlightRead_ThrowsWithCallerTokenAndDiagnostics(bool requestThrowsCosmosException)
+        {
+            TimeSpan timeout = TimeSpan.FromSeconds(10);
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+            using CancellationTokenSource caller = new CancellationTokenSource();
+            using MemoryStream partialContent = new MemoryStream();
+            using ITrace readManyTrace = Trace.GetRootTrace("ReadMany operation");
+            using ITrace requestTrace = Trace.GetRootTrace("Canceled request");
+            CosmosDiagnostics requestDiagnostics = new CosmosTraceDiagnostics(requestTrace);
+            TaskCompletionSource<CancellationToken> readStarted = new TaskCompletionSource<CancellationToken>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            Mock<FeedIteratorInternal> iterator = new Mock<FeedIteratorInternal>();
+            iterator.SetupSequence(i => i.HasMoreResults).Returns(true).Returns(true);
+            int page = 0;
+            iterator.Setup(i => i.ReadNextAsync(It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .Returns(async (ITrace trace, CancellationToken token) =>
+                {
+                    if (page++ == 0)
+                    {
+                        return new ResponseMessage(HttpStatusCode.OK) { Content = partialContent };
+                    }
+
+                    Task pendingRead = Task.Delay(Timeout.Infinite, token);
+                    readStarted.SetResult(token);
+                    try
+                    {
+                        await pendingRead.WaitAsync(timeout);
+                    }
+                    catch (OperationCanceledException error) when (requestThrowsCosmosException)
+                    {
+                        throw new CosmosOperationCanceledException(error, requestDiagnostics);
+                    }
+
+                    throw new AssertFailedException("The in-flight read did not throw on cancellation.");
+                });
+
+            Task<List<ResponseMessage>[]> read = CreateHelper(client, iterator.Object).ReadManyTaskHelperAsync(
+                CreateQueryPartition(), null, readManyTrace, caller.Token);
+            CancellationToken requestToken = await readStarted.Task.WaitAsync(timeout);
+            caller.Cancel();
+
+            CosmosOperationCanceledException exception = await Assert.ThrowsExceptionAsync<CosmosOperationCanceledException>(
+                () => read.WaitAsync(timeout));
+            Assert.IsTrue(requestToken.IsCancellationRequested);
+            Assert.AreEqual(caller.Token, exception.CancellationToken);
+            if (requestThrowsCosmosException)
+            {
+                Assert.AreSame(requestDiagnostics, exception.Diagnostics);
+            }
+            else
+            {
+                StringAssert.Contains(exception.Diagnostics.ToString(), "ReadMany operation");
+            }
+
+            Assert.IsFalse(partialContent.CanRead, "The buffered successful page must be disposed.");
         }
 
         [TestMethod]

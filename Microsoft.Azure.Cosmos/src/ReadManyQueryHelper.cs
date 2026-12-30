@@ -162,12 +162,13 @@ namespace Microsoft.Azure.Cosmos
             }
 
             List<ResponseMessage>[] results;
+            Task<List<ResponseMessage>[]> allTasks = Task.WhenAll(tasks);
             try
             {
-                results = await Task.WhenAll(tasks);
+                results = await allTasks;
                 cancellationToken.ThrowIfCancellationRequested();
             }
-            catch
+            catch (Exception exception)
             {
                 foreach (Task<List<ResponseMessage>> task in tasks)
                 {
@@ -175,6 +176,12 @@ namespace Microsoft.Azure.Cosmos
                     {
                         DisposePages(task.Result);
                     }
+                }
+
+                if (allTasks.IsCanceled && cancellationToken.IsCancellationRequested &&
+                    exception is OperationCanceledException canceled && canceled.CancellationToken != cancellationToken)
+                {
+                    throw new CosmosOperationCanceledException(canceled, trace, cancellationToken);
                 }
 
                 throw;
