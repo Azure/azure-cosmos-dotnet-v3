@@ -20,7 +20,8 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryClient
             Cosmos.VectorEmbeddingPolicy vectorEmbeddingPolicy,
             Cosmos.GeospatialType geospatialType,
             bool useLengthAwareRangeComparer,
-            IEnumerable<ISecondaryIndexMetadata> globalSecondaryIndexes)
+            IEnumerable<ISecondaryIndexMetadata> globalSecondaryIndexes,
+            SecondaryIndexQueryPlan secondaryIndexQueryPlan = null)
         {
             this.ResourceId = resourceId;
             this.ETag = etag;
@@ -30,6 +31,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryClient
             this.GeospatialType = geospatialType;
             this.UseLengthAwareRangeComparer = useLengthAwareRangeComparer;
             this.GlobalSecondaryIndexes = globalSecondaryIndexes ?? throw new ArgumentNullException(nameof(globalSecondaryIndexes));
+            this.SecondaryIndexQueryPlan = secondaryIndexQueryPlan;
         }
 
         public string ResourceId { get; }
@@ -49,5 +51,21 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryClient
         public bool UseLengthAwareRangeComparer { get; }
 
         public IEnumerable<ISecondaryIndexMetadata> GlobalSecondaryIndexes { get; }
+
+        public SecondaryIndexQueryPlan SecondaryIndexQueryPlan { get; }
+
+        public ContainerQueryProperties WithSecondaryIndexQueryPlan(SecondaryIndexQueryPlan secondaryIndexQueryPlan)
+        {
+            return new ContainerQueryProperties(
+                this.ResourceId,
+                this.ETag,
+                this.EffectiveRangesForPartitionKey,
+                this.PartitionKeyDefinition,
+                this.VectorEmbeddingPolicy,
+                this.GeospatialType,
+                this.UseLengthAwareRangeComparer,
+                this.GlobalSecondaryIndexes,
+                secondaryIndexQueryPlan);
+        }
     }
 }

@@ -21,6 +21,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.ExecutionContext
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.Parallel;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.OptimisticDirectExecutionQuery;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.Pagination;
+    using Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting;
     using Microsoft.Azure.Cosmos.Query.Core.Pipeline.Tokens;
     using Microsoft.Azure.Cosmos.Query.Core.QueryClient;
     using Microsoft.Azure.Cosmos.Query.Core.QueryPlan;
@@ -98,6 +99,17 @@ namespace Microsoft.Azure.Cosmos.Query.Core.ExecutionContext
                     createQueryPipelineTrace,
                     cancellationToken);
                 cosmosQueryContext.ContainerResourceId = containerQueryProperties.ResourceId;
+                SecondaryIndexQueryPlan secondaryIndexQueryPlan = await SecondaryIndexQueryPlanSelector.SelectAsync(
+                    cosmosQueryClient,
+                    inputParameters.SqlQuerySpec,
+                    cosmosQueryContext.ResourceTypeEnum,
+                    containerQueryProperties.GlobalSecondaryIndexes,
+                    containerQueryProperties.GeospatialType,
+                    cosmosQueryContext.UseSystemPrefix,
+                    inputParameters.IsHybridSearchQueryPlanOptimizationDisabled,
+                    createQueryPipelineTrace,
+                    cancellationToken);
+                containerQueryProperties = containerQueryProperties.WithSecondaryIndexQueryPlan(secondaryIndexQueryPlan);
 
                 if (inputParameters.EnableDistributedQueryGatewayMode &&
                     cosmosQueryContext.ResourceTypeEnum == Documents.ResourceType.Document &&
