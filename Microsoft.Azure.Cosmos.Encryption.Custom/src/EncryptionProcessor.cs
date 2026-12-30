@@ -133,11 +133,21 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             return (BaseSerializer.ToStream(itemJObj), decryptionContext);
         }
 
-        public static async Task<(Stream, DecryptionContext)> DecryptAsync(
+        public static Task<(Stream, DecryptionContext)> DecryptAsync(
             Stream input,
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
             RequestOptions requestOptions,
+            CancellationToken cancellationToken)
+        {
+            return DecryptAsync(input, encryptor, diagnosticsContext, requestOptions.GetJsonProcessor(), cancellationToken);
+        }
+
+        internal static async Task<(Stream, DecryptionContext)> DecryptAsync(
+            Stream input,
+            Encryptor encryptor,
+            CosmosDiagnosticsContext diagnosticsContext,
+            JsonProcessor processor,
             CancellationToken cancellationToken)
         {
             if (input == null)
@@ -183,7 +193,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 input.Position = 0;
             }
 
-            return await MdeEncryptionProcessor.DecryptAsync(input, encryptor, diagnosticsContext, requestOptions, cancellationToken);
+            ArgumentValidation.ThrowIfNull(diagnosticsContext);
+#if !NET8_0_OR_GREATER
+            processor = JsonProcessor.Newtonsoft;
+#endif
+            return await MdeEncryptionProcessor.DecryptAsync(input, encryptor, processor, diagnosticsContext, cancellationToken);
         }
 
         public static async Task<DecryptionContext> DecryptAsync(
@@ -257,7 +271,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// Else input stream will be disposed, and a new stream is returned.
         /// In case of an exception, input stream won't be disposed, but position will be end of stream.
         /// </remarks>
-        private static async Task<Stream> EncryptAsync(
+        internal static async Task<Stream> EncryptAsync(
             Stream input,
             Encryptor encryptor,
             EncryptionOptions encryptionOptions,
