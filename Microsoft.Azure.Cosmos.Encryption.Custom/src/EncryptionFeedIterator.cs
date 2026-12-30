@@ -41,18 +41,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             {
                 ResponseMessage responseMessage = await this.feedIterator.ReadNextAsync(cancellationToken);
 
-                if (responseMessage.IsSuccessStatusCode && responseMessage.Content != null)
-                {
-                    Stream decryptedContent = await EncryptionProcessor.DeserializeAndDecryptResponseAsync(
-                        responseMessage.Content,
-                        this.encryptor,
-                        this.jsonProcessor,
-                        cancellationToken);
-
-                    return new DecryptedResponseMessage(responseMessage, decryptedContent);
-                }
-
-                return responseMessage;
+                return await EncryptionProcessor.DecryptFeedResponseAsync(
+                    responseMessage, this.encryptor, this.jsonProcessor, cancellationToken);
             }
         }
 

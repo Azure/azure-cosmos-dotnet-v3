@@ -30,6 +30,64 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 
         internal MdeEncryptor Encryptor { get; set; } = new MdeEncryptor();
 
+        internal async Task<Stream> DecryptJsonArrayStreamAsync(
+            Stream input,
+            Encryptor encryptor,
+            CosmosDiagnosticsContext diagnosticsContext,
+            CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            if (!input.CanRead)
+            {
+                throw new NotSupportedException("The feed response stream must be readable.");
+            }
+
+            if (input.CanSeek && input.CanWrite)
+            {
+                await this.DecryptJsonArrayStreamInPlaceAsync(input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+                return input;
+            }
+
+            return await this.DecryptJsonArrayToNewStreamAsync(input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task<Stream> DecryptJsonArrayToNewStreamAsync(
+            Stream input,
+            Encryptor encryptor,
+            CosmosDiagnosticsContext diagnosticsContext,
+            CancellationToken cancellationToken)
+        {
+            long? originalPosition = input.CanSeek ? input.Position : null;
+            PooledMemoryStream output = new (InitialBufferSize);
+            try
+            {
+                try
+                {
+                    if (originalPosition.HasValue)
+                    {
+                        input.Position = 0;
+                    }
+
+                    await this.ProcessJsonArrayStreamAsync(input, encryptor, diagnosticsContext, output, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (originalPosition.HasValue)
+                    {
+                        input.Position = originalPosition.Value;
+                    }
+                }
+
+                output.Position = 0;
+                return output;
+            }
+            catch
+            {
+                await output.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+
         internal async Task DecryptJsonArrayStreamInPlaceAsync(
             Stream stream,
             Encryptor encryptor,
@@ -49,16 +107,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 
             stream.Position = 0;
 
-            using RentArrayBufferWriter objectBuffer = new (InitialBufferSize);
-            using RentArrayBufferWriter decryptedObjectBuffer = new (InitialBufferSize);
-
             await this.ProcessJsonArrayStreamAsync(
                 stream,
                 encryptor,
                 diagnosticsContext,
                 tempOutputStream,
-                objectBuffer,
-                decryptedObjectBuffer,
                 cancellationToken).ConfigureAwait(false);
 
             OverwriteStreamInPlace(stream, tempOutputStream);
@@ -68,60 +121,65 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             Stream stream,
             Encryptor encryptor,
             CosmosDiagnosticsContext diagnosticsContext,
-            Stream tempOutputStream,
-            RentArrayBufferWriter objectBuffer,
-            RentArrayBufferWriter decryptedObjectBuffer,
+            Stream outputStream,
             CancellationToken cancellationToken)
         {
+            using RentArrayBufferWriter objectBuffer = new (InitialBufferSize);
+            using RentArrayBufferWriter decryptedObjectBuffer = new (InitialBufferSize);
             JsonReaderState readerState = new (JsonReaderOptions);
             JsonArrayTraversalState traversalState = JsonArrayTraversalState.CreateInitial();
 
-            bool isFinalBlock = false;
             int leftOver = 0;
 
             byte[] buffer = ArrayPool<byte>.Shared.Rent(InitialBufferSize);
 
             JsonSegmentWriter writeSegment = (segment, insideDocument) =>
-                WriteSegment(segment, insideDocument, objectBuffer, tempOutputStream);
+                WriteSegment(segment, insideDocument, objectBuffer, outputStream);
 
             try
             {
-                while (!isFinalBlock)
+                while (true)
                 {
                     int bytesRead = await stream.ReadAsync(buffer.AsMemory(leftOver, buffer.Length - leftOver), cancellationToken).ConfigureAwait(false);
                     int dataLength = leftOver + bytesRead;
-                    isFinalBlock = bytesRead == 0;
+                    bool isFinalBlock = bytesRead == 0;
+                    int consumed = 0;
+                    ProcessResult result;
+                    do
+                    {
+                        result = JsonFeedStreamHelper.ProcessChunk(
+                            buffer.AsSpan(consumed, dataLength - consumed),
+                            isFinalBlock,
+                            ref readerState,
+                            ref traversalState,
+                            writeSegment);
+                        consumed += result.BytesConsumed;
 
-                    ProcessResult result = JsonFeedStreamHelper.ProcessChunk(
-                        buffer.AsSpan(0, dataLength),
-                        isFinalBlock,
-                        ref readerState,
-                        ref traversalState,
-                        writeSegment);
+                        if (result.ObjectCompleted)
+                        {
+                            await this.ProcessCapturedObjectAsync(
+                                objectBuffer,
+                                decryptedObjectBuffer,
+                                outputStream,
+                                encryptor,
+                                diagnosticsContext,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                    while (result.ObjectCompleted);
 
-                    leftOver = dataLength - result.BytesConsumed;
+                    if (isFinalBlock)
+                    {
+                        break;
+                    }
+
+                    leftOver = dataLength - consumed;
                     buffer = JsonFeedStreamHelper.HandleLeftOver(
                         buffer,
                         dataLength,
                         leftOver,
-                        result.BytesConsumed,
+                        consumed,
                         JsonFeedStreamHelper.MaximumBufferSize);
-
-                    if (isFinalBlock && leftOver > 0)
-                    {
-                        isFinalBlock = false;
-                    }
-
-                    if (result.ObjectCompleted)
-                    {
-                        await this.ProcessCapturedObjectAsync(
-                            objectBuffer,
-                            decryptedObjectBuffer,
-                            tempOutputStream,
-                            encryptor,
-                            diagnosticsContext,
-                            cancellationToken).ConfigureAwait(false);
-                    }
                 }
             }
             finally
@@ -179,6 +237,17 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             if (encryptionProperties == null)
             {
                 WriteBufferedObject(objectBytes, length, objectBuffer, outputStream);
+                return;
+            }
+
+            if (EncryptionProcessor.IsLegacyAeadAlgorithm(encryptionProperties.EncryptionAlgorithm))
+            {
+                using MemoryStream input = new (objectBytes, 0, length, writable: false);
+                using Stream legacy = await EncryptionProcessor.DecryptLegacyAeadAsync(
+                    input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+                await legacy.CopyToAsync(outputStream, cancellationToken).ConfigureAwait(false);
+
+                objectBuffer.Clear();
                 return;
             }
 
@@ -346,6 +415,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
             if (properties.EncryptionFormatVersion != EncryptionFormatVersion.Mde)
             {
                 throw new NotSupportedException($"Unknown encryption format version: {properties.EncryptionFormatVersion}. Please upgrade your SDK to the latest version.");
+            }
+
+            if (properties.EncryptionAlgorithm != CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized)
+            {
+                throw new NotSupportedException($"JsonProcessor.Stream does not support encryption algorithm '{properties.EncryptionAlgorithm}'.");
             }
 
             int encryptedPathCount = properties.EncryptedPaths is ICollection<string> ec ? ec.Count : properties.EncryptedPaths.Count();

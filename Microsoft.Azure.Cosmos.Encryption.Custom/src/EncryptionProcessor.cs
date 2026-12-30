@@ -396,13 +396,72 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             return jsonProcessor switch
             {
 #if NET8_0_OR_GREATER
-                JsonProcessor.Stream => await DecryptJsonArrayStreamAsync(content, encryptor, cancellationToken),
+                JsonProcessor.Stream => await MdeEncryptionProcessor.DecryptJsonArrayStreamAsync(
+                    content, encryptor, CosmosDiagnosticsContext.Create(null), cancellationToken),
 #endif
                 _ => await DecryptJsonArrayNewtonsoftAsync(content, encryptor, cancellationToken),
             };
         }
 
+        internal static async Task<ResponseMessage> DecryptFeedResponseAsync(
+            ResponseMessage response,
+            Encryptor encryptor,
+            JsonProcessor jsonProcessor,
+            CancellationToken cancellationToken)
+        {
+            if (!response.IsSuccessStatusCode || response.Content is not Stream input)
+            {
+                return response;
+            }
+
+            try
+            {
+                Stream content = await DeserializeAndDecryptResponseAsync(
+                    input, encryptor, jsonProcessor, cancellationToken).ConfigureAwait(false);
 #if NET8_0_OR_GREATER
+                if (jsonProcessor == JsonProcessor.Stream && !ReferenceEquals(input, content))
+                {
+                    try
+                    {
+                        // QueryResponse exposes a lazy body through its Content override.
+                        // Its base Dispose only closes the base response's stored body.
+                        await input.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await content.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                }
+#endif
+                return new DecryptedResponseMessage(response, content);
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+        }
+
+#if NET8_0_OR_GREATER
+        internal static bool IsLegacyAeadAlgorithm(string algorithm)
+        {
+#pragma warning disable CS0618 // Type or member is obsolete
+            return string.Equals(algorithm, CosmosEncryptionAlgorithm.AEAes256CbcHmacSha256Randomized, StringComparison.Ordinal);
+#pragma warning restore CS0618 // Type or member is obsolete
+        }
+
+        internal static async Task<Stream> DecryptLegacyAeadAsync(
+            Stream input,
+            Encryptor encryptor,
+            CosmosDiagnosticsContext diagnosticsContext,
+            CancellationToken cancellationToken)
+        {
+            using IDisposable scope = diagnosticsContext.CreateScope("EncryptionProcessor.Decrypt.LegacyAead");
+            (Stream content, _) = await DecryptAsync(input, encryptor, diagnosticsContext, cancellationToken).ConfigureAwait(false);
+            return content;
+        }
+
         private static async Task<List<DecryptableItem>> ConvertResponseToDecryptableItemsStreamAsync(
             Stream content,
             Encryptor encryptor,
@@ -477,29 +536,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
 
             return decryptableItems;
         }
-
-#if NET8_0_OR_GREATER
-        private static async Task<Stream> DecryptJsonArrayStreamAsync(
-            Stream content,
-            Encryptor encryptor,
-            CancellationToken cancellationToken)
-        {
-            try
-            {
-                return await MdeEncryptionProcessor.DecryptJsonArrayStreamInPlaceAsync(
-                    content,
-                    encryptor,
-                    CosmosDiagnosticsContext.Create(null),
-                    cancellationToken);
-            }
-            catch (NotSupportedException)
-            {
-                content.Position = 0;
-
-                return await DecryptJsonArrayNewtonsoftAsync(content, encryptor, cancellationToken);
-            }
-        }
-#endif
 
         private static async Task<Stream> DecryptJsonArrayNewtonsoftAsync(Stream content, Encryptor encryptor, CancellationToken cancellationToken)
         {
