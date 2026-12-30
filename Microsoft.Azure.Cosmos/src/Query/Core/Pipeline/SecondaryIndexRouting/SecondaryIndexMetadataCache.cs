@@ -5,28 +5,33 @@
 namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
 {
     using System;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
+    using System.Linq;
     using System.Threading;
     using System.Threading.Tasks;
-    using Microsoft.Azure.Cosmos.Common;
     using Microsoft.Azure.Cosmos.Tracing;
 
     internal sealed class SecondaryIndexMetadataCache : ISecondaryIndexMetadataCache
     {
-        private readonly ISecondaryIndexMetadataProvider provider;
-        private readonly AsyncCache<string, IEnumerable<ISecondaryIndexMetadata>> cache;
+        internal static readonly TimeSpan SnapshotTimeToLive = TimeSpan.FromMinutes(3);
 
-        public SecondaryIndexMetadataCache(ISecondaryIndexMetadataProvider indexMetadataProvider, bool enableAsyncCacheExceptionNoSharing = true)
+        private readonly ISecondaryIndexMetadataProvider provider;
+        private readonly ConcurrentDictionary<string, CacheEntry> entries = new ConcurrentDictionary<string, CacheEntry>();
+        private readonly Func<DateTime> utcNowProvider;
+
+        public SecondaryIndexMetadataCache(
+            ISecondaryIndexMetadataProvider indexMetadataProvider,
+            Func<DateTime> utcNowProvider = null)
         {
             this.provider = indexMetadataProvider ?? throw new ArgumentNullException(nameof(indexMetadataProvider));
-            this.cache = new AsyncCache<string, IEnumerable<ISecondaryIndexMetadata>>(enableAsyncCacheExceptionNoSharing);
+            this.utcNowProvider = utcNowProvider ?? (() => DateTime.UtcNow);
         }
 
-        public Task<IEnumerable<ISecondaryIndexMetadata>> GetSecondaryIndexMetadataAsync(
+        public async Task<IEnumerable<ISecondaryIndexMetadata>> GetSecondaryIndexMetadataAsync(
             ContainerProperties source,
             ITrace trace,
-            CancellationToken cancellationToken,
-            bool forceRefresh = false)
+            CancellationToken cancellationToken)
         {
             if (source == null)
             {
@@ -39,22 +44,70 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.SecondaryIndexRouting
             }
 
             string sourceCollectionRid = source.ResourceId;
-            return this.cache.GetAsync(
-                sourceCollectionRid,
-                obsoleteValue: null,
-                () => this.provider.GetSecondaryIndexMetadataAsync(source, trace, cancellationToken),
-                cancellationToken,
-                forceRefresh);
-        }
+            cancellationToken.ThrowIfCancellationRequested();
+            string membershipFingerprint = CreateMembershipFingerprint(source);
 
-        public void Invalidate(string sourceCollectionRid)
-        {
-            if (sourceCollectionRid == null)
+            if (this.entries.TryGetValue(sourceCollectionRid, out CacheEntry currentEntry)
+                && !currentEntry.IsExpired(this.utcNowProvider())
+                && string.Equals(
+                    currentEntry.MembershipFingerprint,
+                    membershipFingerprint,
+                    StringComparison.Ordinal))
             {
-                throw new ArgumentNullException(nameof(sourceCollectionRid));
+                return currentEntry.Metadata;
             }
 
-            this.cache.Remove(sourceCollectionRid);
+            IEnumerable<ISecondaryIndexMetadata> metadata = await this.provider.GetSecondaryIndexMetadataAsync(
+                source,
+                forceRefresh: currentEntry != null,
+                trace,
+                cancellationToken);
+            CacheEntry refreshedEntry = new CacheEntry(
+                metadata,
+                membershipFingerprint,
+                this.utcNowProvider());
+            if (currentEntry == null)
+            {
+                this.entries.TryAdd(sourceCollectionRid, refreshedEntry);
+            }
+            else
+            {
+                this.entries.TryUpdate(sourceCollectionRid, refreshedEntry, currentEntry);
+            }
+
+            return metadata;
+        }
+
+        private static string CreateMembershipFingerprint(ContainerProperties source)
+        {
+            return string.Join(",", source.MaterializedViews.Select(view => view.ResourceId));
+        }
+
+        private sealed class CacheEntry
+        {
+            public CacheEntry(
+                IEnumerable<ISecondaryIndexMetadata> metadata,
+                string membershipFingerprint,
+                DateTime createdUtc)
+            {
+                this.Metadata = metadata;
+                this.MembershipFingerprint = membershipFingerprint;
+                this.CreatedUtc = createdUtc;
+            }
+
+            public IEnumerable<ISecondaryIndexMetadata> Metadata { get; }
+
+            /// <summary>
+            /// Comma-separated GSI resource identifiers in source order (for example, "abc,wxyz").
+            /// </summary>
+            public string MembershipFingerprint { get; }
+
+            private DateTime CreatedUtc { get; }
+
+            public bool IsExpired(DateTime utcNow)
+            {
+                return utcNow - this.CreatedUtc >= SnapshotTimeToLive;
+            }
         }
     }
 }
