@@ -371,6 +371,27 @@ namespace Microsoft.Azure.Cosmos.Linq
         }
 
         /// <summary>
+        /// Orders candidates retrieved by a dense vector using the MaxSim score of their multi-vectors.
+        /// Use only as a LINQ OrderBy expression on an account that supports MaxSim.
+        /// </summary>
+        /// <param name="embedding">The mapped parent object containing denseVector and multiVector.</param>
+        /// <param name="queryDenseVector">The float32 vector used for candidate retrieval.</param>
+        /// <param name="queryMultiVector">The float32 rows used for final scoring.</param>
+        /// <returns>The server-computed score. This method does not execute locally.</returns>
+        /// <example>
+        /// <code>items.OrderBy(item => CosmosLinqExtensions.MaxSim(item.Embedding, dense, rows)).Take(10)</code>
+        /// </example>
+    #if PREVIEW
+        public
+    #else
+        internal
+    #endif
+        static double MaxSim(object embedding, float[] queryDenseVector, float[][] queryMultiVector)
+        {
+            throw new NotImplementedException(ClientResources.ExtensionMethodNotImplemented);
+        }
+
+        /// <summary>
         /// Returns a boolean indicating whether the keyword string expression is contained in a specified property path.
         /// For more information, see https://learn.microsoft.com/en-us/azure/cosmos-db/nosql/query/fulltextcontains.
         /// This method is to be used in LINQ expressions only and will be evaluated on server.

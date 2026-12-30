@@ -37,6 +37,18 @@ namespace Microsoft.Azure.Cosmos
         [JsonExtensionData]
         internal IDictionary<string, JToken> AdditionalProperties { get; private set; }
 
+        // Paths and the collection remain mutable after construction. Recheck before create or replace.
+        internal void ValidateMultiVectorPaths()
+        {
+            foreach (Embedding embedding in this.Embeddings)
+            {
+                if (embedding?.MultiVectorEmbedding != null)
+                {
+                    embedding.ValidateEmbeddingPath();
+                }
+            }
+        }
+
         /// <summary>
         /// Ensures that the specified vector embeddings in the policy are valid.
         /// </summary>

@@ -580,7 +580,10 @@ namespace Microsoft.Azure.Cosmos.Query.Core.ExecutionContext
            CancellationToken cancellationToken)
         {
             PartitionedQueryExecutionInfo partitionedQueryExecutionInfo;
-            if (cosmosQueryContext.QueryClient.BypassQueryParsing())
+            bool bypassQueryParsing = cosmosQueryContext.QueryClient.BypassQueryParsing();
+            bool isMultiVectorPlan = !bypassQueryParsing && QueryPlanRetriever.RequiresMultiVectorGatewayPlan(
+                containerQueryProperties.VectorEmbeddingPolicy, inputParameters.SqlQuerySpec);
+            if (bypassQueryParsing || isMultiVectorPlan)
             {
                 // Use gateway planning when native planning is unavailable, disabled, or unsupported.
                 partitionedQueryExecutionInfo = await QueryPlanRetriever.GetQueryPlanThroughGatewayAsync(
@@ -591,7 +594,8 @@ namespace Microsoft.Azure.Cosmos.Query.Core.ExecutionContext
                     inputParameters.IsHybridSearchQueryPlanOptimizationDisabled,
                     inputParameters.ExcludeRegions,
                     trace,
-                    cancellationToken);
+                    cancellationToken,
+                    isMultiVectorPlan);
             }
             else
             {

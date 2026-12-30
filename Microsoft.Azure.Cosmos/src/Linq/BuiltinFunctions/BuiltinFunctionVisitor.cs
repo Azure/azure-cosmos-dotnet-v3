@@ -35,11 +35,11 @@ namespace Microsoft.Azure.Cosmos.Linq
         {
             Type declaringType;
             bool isExtensionMethod = methodCallExpression.Method.IsExtensionMethod();
-            // Method could be an extension method
-            // RRF doesn't have "this" qualifier, so it's not considered an extension method by the compiler, and so needed to be checked separately
-            if (methodCallExpression.Method.IsStatic && 
-                (methodCallExpression.Method.IsExtensionMethod() 
-                || methodCallExpression.Method.Name.Equals(nameof(CosmosLinqExtensions.RRF)))) 
+            // RRF and MaxSim are static LINQ markers, not extension methods.
+            bool isStaticMarker = methodCallExpression.Method.DeclaringType == typeof(CosmosLinqExtensions) &&
+                (methodCallExpression.Method.Name == nameof(CosmosLinqExtensions.RRF) ||
+                 methodCallExpression.Method.Name == nameof(CosmosLinqExtensions.MaxSim));
+            if (methodCallExpression.Method.IsStatic && (isExtensionMethod || isStaticMarker))
             {
                 if (methodCallExpression.Arguments.Count < 1)
                 {
@@ -65,6 +65,7 @@ namespace Microsoft.Azure.Cosmos.Linq
                         case nameof(CosmosLinqExtensions.DocumentId):
                         case nameof(CosmosLinqExtensions.RRF):
                         case nameof(CosmosLinqExtensions.FullTextScore):
+                        case nameof(CosmosLinqExtensions.MaxSim):
                         case nameof(CosmosLinqExtensions.VectorDistance):
                             return OtherBuiltinSystemFunctions.Visit(methodCallExpression, context);
                         default:

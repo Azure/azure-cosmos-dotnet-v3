@@ -836,6 +836,8 @@ namespace Microsoft.Azure.Cosmos
             {
                 this.ClientEncryptionPolicy.ValidatePartitionKeyPathsIfEncrypted(this.PartitionKeyPathTokens);
             }
+
+            this.VectorEmbeddingPolicy?.ValidateMultiVectorPaths();
         }
     }
 }

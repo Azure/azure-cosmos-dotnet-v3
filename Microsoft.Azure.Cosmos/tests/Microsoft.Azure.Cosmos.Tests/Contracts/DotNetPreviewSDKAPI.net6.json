@@ -1558,12 +1558,29 @@
           ],
           "MethodInfo": "Microsoft.Azure.Cosmos.EmbeddingSource get_EmbeddingSource();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
         },
+        "Microsoft.Azure.Cosmos.MultiVectorEmbedding get_MultiVectorEmbedding()": {
+          "Type": "Method",
+          "Attributes": [],
+          "MethodInfo": "Microsoft.Azure.Cosmos.MultiVectorEmbedding get_MultiVectorEmbedding();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Microsoft.Azure.Cosmos.MultiVectorEmbedding MultiVectorEmbedding[Newtonsoft.Json.JsonPropertyAttribute(NullValueHandling = NullValueHandling.Ignore = 1, PropertyName = \"multiVectorEmbedding\")]": {
+          "Type": "Property",
+          "Attributes": [
+            "JsonPropertyAttribute"
+          ],
+          "MethodInfo": "Microsoft.Azure.Cosmos.MultiVectorEmbedding MultiVectorEmbedding;CanRead:True;CanWrite:True;Microsoft.Azure.Cosmos.MultiVectorEmbedding get_MultiVectorEmbedding();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;Void set_MultiVectorEmbedding(Microsoft.Azure.Cosmos.MultiVectorEmbedding);IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
         "Void set_EmbeddingSource(Microsoft.Azure.Cosmos.EmbeddingSource)[System.Runtime.CompilerServices.CompilerGeneratedAttribute()]": {
           "Type": "Method",
           "Attributes": [
             "CompilerGeneratedAttribute"
           ],
           "MethodInfo": "Void set_EmbeddingSource(Microsoft.Azure.Cosmos.EmbeddingSource);IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Void set_MultiVectorEmbedding(Microsoft.Azure.Cosmos.MultiVectorEmbedding)": {
+          "Type": "Method",
+          "Attributes": [],
+          "MethodInfo": "Void set_MultiVectorEmbedding(Microsoft.Azure.Cosmos.MultiVectorEmbedding);IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
         }
       },
       "NestedTypes": {}
@@ -2117,6 +2134,115 @@
             "ExtensionAttribute"
           ],
           "MethodInfo": "Microsoft.Azure.Cosmos.QueryDefinition Microsoft.Azure.Cosmos.Linq.CosmosLinqExtensions.ToQueryDefinition[T](System.Linq.IQueryable`1[T], System.Collections.Generic.IDictionary`2[System.Object,System.String]);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:True;IsConstructor:False;IsFinal:False;"
+        },
+        "System.Double Microsoft.Azure.Cosmos.Linq.CosmosLinqExtensions.MaxSim(System.Object, System.Single[], System.Single[][])": {
+          "Type": "Method",
+          "Attributes": [],
+          "MethodInfo": "System.Double Microsoft.Azure.Cosmos.Linq.CosmosLinqExtensions.MaxSim(System.Object, System.Single[], System.Single[][]);IsAbstract:False;IsStatic:True;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        }
+      },
+      "NestedTypes": {}
+    },
+    "Microsoft.Azure.Cosmos.MultiVectorDistanceFunction;System.Enum;IsAbstract:False;IsSealed:True;IsInterface:False;IsEnum:True;IsClass:False;IsValueType:True;IsNested:False;IsGenericType:False;IsSerializable:True": {
+      "Subclasses": {},
+      "Members": {
+        "Int32 value__": {
+          "Type": "Field",
+          "Attributes": [],
+          "MethodInfo": "Int32 value__;IsInitOnly:False;IsStatic:False;"
+        },
+        "Microsoft.Azure.Cosmos.MultiVectorDistanceFunction MaxSim[System.Runtime.Serialization.EnumMemberAttribute(Value = \"maxsim\")]": {
+          "Type": "Field",
+          "Attributes": [
+            "EnumMemberAttribute"
+          ],
+          "MethodInfo": "Microsoft.Azure.Cosmos.MultiVectorDistanceFunction MaxSim;IsInitOnly:False;IsStatic:True;"
+        }
+      },
+      "NestedTypes": {}
+    },
+    "Microsoft.Azure.Cosmos.MultiVectorEmbedding;System.Object;IsAbstract:False;IsSealed:True;IsInterface:False;IsEnum:False;IsClass:True;IsValueType:False;IsNested:False;IsGenericType:False;IsSerializable:False": {
+      "Subclasses": {},
+      "Members": {
+        "Boolean Equals(Microsoft.Azure.Cosmos.MultiVectorEmbedding)": {
+          "Type": "Method",
+          "Attributes": [],
+          "MethodInfo": "Boolean Equals(Microsoft.Azure.Cosmos.MultiVectorEmbedding);IsAbstract:False;IsStatic:False;IsVirtual:True;IsGenericMethod:False;IsConstructor:False;IsFinal:True;"
+        },
+        "Boolean Equals(System.Object)": {
+          "Type": "Method",
+          "Attributes": [],
+          "MethodInfo": "Boolean Equals(System.Object);IsAbstract:False;IsStatic:False;IsVirtual:True;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Int32 DenseVectorDimensions[Newtonsoft.Json.JsonPropertyAttribute(\"denseVectorDimensions\", Required = Required.Always = 2)]": {
+          "Type": "Property",
+          "Attributes": [
+            "JsonPropertyAttribute"
+          ],
+          "MethodInfo": "Int32 DenseVectorDimensions;CanRead:True;CanWrite:False;Int32 get_DenseVectorDimensions();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Int32 get_DenseVectorDimensions()[System.Runtime.CompilerServices.CompilerGeneratedAttribute()]": {
+          "Type": "Method",
+          "Attributes": [
+            "CompilerGeneratedAttribute"
+          ],
+          "MethodInfo": "Int32 get_DenseVectorDimensions();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Int32 get_MultiVectorDimensions()[System.Runtime.CompilerServices.CompilerGeneratedAttribute()]": {
+          "Type": "Method",
+          "Attributes": [
+            "CompilerGeneratedAttribute"
+          ],
+          "MethodInfo": "Int32 get_MultiVectorDimensions();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Int32 GetHashCode()": {
+          "Type": "Method",
+          "Attributes": [],
+          "MethodInfo": "Int32 GetHashCode();IsAbstract:False;IsStatic:False;IsVirtual:True;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Int32 MultiVectorDimensions[Newtonsoft.Json.JsonPropertyAttribute(\"multiVectorDimensions\", Required = Required.Always = 2)]": {
+          "Type": "Property",
+          "Attributes": [
+            "JsonPropertyAttribute"
+          ],
+          "MethodInfo": "Int32 MultiVectorDimensions;CanRead:True;CanWrite:False;Int32 get_MultiVectorDimensions();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Microsoft.Azure.Cosmos.DistanceFunction DenseVectorDistanceFunction[Newtonsoft.Json.JsonPropertyAttribute(\"denseVectorDistanceFunction\", Required = Required.Always = 2)]-[Newtonsoft.Json.JsonConverterAttribute(typeof(Newtonsoft.Json.Converters.StringEnumConverter))]": {
+          "Type": "Property",
+          "Attributes": [
+            "JsonConverterAttribute",
+            "JsonPropertyAttribute"
+          ],
+          "MethodInfo": "Microsoft.Azure.Cosmos.DistanceFunction DenseVectorDistanceFunction;CanRead:True;CanWrite:False;Microsoft.Azure.Cosmos.DistanceFunction get_DenseVectorDistanceFunction();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Microsoft.Azure.Cosmos.DistanceFunction get_DenseVectorDistanceFunction()[System.Runtime.CompilerServices.CompilerGeneratedAttribute()]": {
+          "Type": "Method",
+          "Attributes": [
+            "CompilerGeneratedAttribute"
+          ],
+          "MethodInfo": "Microsoft.Azure.Cosmos.DistanceFunction get_DenseVectorDistanceFunction();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Microsoft.Azure.Cosmos.MultiVectorDistanceFunction get_MultiVectorDistanceFunction()[System.Runtime.CompilerServices.CompilerGeneratedAttribute()]": {
+          "Type": "Method",
+          "Attributes": [
+            "CompilerGeneratedAttribute"
+          ],
+          "MethodInfo": "Microsoft.Azure.Cosmos.MultiVectorDistanceFunction get_MultiVectorDistanceFunction();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Microsoft.Azure.Cosmos.MultiVectorDistanceFunction MultiVectorDistanceFunction[Newtonsoft.Json.JsonPropertyAttribute(\"multiVectorDistanceFunction\", Required = Required.Always = 2)]-[Newtonsoft.Json.JsonConverterAttribute(typeof(Newtonsoft.Json.Converters.StringEnumConverter))]": {
+          "Type": "Property",
+          "Attributes": [
+            "JsonConverterAttribute",
+            "JsonPropertyAttribute"
+          ],
+          "MethodInfo": "Microsoft.Azure.Cosmos.MultiVectorDistanceFunction MultiVectorDistanceFunction;CanRead:True;CanWrite:False;Microsoft.Azure.Cosmos.MultiVectorDistanceFunction get_MultiVectorDistanceFunction();IsAbstract:False;IsStatic:False;IsVirtual:False;IsGenericMethod:False;IsConstructor:False;IsFinal:False;"
+        },
+        "Void .ctor(Int32, Int32, Microsoft.Azure.Cosmos.DistanceFunction, Microsoft.Azure.Cosmos.MultiVectorDistanceFunction)[Newtonsoft.Json.JsonConstructorAttribute()]": {
+          "Type": "Constructor",
+          "Attributes": [
+            "JsonConstructorAttribute"
+          ],
+          "MethodInfo": "Void .ctor(Int32, Int32, Microsoft.Azure.Cosmos.DistanceFunction, Microsoft.Azure.Cosmos.MultiVectorDistanceFunction)"
         }
       },
       "NestedTypes": {}

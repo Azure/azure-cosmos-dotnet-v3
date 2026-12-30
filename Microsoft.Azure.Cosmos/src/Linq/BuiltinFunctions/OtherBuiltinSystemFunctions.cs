@@ -124,6 +124,26 @@ namespace Microsoft.Azure.Cosmos.Linq
             }
         }
 
+        private sealed class MaxSimVisitor : BuiltinFunctionVisitor
+        {
+            // Use the service spelling, not the camel-case enum spelling "maxSim".
+            private static readonly SqlScalarExpression Options = CosmosElement.Parse(
+                "{\"dataType\":\"float32\",\"distanceFunction\":\"maxsim\"}").Accept(CosmosElementToSqlScalarExpressionVisitor.Singleton);
+
+            protected override SqlScalarExpression VisitExplicit(MethodCallExpression methodCallExpression, TranslationContext context)
+            {
+                return SqlFunctionCallScalarExpression.CreateBuiltin(
+                    SqlFunctionCallScalarExpression.Names.VectorDistance,
+                    ExpressionToSql.VisitNonSubqueryScalarExpression(methodCallExpression.Arguments[0], context),
+                    ExpressionToSql.VisitNonSubqueryScalarExpression(methodCallExpression.Arguments[1], context),
+                    ExpressionToSql.VisitNonSubqueryScalarExpression(methodCallExpression.Arguments[2], context),
+                    SqlLiteralScalarExpression.Create(SqlBooleanLiteral.Create(false)),
+                    Options);
+            }
+
+            protected override SqlScalarExpression VisitImplicit(MethodCallExpression methodCallExpression, TranslationContext context) => null;
+        }
+
         private class VectorDistanceVisitor : SqlBuiltinFunctionVisitor
         {
             public VectorDistanceVisitor()
@@ -250,6 +270,7 @@ namespace Microsoft.Azure.Cosmos.Linq
                     }),
                 [nameof(CosmosLinqExtensions.FullTextScore)] = new FullTextScoreVisitor(),
                 [nameof(CosmosLinqExtensions.RRF)] = new RrfVisitor(),
+                [nameof(CosmosLinqExtensions.MaxSim)] = new MaxSimVisitor(),
                 [nameof(CosmosLinqExtensions.VectorDistance)] = new VectorDistanceVisitor(),
             };
         }

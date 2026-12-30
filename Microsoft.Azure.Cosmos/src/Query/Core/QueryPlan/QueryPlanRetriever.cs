@@ -6,11 +6,14 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryPlan
 {
     using System;
     using System.Collections.Generic;
+    using System.Linq;
     using System.Runtime.InteropServices;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Cosmos.Query.Core.Monads;
+    using Microsoft.Azure.Cosmos.Query.Core.Parser;
     using Microsoft.Azure.Cosmos.Query.Core.QueryClient;
+    using Microsoft.Azure.Cosmos.SqlObjects;
     using Microsoft.Azure.Cosmos.Tracing;
     using OperationType = Documents.OperationType;
     using PartitionKeyDefinition = Documents.PartitionKeyDefinition;
@@ -54,6 +57,30 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryPlan
         public static bool BypassQueryParsing()
         {
             return ConfigurationManager.ForceBypassQueryParsing() || QueryPlanInterop.Instance.BypassQueryParsing();
+        }
+
+        // The packaged native planner accepts only two to four VectorDistance operands (SC2050).
+        // Don't redirect unrelated queries on the same container, UDFs, or matches in string literals.
+        internal static bool RequiresMultiVectorGatewayPlan(VectorEmbeddingPolicy policy, SqlQuerySpec query)
+        {
+            if (policy == null || string.IsNullOrEmpty(query?.QueryText) ||
+                query.QueryText.IndexOf(SqlFunctionCallScalarExpression.Names.VectorDistance, StringComparison.OrdinalIgnoreCase) < 0 ||
+                !policy.Embeddings.Any(embedding => embedding?.MultiVectorEmbedding != null) ||
+                !SqlQueryParser.TryParse(query.QueryText, out SqlQuery parsed) || parsed.OrderByClause == null)
+            {
+                return false;
+            }
+
+            foreach (SqlOrderByItem item in parsed.OrderByClause.OrderByItems)
+            {
+                if (item.Expression is SqlFunctionCallScalarExpression call && !call.IsUdf && call.Arguments.Length == 5 &&
+                    string.Equals(call.Name.Value, SqlFunctionCallScalarExpression.Names.VectorDistance, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public static async Task<PartitionedQueryExecutionInfo> GetQueryPlanWithServiceInteropAsync(
@@ -125,7 +152,8 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryPlan
             bool isHybridSearchQueryPlanOptimizationDisabled,
             IReadOnlyList<string> excludeRegions,
             ITrace trace,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            bool isMultiVectorPlan = false)
         {
             if (queryContext == null)
             {
@@ -146,7 +174,11 @@ namespace Microsoft.Azure.Cosmos.Query.Core.QueryPlan
 
             using (ITrace gatewayQueryPlanTrace = trace.StartChild("Gateway QueryPlan", TraceComponent.Query, TraceLevel.Info))
             {
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                if (isMultiVectorPlan)
+                {
+                    gatewayQueryPlanTrace.AddDatum("Multi-vector query", true);
+                }
+                else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                             && Documents.ServiceInteropWrapper.Is64BitProcess)
                 {
                     // It's Windows and x64, should have loaded the DLL

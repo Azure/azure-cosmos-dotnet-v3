@@ -100,6 +100,7 @@ namespace Microsoft.Azure.Cosmos
             }
 
             this.ClientContext.ValidateResource(containerProperties.Id);
+            containerProperties.VectorEmbeddingPolicy?.ValidateMultiVectorPaths();
             ResponseMessage response = await this.ReplaceStreamInternalAsync(
                 streamPayload: this.ClientContext.SerializerCore.ToStream(containerProperties),
                 requestOptions: requestOptions,
@@ -253,6 +254,7 @@ namespace Microsoft.Azure.Cosmos
             }
 
             this.ClientContext.ValidateResource(containerProperties.Id);
+            containerProperties.VectorEmbeddingPolicy?.ValidateMultiVectorPaths();
             return this.ReplaceStreamInternalAsync(
                 streamPayload: this.ClientContext.SerializerCore.ToStream(containerProperties),
                 requestOptions: requestOptions,
