@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Bugs Fixed
 
+- Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
+- [6355](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6355) ReadMany: After the configured retries are exhausted, `ReadManyItemsAsync` throws a `CosmosException` with HTTP 429 and `ReadManyItemsStreamAsync` returns the 429 response instead of retrying the same query page indefinitely. A terminal failure also cancels outstanding reads in the same call.
+- [6355](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6355) Thin Client: Avoids blocking the calling thread while buffering a request body for an asynchronous proxy request.
+
 #### Other Changes
 
 ### <a name="3.66.0-preview.0"/> [3.66.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.0) - 2026-12-07
