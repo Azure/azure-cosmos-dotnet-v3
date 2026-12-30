@@ -27,22 +27,31 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// <returns><c>true</c> if a valid JsonProcessor override was found; otherwise, <c>false</c>.</returns>
         internal static bool TryReadJsonProcessorOverride(this RequestOptions requestOptions, out JsonProcessor jsonProcessor)
         {
-            jsonProcessor = JsonProcessor.Newtonsoft;
             if (requestOptions?.Properties != null &&
-                requestOptions.Properties.TryGetValue(JsonProcessorPropertyBagKey, out object value) && value != null)
+                requestOptions.Properties.TryGetValue(JsonProcessorPropertyBagKey, out object value))
             {
-                if (value is JsonProcessor enumVal)
-                {
-                    jsonProcessor = enumVal;
-                    return true;
-                }
-                else if (value is string s && Enum.TryParse(s, true, out JsonProcessor parsed))
-                {
-                    jsonProcessor = parsed;
-                    return true;
-                }
+                return TryParseJsonProcessor(value, out jsonProcessor);
             }
 
+            jsonProcessor = JsonProcessor.Newtonsoft;
+            return false;
+        }
+
+        internal static bool TryParseJsonProcessor(object value, out JsonProcessor jsonProcessor)
+        {
+            if (value is JsonProcessor enumValue)
+            {
+                jsonProcessor = enumValue;
+                return true;
+            }
+
+            if (value is string text && Enum.TryParse(text, true, out JsonProcessor parsed))
+            {
+                jsonProcessor = parsed;
+                return true;
+            }
+
+            jsonProcessor = JsonProcessor.Newtonsoft;
             return false;
         }
 

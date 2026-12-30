@@ -45,6 +45,270 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [DataTestMethod]
+        [DataRow("Create", false)]
+        [DataRow("Create", true)]
+        [DataRow("Replace", false)]
+        [DataRow("Replace", true)]
+        [DataRow("Upsert", false)]
+        [DataRow("Upsert", true)]
+        public async Task TransactionalBatch_AddDoesNotWaitForEncryptionAndLeavesInputOpen(string write, bool useStream)
+        {
+            Mock<TransactionalBatch> inner = new Mock<TransactionalBatch>(MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(inner.Object);
+            EncryptionTransactionalBatchItemRequestOptions options = CreateBatchEncryptionOptions();
+            using Stream input = CreateBatchPayload();
+            object item = new object();
+            this.serializerMock.Setup(s => s.ToStream(item)).Returns(input);
+
+            Stream encrypted = null;
+            inner.Setup(b => b.CreateItemStream(It.IsAny<Stream>(), options))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => encrypted = stream)
+                .Returns(inner.Object);
+            inner.Setup(b => b.ReplaceItemStream("id", It.IsAny<Stream>(), options))
+                .Callback<string, Stream, TransactionalBatchItemRequestOptions>((_, stream, _) => encrypted = stream)
+                .Returns(inner.Object);
+            inner.Setup(b => b.UpsertItemStream(It.IsAny<Stream>(), options))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => encrypted = stream)
+                .Returns(inner.Object);
+            SetupBatchExecution(inner);
+
+            TaskCompletionSource<bool> entered = new (TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<byte[]> ciphertext = new (TaskCreationOptions.RunContinuationsAsynchronously);
+            this.SetupBatchEncryptor().Returns(() =>
+            {
+                entered.SetResult(true);
+                return ciphertext.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            });
+
+            try
+            {
+                // Run the add off-thread so a regression to a blocking add fails without hanging the test.
+                Task<TransactionalBatch> add = Task.Run(() => (write, useStream) switch
+                {
+                    ("Create", false) => batch.CreateItem(item, options),
+                    ("Create", true) => batch.CreateItemStream(input, options),
+                    ("Replace", false) => batch.ReplaceItem("id", item, options),
+                    ("Replace", true) => batch.ReplaceItemStream("id", input, options),
+                    ("Upsert", false) => batch.UpsertItem(item, options),
+                    ("Upsert", true) => batch.UpsertItemStream(input, options),
+                    _ => throw new ArgumentOutOfRangeException(nameof(write)),
+                });
+                Assert.AreSame(batch, await add.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.IsFalse(entered.Task.IsCompleted);
+                Assert.IsTrue(input.CanRead);
+                Assert.AreEqual(0L, input.Position);
+
+                Task<TransactionalBatchResponse> execution = batch.ExecuteAsync();
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsFalse(execution.IsCompleted);
+                ciphertext.SetResult(new byte[] { 42 });
+
+                using TransactionalBatchResponse response = await execution.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsInstanceOfType(response, typeof(EncryptionTransactionalBatchResponse));
+                Assert.IsFalse(input.CanRead);
+                Assert.IsNotNull(encrypted);
+                JObject document = EncryptionProcessor.BaseSerializer.FromStream<JObject>(encrypted);
+                Assert.AreNotEqual("value", document.Value<string>("secret"));
+                Assert.IsNotNull(document["_ei"]);
+            }
+            finally
+            {
+                ciphertext.TrySetResult(new byte[] { 42 });
+                encrypted?.Dispose();
+            }
+        }
+
+        [TestMethod]
+        public async Task TransactionalBatch_EncryptionFailureIsUnwrappedAndDisposesEarlierEncryptedPayload()
+        {
+            Mock<TransactionalBatch> failedInner = new Mock<TransactionalBatch>(MockBehavior.Strict);
+            Mock<TransactionalBatch> nextInner = new Mock<TransactionalBatch>(MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(failedInner.Object, nextInner.Object);
+            Stream encrypted = null;
+            failedInner.Setup(b => b.CreateItemStream(It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => encrypted = stream)
+                .Returns(failedInner.Object);
+            nextInner.Setup(b => b.ReadItem("next", null)).Returns(nextInner.Object);
+            SetupBatchExecution(nextInner);
+
+            InvalidOperationException expected = new ("The encryptor failed.");
+            this.SetupBatchEncryptor().Returns((byte[] _, string key, string _, CancellationToken _) =>
+                key == "fail" ? Task.FromException<byte[]>(expected) : Task.FromResult(new byte[] { 42 }));
+
+            using Stream first = CreateBatchPayload();
+            using Stream second = CreateBatchPayload();
+            EncryptionTransactionalBatchItemRequestOptions firstOptions = CreateBatchEncryptionOptions();
+#if NET8_0_OR_GREATER
+            firstOptions.Properties = new Dictionary<string, object>
+            {
+                [JsonProcessorRequestOptionsExtensions.JsonProcessorPropertyBagKey] = JsonProcessor.Stream,
+            };
+#endif
+            batch.CreateItemStream(first, firstOptions);
+            batch.UpsertItemStream(second, CreateBatchEncryptionOptions("fail"));
+
+            InvalidOperationException actual = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => batch.ExecuteAsync());
+            Assert.AreSame(expected, actual);
+            Assert.IsNotNull(encrypted);
+#if NET8_0_OR_GREATER
+            Assert.IsInstanceOfType(encrypted, typeof(PooledMemoryStream));
+#endif
+            Assert.IsFalse(encrypted.CanRead, "The encrypted payload must be disposed even though the SDK batch never executed.");
+            failedInner.Verify(b => b.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Never);
+
+            batch.ReadItem("next");
+            using TransactionalBatchResponse response = await batch.ExecuteAsync();
+            nextInner.Verify(b => b.ReadItem("next", null), Times.Once);
+        }
+
+        [TestMethod]
+        public async Task TransactionalBatch_MixedOperationsKeepOrderAndOptions()
+        {
+            Mock<TransactionalBatch> inner = new Mock<TransactionalBatch>(MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(inner.Object);
+            MockSequence sequence = new MockSequence();
+            object typedItem = new object();
+            object plainItem = new object();
+            using Stream typedInput = CreateBatchPayload();
+            using Stream replaceInput = CreateBatchPayload();
+            using Stream plainInput = new MemoryStream();
+            EncryptionTransactionalBatchItemRequestOptions createOptions = CreateBatchEncryptionOptions("create");
+            EncryptionTransactionalBatchItemRequestOptions replaceOptions = CreateBatchEncryptionOptions("replace");
+            TransactionalBatchItemRequestOptions plainOptions = new TransactionalBatchItemRequestOptions { IfMatchEtag = "etag" };
+            TransactionalBatchRequestOptions batchOptions = new TransactionalBatchRequestOptions();
+            List<Stream> encryptedStreams = new ();
+            List<string> keys = new ();
+            this.serializerMock.Setup(s => s.ToStream(typedItem)).Returns(typedInput);
+            this.SetupBatchEncryptor().Returns((byte[] _, string key, string _, CancellationToken _) =>
+            {
+                keys.Add(key);
+                return Task.FromResult(new byte[] { 42 });
+            });
+            inner.InSequence(sequence).Setup(b => b.CreateItemStream(It.IsAny<Stream>(), createOptions))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => encryptedStreams.Add(stream))
+                .Returns(inner.Object);
+            inner.InSequence(sequence).Setup(b => b.ReadItem("read", null)).Returns(inner.Object);
+            inner.InSequence(sequence).Setup(b => b.UpsertItem(plainItem, plainOptions)).Returns(inner.Object);
+            inner.InSequence(sequence).Setup(b => b.ReplaceItemStream("replace", It.IsAny<Stream>(), replaceOptions))
+                .Callback<string, Stream, TransactionalBatchItemRequestOptions>((_, stream, _) => encryptedStreams.Add(stream))
+                .Returns(inner.Object);
+            inner.InSequence(sequence).Setup(b => b.UpsertItemStream(plainInput, null)).Returns(inner.Object);
+            inner.InSequence(sequence).Setup(b => b.DeleteItem("delete", plainOptions)).Returns(inner.Object);
+            inner.InSequence(sequence).Setup(b => b.ExecuteAsync(batchOptions, CancellationToken.None))
+                .Returns(() => Task.FromResult(CreateEmptyBatchResponse()));
+
+            try
+            {
+                batch.CreateItem(typedItem, createOptions)
+                    .ReadItem("read")
+                    .UpsertItem(plainItem, plainOptions)
+                    .ReplaceItemStream("replace", replaceInput, replaceOptions)
+                    .UpsertItemStream(plainInput)
+                    .DeleteItem("delete", plainOptions);
+                this.serializerMock.Verify(s => s.ToStream(typedItem), Times.Never);
+
+                using TransactionalBatchResponse response = await batch.ExecuteAsync(batchOptions);
+                CollectionAssert.AreEqual(new[] { "create", "replace" }, keys);
+                Assert.AreEqual(2, encryptedStreams.Count);
+                Assert.AreNotSame(typedInput, encryptedStreams[0]);
+                Assert.AreNotSame(replaceInput, encryptedStreams[1]);
+            }
+            finally
+            {
+                foreach (Stream encrypted in encryptedStreams)
+                {
+                    encrypted.Dispose();
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task TransactionalBatch_ExecutionCancellationReachesEncryptor()
+        {
+            Mock<TransactionalBatch> inner = new Mock<TransactionalBatch>(MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(inner.Object);
+            using CancellationTokenSource cancellation = new ();
+            using Stream input = CreateBatchPayload();
+            TaskCompletionSource<CancellationToken> entered = new (TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<byte[]> ciphertext = new (TaskCreationOptions.RunContinuationsAsynchronously);
+            this.SetupBatchEncryptor().Returns((byte[] _, string _, string _, CancellationToken cancellationToken) =>
+            {
+                entered.SetResult(cancellationToken);
+                return ciphertext.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            });
+
+            try
+            {
+                batch.CreateItemStream(input, CreateBatchEncryptionOptions());
+                Task<TransactionalBatchResponse> execution = batch.ExecuteAsync(cancellation.Token);
+                Assert.AreEqual(cancellation.Token, await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+                cancellation.Cancel();
+
+                try
+                {
+                    using TransactionalBatchResponse response = await execution.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Fail("The batch should cancel before sending operations to the SDK.");
+                }
+                catch (OperationCanceledException exception)
+                {
+                    Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+                }
+
+                inner.Verify(b => b.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Never);
+            }
+            finally
+            {
+                ciphertext.TrySetCanceled();
+            }
+        }
+
+        [TestMethod]
+        public async Task TransactionalBatch_AdditionsDuringEncryptionGoToNextBatch()
+        {
+            Mock<TransactionalBatch> firstInner = new Mock<TransactionalBatch>(MockBehavior.Strict);
+            Mock<TransactionalBatch> secondInner = new Mock<TransactionalBatch>(MockBehavior.Strict);
+            TransactionalBatch batch = this.CreateBatch(firstInner.Object, secondInner.Object);
+            Stream encrypted = null;
+            firstInner.Setup(b => b.CreateItemStream(It.IsAny<Stream>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
+                .Callback<Stream, TransactionalBatchItemRequestOptions>((stream, _) => encrypted = stream)
+                .Returns(firstInner.Object);
+            secondInner.Setup(b => b.ReadItem("next", null)).Returns(secondInner.Object);
+            SetupBatchExecution(firstInner);
+            SetupBatchExecution(secondInner);
+
+            TaskCompletionSource<bool> entered = new (TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<byte[]> ciphertext = new (TaskCreationOptions.RunContinuationsAsynchronously);
+            this.SetupBatchEncryptor().Returns(() =>
+            {
+                entered.SetResult(true);
+                return ciphertext.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            });
+
+            using Stream input = CreateBatchPayload();
+            try
+            {
+                batch.CreateItemStream(input, CreateBatchEncryptionOptions());
+                Task<TransactionalBatchResponse> first = batch.ExecuteAsync();
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                batch.ReadItem("next");
+                using TransactionalBatchResponse second = await batch.ExecuteAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                secondInner.Verify(b => b.ReadItem("next", null), Times.Once);
+                Assert.IsFalse(first.IsCompleted);
+
+                ciphertext.SetResult(new byte[] { 42 });
+                using TransactionalBatchResponse response = await first.WaitAsync(TimeSpan.FromSeconds(5));
+                firstInner.Verify(b => b.ExecuteAsync(CancellationToken.None), Times.Once);
+            }
+            finally
+            {
+                ciphertext.TrySetResult(new byte[] { 42 });
+                encrypted?.Dispose();
+            }
+        }
+
+        [DataTestMethod]
         [DataRow("Create", HttpStatusCode.Created)]
         [DataRow("Replace", HttpStatusCode.OK)]
         [DataRow("Upsert", HttpStatusCode.OK)]
@@ -557,6 +821,56 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
                 default:
                     throw new AssertFailedException($"Unknown operation: {operation}");
             }
+        }
+
+        private TransactionalBatch CreateBatch(TransactionalBatch first, TransactionalBatch second = null)
+        {
+            PartitionKey partitionKey = new PartitionKey("pk");
+            var setup = this.innerContainerMock.SetupSequence(c => c.CreateTransactionalBatch(partitionKey))
+                .Returns(first);
+            if (second != null)
+            {
+                setup.Returns(second);
+            }
+
+            return this.encryptionContainer.CreateTransactionalBatch(partitionKey);
+        }
+
+        private Moq.Language.Flow.ISetup<Encryptor, Task<byte[]>> SetupBatchEncryptor()
+        {
+            return this.encryptorMock.Setup(e => e.EncryptAsync(
+                It.IsAny<byte[]>(), It.IsAny<string>(), CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized, It.IsAny<CancellationToken>()));
+        }
+
+        private static void SetupBatchExecution(Mock<TransactionalBatch> inner)
+        {
+            inner.Setup(b => b.ExecuteAsync(It.IsAny<CancellationToken>()))
+                .Returns(() => Task.FromResult(CreateEmptyBatchResponse()));
+        }
+
+        private static TransactionalBatchResponse CreateEmptyBatchResponse()
+        {
+            Mock<TransactionalBatchResponse> response = new Mock<TransactionalBatchResponse>();
+            response.Setup(r => r.GetEnumerator()).Returns(() => Enumerable.Empty<TransactionalBatchOperationResult>().GetEnumerator());
+            return response.Object;
+        }
+
+        private static EncryptionTransactionalBatchItemRequestOptions CreateBatchEncryptionOptions(string key = "dek")
+        {
+            return new EncryptionTransactionalBatchItemRequestOptions
+            {
+                EncryptionOptions = new EncryptionOptions
+                {
+                    DataEncryptionKeyId = key,
+                    EncryptionAlgorithm = CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized,
+                    PathsToEncrypt = new[] { "/secret" },
+                },
+            };
+        }
+
+        private static Stream CreateBatchPayload()
+        {
+            return new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"id\",\"secret\":\"value\"}"));
         }
 
         private static EncryptionContainer CreateEncryptionContainer(
