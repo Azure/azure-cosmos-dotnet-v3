@@ -30,6 +30,12 @@ jobs:
     name: 'OneES'
 
   steps:
+  - task: UseDotNet@2
+    displayName: Use .NET 11 SDK
+    inputs:
+      packageType: 'sdk'
+      version: '11.x'
+
   - task: DotNetCoreCLI@2
     displayName: Build Microsoft.Azure.Cosmos.Encryption.Custom
     inputs: 

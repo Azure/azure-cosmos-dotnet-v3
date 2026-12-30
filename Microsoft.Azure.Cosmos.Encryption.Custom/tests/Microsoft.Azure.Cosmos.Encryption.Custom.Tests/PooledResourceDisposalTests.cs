@@ -189,7 +189,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
         [TestMethod]
         [TestCategory("Disposal")]
-        [ExpectedException(typeof(ObjectDisposedException))]
         public void PooledMemoryStream_UseAfterDispose_Throws()
         {
             // Verify that using PooledMemoryStream after disposal throws ObjectDisposedException
@@ -199,7 +198,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
             // Attempting to read after disposal should throw
             byte[] buffer = new byte[10];
-            stream.Read(buffer, 0, buffer.Length);
+            Assert.ThrowsException<ObjectDisposedException>(() => stream.Read(buffer, 0, buffer.Length));
         }
 
         [TestMethod]

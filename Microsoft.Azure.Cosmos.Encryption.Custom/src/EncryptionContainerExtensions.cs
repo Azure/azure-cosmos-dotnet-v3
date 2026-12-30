@@ -96,7 +96,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// <param name="query">the IQueryable{T} to be converted.</param>
         /// <returns>An iterator to go through the items.</returns>
         /// <remarks>
-        /// On .NET 8+, this iterator uses the container's default JSON processor (see
+        /// With the .NET 10 and .NET 11 assets, this iterator uses the container's default JSON processor (see
         /// <c>UseStreamingJsonProcessingByDefault</c>). It does not accept per-call
         /// <see cref="RequestOptions"/>, so the per-call <c>"encryption-json-processor"</c> override is not honored on
         /// the LINQ path; set the container default if you need streaming for LINQ-sourced iterators.
@@ -137,7 +137,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         /// <param name="query">the IQueryable{T} to be converted.</param>
         /// <returns>An iterator to go through the items.</returns>
         /// <remarks>
-        /// On .NET 8+, this iterator uses the container's default JSON processor (see
+        /// With the .NET 10 and .NET 11 assets, this iterator uses the container's default JSON processor (see
         /// <c>UseStreamingJsonProcessingByDefault</c>). It does not accept per-call
         /// <see cref="RequestOptions"/>, so the per-call <c>"encryption-json-processor"</c> override is not honored on
         /// the LINQ path; set the container default if you need streaming for LINQ-sourced iterators.

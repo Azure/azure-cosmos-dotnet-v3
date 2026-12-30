@@ -200,7 +200,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             cts.Cancel();
 
             await Assert.ThrowsExceptionAsync<TaskCanceledException>(
-                async () => await stream.ReadAsync(new byte[1], 0, 1, cts.Token));
+                () => stream.ReadAsync(new byte[1], 0, 1, cts.Token));
         }
 
         [TestMethod]
@@ -208,7 +208,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         {
             using ReadOnlyBufferWriterStream stream = CreateStream(new byte[] { 1 });
             await Assert.ThrowsExceptionAsync<ArgumentNullException>(
-                async () => await stream.ReadAsync(null, 0, 1, CancellationToken.None));
+                () => stream.ReadAsync(null, 0, 1, CancellationToken.None));
         }
 
         [TestMethod]
@@ -231,7 +231,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             cts.Cancel();
 
             await Assert.ThrowsExceptionAsync<TaskCanceledException>(
-                async () => await stream.ReadAsync(new byte[1].AsMemory(), cts.Token));
+                () => stream.ReadAsync(new byte[1].AsMemory(), cts.Token).AsTask());
         }
 
         [TestMethod]
@@ -241,7 +241,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             stream.Dispose();
 
             await Assert.ThrowsExceptionAsync<ObjectDisposedException>(
-                async () => await stream.ReadAsync(new byte[1].AsMemory(), CancellationToken.None));
+                () => stream.ReadAsync(new byte[1].AsMemory(), CancellationToken.None).AsTask());
         }
 
         [TestMethod]

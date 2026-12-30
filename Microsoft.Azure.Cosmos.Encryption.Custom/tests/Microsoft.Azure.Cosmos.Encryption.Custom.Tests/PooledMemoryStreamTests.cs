@@ -206,7 +206,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             Assert.AreEqual(10, stream.Length);
             stream.Position = 0;
             byte[] readBack = new byte[3];
-            stream.Read(readBack, 0, 3);
+            Assert.AreEqual(readBack.Length, stream.Read(readBack, 0, readBack.Length));
             CollectionAssert.AreEqual(data, readBack);
         }
 
@@ -266,7 +266,6 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [TestMethod]
-        [ExpectedException(typeof(ObjectDisposedException))]
         public void Read_AfterDispose_ThrowsObjectDisposedException()
         {
             PooledMemoryStream stream = new();
@@ -274,7 +273,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             stream.Position = 0;
             stream.Dispose();
 
-            stream.Read(new byte[1], 0, 1);
+            Assert.ThrowsException<ObjectDisposedException>(() => stream.Read(new byte[1], 0, 1));
         }
 
         [TestMethod]
@@ -361,12 +360,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
         }
 
         [TestMethod]
-        [ExpectedException(typeof(ArgumentNullException))]
         public void Read_NullBuffer_ThrowsArgumentNullException()
         {
             using PooledMemoryStream stream = new();
 
-            stream.Read(null, 0, 1);
+            Assert.ThrowsException<ArgumentNullException>(() => stream.Read(null, 0, 1));
         }
 
         [TestMethod]
@@ -435,10 +433,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             using CancellationTokenSource cts = new();
             cts.Cancel();
 
-            await Assert.ThrowsExceptionAsync<TaskCanceledException>(async () =>
-            {
-                await stream.ReadAsync(new byte[1], 0, 1, cts.Token);
-            });
+            await Assert.ThrowsExceptionAsync<TaskCanceledException>(
+                () => stream.ReadAsync(new byte[1], 0, 1, cts.Token));
         }
 
         [TestMethod]
@@ -486,7 +482,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
 
             stream.Position = 0;
             byte[] readBack = new byte[largeData.Length];
-            stream.Read(readBack, 0, readBack.Length);
+            Assert.AreEqual(readBack.Length, stream.Read(readBack, 0, readBack.Length));
 
             CollectionAssert.AreEqual(largeData, readBack);
         }
@@ -715,7 +711,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Tests
             // Read the gap region — must be zero
             stream.Position = 3;
             byte[] gap = new byte[7];
-            stream.Read(gap, 0, 7);
+            Assert.AreEqual(gap.Length, stream.Read(gap, 0, gap.Length));
             for (int i = 0; i < gap.Length; i++)
             {
                 Assert.AreEqual(0, gap[i], $"Gap byte at offset {i + 3} should be zero but was {gap[i]}");

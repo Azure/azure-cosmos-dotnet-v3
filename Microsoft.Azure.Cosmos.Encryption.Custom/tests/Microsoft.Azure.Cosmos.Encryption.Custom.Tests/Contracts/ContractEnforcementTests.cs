@@ -8,19 +8,10 @@
     public class ContractEnforcementTests
     {
         /// <summary>
-        /// This test validates the public API surface against a baseline contract.
-        /// 
-        /// IMPORTANT: Because the library multi-targets (netstandard2.0 + net8.0) and uses
-        /// conditional compilation (#if NET8_0_OR_GREATER), the API surface differs between
-        /// .NET versions. Therefore:
-        /// 
-        /// - When running on net6.0: validates against DotNetSDKEncryptionCustomAPI.net6.json
-        /// - When running on net8.0: validates against DotNetSDKEncryptionCustomAPI.net8.json
-        /// 
-        /// There is NO generic fallback - each supported framework MUST have its own baseline.
-        /// 
-        /// To update baselines, run: UpdateContracts.ps1 from the repository root.
-        /// This script runs tests on BOTH net6.0 and net8.0 to generate both baselines.
+        /// Validates the public API against the baseline for the test target framework.
+        /// The net6.0 tests use the library's netstandard2.0 asset; net10.0 and net11.0
+        /// use their matching assets. Run UpdateContracts.ps1 from the repository root
+        /// to regenerate all three baselines.
         /// </summary>
         [TestMethod]
         public void ContractChanges()
