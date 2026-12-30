@@ -135,6 +135,99 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
+        [DataRow((int)TransportErrorCode.ReceiveTimeout)]
+        [DataRow((int)TransportErrorCode.SendTimeout)]
+        [DataRow((int)TransportErrorCode.RequestTimeout)]
+        public async Task SentWriteTimeout_MapsTo408_NotGone(int errorCodeValue)
+        {
+            TransportErrorCode errorCode = (TransportErrorCode)errorCodeValue;
+            Assert.IsTrue(TransportException.IsTimeout(errorCode));
+
+            // A write whose payload reached the wire and then timed out may have been applied: it must surface as a
+            // non-retriable 408, never as a Gone (which the replica retry loop would replay, duplicating the write).
+            DocumentClientException sentWrite = await TrasnportClientTests.InvokeWithTransportExceptionAsync(
+                OperationType.Create, ResourceOperation.CreateDocument, errorCode, userPayload: true, payloadSent: true);
+            Assert.IsInstanceOfType(sentWrite, typeof(RequestTimeoutException));
+            Assert.AreEqual(System.Net.HttpStatusCode.RequestTimeout, sentWrite.StatusCode);
+            Assert.IsNotInstanceOfType(sentWrite, typeof(GoneException));
+
+            // Same timeout raised before the user request was handled (e.g. during negotiation) is safe to retry -> 410.
+            DocumentClientException notSentWrite = await TrasnportClientTests.InvokeWithTransportExceptionAsync(
+                OperationType.Create, ResourceOperation.CreateDocument, errorCode, userPayload: false, payloadSent: false);
+            Assert.IsInstanceOfType(notSentWrite, typeof(GoneException));
+            Assert.AreEqual(System.Net.HttpStatusCode.Gone, notSentWrite.StatusCode);
+
+            // Reads are idempotent: the same sent timeout maps to Gone so the read is retried.
+            DocumentClientException sentRead = await TrasnportClientTests.InvokeWithTransportExceptionAsync(
+                OperationType.Read, ResourceOperation.ReadDocument, errorCode, userPayload: true, payloadSent: true);
+            Assert.IsInstanceOfType(sentRead, typeof(GoneException));
+            Assert.AreEqual(System.Net.HttpStatusCode.Gone, sentRead.StatusCode);
+        }
+
+        [TestMethod]
+        public async Task UnsentWriteNonTimeoutFailure_MapsToGone_SentNonTimeoutMapsTo503()
+        {
+            Assert.IsFalse(TransportException.IsTimeout(TransportErrorCode.ConnectFailed));
+
+            DocumentClientException notSent = await TrasnportClientTests.InvokeWithTransportExceptionAsync(
+                OperationType.Create, ResourceOperation.CreateDocument, TransportErrorCode.ConnectFailed, userPayload: true, payloadSent: false);
+            Assert.IsInstanceOfType(notSent, typeof(GoneException));
+            Assert.AreEqual(System.Net.HttpStatusCode.Gone, notSent.StatusCode);
+
+            DocumentClientException sent = await TrasnportClientTests.InvokeWithTransportExceptionAsync(
+                OperationType.Create, ResourceOperation.CreateDocument, TransportErrorCode.ConnectFailed, userPayload: true, payloadSent: true);
+            Assert.IsInstanceOfType(sent, typeof(ServiceUnavailableException));
+            Assert.IsNotInstanceOfType(sent, typeof(RequestTimeoutException));
+        }
+
+        private static async Task<DocumentClientException> InvokeWithTransportExceptionAsync(
+            OperationType operationType,
+            ResourceOperation resourceOperation,
+            TransportErrorCode errorCode,
+            bool userPayload,
+            bool payloadSent)
+        {
+            Uri uri = new Uri("http://one.com");
+            Rntbd.TransportClient transportClient = new Rntbd.TransportClient(new Rntbd.TransportClient.Options(TimeSpan.FromMilliseconds(1)));
+            Mock<IChannel> channel = new Mock<IChannel>();
+            channel.Setup(x => x.RequestAsync(It.IsAny<DocumentServiceRequest>(),
+                                              It.IsAny<TransportAddressUri>(),
+                                              It.IsAny<ResourceOperation>(),
+                                              It.IsAny<Guid>(),
+                                              It.IsAny<TransportRequestStats>()))
+                   .ThrowsAsync(new TransportException(errorCode, null, Guid.NewGuid(), uri, "description", userPayload, payloadSent));
+
+            ChannelDictionary channelDict = (ChannelDictionary)transportClient.GetType()
+                .GetField("channelDictionary", BindingFlags.NonPublic | BindingFlags.Instance)
+                .GetValue(transportClient);
+            ConcurrentDictionary<ServerKey, IChannel> allChannels = (ConcurrentDictionary<ServerKey, IChannel>)channelDict.GetType()
+                .GetField("channels", BindingFlags.NonPublic | BindingFlags.Instance)
+                .GetValue(channelDict);
+            allChannels.TryAdd(new ServerKey(uri), channel.Object);
+
+            try
+            {
+                await transportClient.InvokeStoreAsync(
+                    new TransportAddressUri(uri),
+                    resourceOperation,
+                    DocumentServiceRequest.Create(operationType, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey));
+            }
+            catch (DocumentClientException dce)
+            {
+                channel.Verify(x => x.RequestAsync(It.IsAny<DocumentServiceRequest>(), It.IsAny<TransportAddressUri>(),
+                    It.IsAny<ResourceOperation>(), It.IsAny<Guid>(), It.IsAny<TransportRequestStats>()), Times.Once);
+                return dce;
+            }
+            finally
+            {
+                transportClient.Dispose();
+            }
+
+            Assert.Fail("Expected a DocumentClientException");
+            return null;
+        }
+
+        [TestMethod]
         [Owner("naveenv")]
         public async Task ForbiddenExceptionPreservesSubStatus()
         {

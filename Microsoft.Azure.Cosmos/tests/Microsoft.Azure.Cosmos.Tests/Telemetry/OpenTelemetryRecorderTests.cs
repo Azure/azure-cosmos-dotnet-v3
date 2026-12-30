@@ -259,6 +259,95 @@ namespace Microsoft.Azure.Cosmos.Tests.Telemetry
         }
 
         [TestMethod]
+        [DataRow(QueryTextMode.None, -1, false, false, DisplayName = "Default None: non-parameterized query text not emitted")]
+        [DataRow(QueryTextMode.None, -1, true, false, DisplayName = "Default None: parameterized query text not emitted")]
+        [DataRow(QueryTextMode.ParameterizedOnly, -1, false, false, DisplayName = "Client ParameterizedOnly: non-parameterized not emitted")]
+        [DataRow(QueryTextMode.ParameterizedOnly, -1, true, true, DisplayName = "Client ParameterizedOnly: parameterized emitted")]
+        [DataRow(QueryTextMode.All, -1, false, true, DisplayName = "Client All: non-parameterized emitted")]
+        [DataRow(QueryTextMode.All, -1, true, true, DisplayName = "Client All: parameterized emitted")]
+        [DataRow(QueryTextMode.All, (int)QueryTextMode.None, false, false, DisplayName = "Request None overrides client All")]
+        [DataRow(QueryTextMode.None, (int)QueryTextMode.All, false, true, DisplayName = "Request All overrides client None")]
+        [DataRow(QueryTextMode.None, (int)QueryTextMode.ParameterizedOnly, true, true, DisplayName = "Request ParameterizedOnly: parameterized emitted")]
+        [DataRow(QueryTextMode.None, (int)QueryTextMode.ParameterizedOnly, false, false, DisplayName = "Request ParameterizedOnly: non-parameterized not emitted")]
+        public void QueryTextMode_ControlsDbQueryTextOnOperationActivity(QueryTextMode clientMode, int requestMode, bool parameterized, bool expectEmitted)
+        {
+            AppContext.TryGetSwitch("Azure.Experimental.EnableActivitySource", out bool originalSwitch);
+            AppContext.SetSwitch("Azure.Experimental.EnableActivitySource", true);
+            string operationName = "QueryTextModeTest_" + Guid.NewGuid().ToString("N");
+            List<System.Diagnostics.Activity> stopped = new List<System.Diagnostics.Activity>();
+            using System.Diagnostics.ActivityListener listener = new System.Diagnostics.ActivityListener
+            {
+                ShouldListenTo = source => source.Name.StartsWith("Azure.Cosmos"),
+                Sample = (ref System.Diagnostics.ActivityCreationOptions<System.Diagnostics.ActivityContext> _) => System.Diagnostics.ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = activity =>
+                {
+                    if (activity.OperationName.Contains(operationName) || activity.DisplayName.Contains(operationName))
+                    {
+                        lock (stopped)
+                        {
+                            stopped.Add(activity);
+                        }
+                    }
+                },
+            };
+            System.Diagnostics.ActivitySource.AddActivityListener(listener);
+
+            try
+            {
+                Mock<CosmosClientContext> clientContext = new Mock<CosmosClientContext>();
+                clientContext.Setup(c => c.ClientOptions).Returns(new CosmosClientOptions
+                {
+                    CosmosClientTelemetryOptions = new CosmosClientTelemetryOptions
+                    {
+                        DisableDistributedTracing = false,
+                        QueryTextMode = clientMode,
+                    },
+                });
+
+                RequestOptions requestOptions = requestMode < 0 ? null : new QueryRequestOptions { QueryTextMode = (QueryTextMode)requestMode };
+                Microsoft.Azure.Cosmos.Query.Core.SqlQuerySpec querySpec = parameterized
+                    ? new QueryDefinition("SELECT * FROM c WHERE c.id = @id").WithParameter("@id", "secret").ToSqlQuerySpec()
+                    : new Microsoft.Azure.Cosmos.Query.Core.SqlQuerySpec("SELECT * FROM c WHERE c.id = 'secret'");
+
+                using (OpenTelemetryCoreRecorder recorder = OpenTelemetryRecorderFactory.CreateRecorder(
+                    getOperationName: () => operationName,
+                    containerName: "container",
+                    databaseName: "database",
+                    operationType: Documents.OperationType.Query,
+                    requestOptions: requestOptions,
+                    trace: NoOpTrace.Singleton,
+                    clientContext: clientContext.Object))
+                {
+                    Assert.IsTrue(recorder.IsEnabled, "Operation-level scope must be enabled with an operation listener");
+                    recorder.Record(new OpenTelemetryAttributes
+                    {
+                        StatusCode = HttpStatusCode.OK,
+                        RequestCharge = 1.0,
+                        OperationType = Documents.OperationType.Query,
+                        ResourceType = Documents.ResourceType.Document,
+                        QuerySpec = querySpec,
+                    });
+                }
+
+                Assert.AreEqual(1, stopped.Count, "Exactly one operation activity must be recorded");
+                object queryText = stopped[0].GetTagItem(OpenTelemetryAttributeKeys.QueryText);
+                Assert.IsNotNull(stopped[0].GetTagItem(OpenTelemetryAttributeKeys.StatusCode), "Response attributes must be populated on the activity");
+                if (expectEmitted)
+                {
+                    Assert.AreEqual(querySpec.QueryText, queryText);
+                }
+                else
+                {
+                    Assert.IsNull(queryText, $"db.query.text must not be emitted, but was '{queryText}'");
+                }
+            }
+            finally
+            {
+                AppContext.SetSwitch("Azure.Experimental.EnableActivitySource", originalSwitch);
+            }
+        }
+
+        [TestMethod]
         public void MarkFailedTest()
         {
             Assert.IsFalse(OpenTelemetryCoreRecorder.IsExceptionRegistered(
