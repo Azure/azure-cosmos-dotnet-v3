@@ -1388,11 +1388,36 @@ namespace Microsoft.Azure.Cosmos
 
         /// <summary>
         /// Obtains a list of <see cref="FeedRange"/> that can be used to parallelize Feed operations.
+        /// Refreshes the partition key range cache before returning the ranges.
         /// </summary>
         /// <param name="cancellationToken">(Optional) <see cref="CancellationToken"/> representing request cancellation.</param>
         /// <returns>A list of <see cref="FeedRange"/>.</returns>
         /// <exception>https://aka.ms/cosmosdb-dot-net-exceptions#typed-api</exception>
         public abstract Task<IReadOnlyList<FeedRange>> GetFeedRangesAsync(CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Obtains a list of <see cref="FeedRange"/> that can be used to parallelize Feed operations,
+        /// with control over whether to refresh cached partition key ranges.
+        /// </summary>
+        /// <param name="forceRefresh">
+        /// <c>true</c> to refresh the partition key range cache from the service before returning;
+        /// <c>false</c> to use cached ranges when available, which may not reflect recent partition splits or merges.
+        /// If no cached ranges are available, either mode retrieves them from the service.
+        /// </param>
+        /// <param name="cancellationToken">A <see cref="CancellationToken"/> representing request cancellation.</param>
+        /// <returns>A list of <see cref="FeedRange"/>.</returns>
+        /// <exception cref="NotSupportedException">The container implementation does not support using cached ranges without requesting a refresh.</exception>
+        public virtual Task<IReadOnlyList<FeedRange>> GetFeedRangesAsync(
+            bool forceRefresh,
+            CancellationToken cancellationToken)
+        {
+            if (!forceRefresh)
+            {
+                throw new NotSupportedException("This container implementation does not support getting feed ranges without requesting a refresh.");
+            }
+
+            return this.GetFeedRangesAsync(cancellationToken);
+        }
 
         /// <summary>
         ///  This method creates an iterator to consume a Change Feed.

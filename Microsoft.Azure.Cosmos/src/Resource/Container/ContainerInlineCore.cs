@@ -577,6 +577,13 @@ namespace Microsoft.Azure.Cosmos
 
         public override Task<IReadOnlyList<FeedRange>> GetFeedRangesAsync(CancellationToken cancellationToken = default)
         {
+            return this.GetFeedRangesAsync(forceRefresh: true, cancellationToken);
+        }
+
+        public override Task<IReadOnlyList<FeedRange>> GetFeedRangesAsync(
+            bool forceRefresh,
+            CancellationToken cancellationToken)
+        {
             // TODO: The current use of Documents.OperationType.ReadFeed is not a precise fit for this operation.
             // A more suitable or generic Documents.OperationType should be created in the future to accurately represent this action.
 
@@ -586,7 +593,7 @@ namespace Microsoft.Azure.Cosmos
                 databaseName: this.Database.Id,
                 operationType: Documents.OperationType.ReadFeed,
                 requestOptions: null,
-                task: (trace) => base.GetFeedRangesAsync(trace, cancellationToken));
+                task: (trace) => base.GetFeedRangesAsync(forceRefresh, trace, cancellationToken));
         }
 
         public override FeedIterator GetChangeFeedStreamIterator(

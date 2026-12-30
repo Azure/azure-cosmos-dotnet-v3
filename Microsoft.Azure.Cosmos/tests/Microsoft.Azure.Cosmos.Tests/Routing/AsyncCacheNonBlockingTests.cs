@@ -78,6 +78,24 @@ namespace Microsoft.Azure.Cosmos.Tests.Routing
         }
 
         [TestMethod]
+        public async Task ForceRefresh_CanJoinInFlightInitialization()
+        {
+            using AsyncCacheNonBlocking<string, string> cache = new(keyEqualityComparer: StringComparer.Ordinal);
+            TaskCompletionSource<string> initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<string> initialization = cache.GetAsync("test", _ => initialized.Task, forceRefresh: null);
+            Task<string> refresh = cache.GetAsync(
+                "test",
+                _ => Task.FromResult("refreshed"),
+                forceRefresh: _ => true,
+                refreshAfterInitialization: false);
+
+            initialized.SetResult("initialized");
+
+            Assert.AreEqual("initialized", await initialization);
+            Assert.AreEqual("initialized", await refresh);
+        }
+
+        [TestMethod]
         public async Task ValidateMultipleBackgroundRefreshesScenario()
         {
             AsyncCacheNonBlocking<string, string> asyncCache = new AsyncCacheNonBlocking<string, string>(enableAsyncCacheExceptionNoSharing: false);

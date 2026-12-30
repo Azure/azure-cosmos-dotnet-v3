@@ -165,22 +165,51 @@ namespace Microsoft.Azure.Cosmos.Routing
             return routingMap.TryGetRangeByPartitionKeyRangeId(partitionKeyRangeId);
         }
 
-        public virtual async Task<CollectionRoutingMap> TryLookupAsync(
+        internal async Task<IReadOnlyList<PartitionKeyRange>> TryGetAllRangesAsync(
+            string collectionRid,
+            ITrace trace,
+            bool forceRefresh)
+        {
+            using (ITrace childTrace = trace.StartChild("Try Get All Ranges", TraceComponent.Routing, Tracing.TraceLevel.Info))
+            {
+                CollectionRoutingMap routingMap = await this.TryLookupAsync(
+                    collectionRid,
+                    previousValue: null,
+                    request: null,
+                    trace: childTrace,
+                    refreshIfCached: forceRefresh);
+
+                return routingMap?.OrderedPartitionKeyRanges;
+            }
+        }
+
+        public virtual Task<CollectionRoutingMap> TryLookupAsync(
             string collectionRid,
             CollectionRoutingMap previousValue,
             DocumentServiceRequest request,
             ITrace trace)
         {
+            return this.TryLookupAsync(collectionRid, previousValue, request, trace, refreshIfCached: false);
+        }
+
+        private async Task<CollectionRoutingMap> TryLookupAsync(
+            string collectionRid,
+            CollectionRoutingMap previousValue,
+            DocumentServiceRequest request,
+            ITrace trace,
+            bool refreshIfCached)
+        {
             try
             {
                 return await this.routingMapCache.GetAsync(
                     key: collectionRid,
-                    singleValueInitFunc: (_) => this.GetRoutingMapForCollectionAsync(
+                    singleValueInitFunc: (currentValue) => this.GetRoutingMapForCollectionAsync(
                         collectionRid: collectionRid,
-                        previousRoutingMap: previousValue,
+                        previousRoutingMap: refreshIfCached ? currentValue : previousValue,
                         trace: trace,
                         clientSideRequestStatistics: request?.RequestContext?.ClientRequestStatistics),
-                    forceRefresh: (currentValue) => PartitionKeyRangeCache.ShouldForceRefresh(previousValue, currentValue));
+                    forceRefresh: (currentValue) => refreshIfCached || PartitionKeyRangeCache.ShouldForceRefresh(previousValue, currentValue),
+                    refreshAfterInitialization: !refreshIfCached);
             }
             catch (DocumentClientException ex)
             {
@@ -313,7 +342,8 @@ namespace Microsoft.Azure.Cosmos.Routing
                     retryPolicy: metadataRetryPolicy))
                 {
                     lastStatusCode = response.StatusCode;
-                    changeFeedNextIfNoneMatch = response.Headers[HttpConstants.HttpHeaders.ETag];
+                    changeFeedNextIfNoneMatch = response.Headers[HttpConstants.HttpHeaders.ETag]
+                        ?? (lastStatusCode == HttpStatusCode.NotModified ? changeFeedNextIfNoneMatch : null);
 
                     DefaultTrace.TraceInformation("PartitionKeyRangeCache GetRoutingMapForCollectionAsync collectionRid: {0}, StatusCode: {1}, SubstatusCode {2}, request Etag {3}, response ETag: {4}, RegionsContacted {5}", 
                         collectionRid,
@@ -353,6 +383,10 @@ namespace Microsoft.Azure.Cosmos.Routing
                     string.Empty,
                     this.useLengthAwareRangeComparer,
                     changeFeedNextIfNoneMatch);
+            }
+            else if (ranges.Count == 0 && previousRoutingMap.ChangeFeedNextIfNoneMatch == changeFeedNextIfNoneMatch)
+            {
+                routingMap = previousRoutingMap;
             }
             else
             {

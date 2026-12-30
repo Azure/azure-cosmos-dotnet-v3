@@ -92,17 +92,28 @@ namespace Microsoft.Azure.Cosmos
         /// If previous initialization function failed - new one will be launched.
         /// </para>
         /// </summary>
-        public async Task<TValue> GetAsync(
+        public Task<TValue> GetAsync(
            TKey key,
            Func<TValue, Task<TValue>> singleValueInitFunc,
            Func<TValue, bool> forceRefresh)
+        {
+            return this.GetAsync(key, singleValueInitFunc, forceRefresh, refreshAfterInitialization: true);
+        }
+
+        public async Task<TValue> GetAsync(
+           TKey key,
+           Func<TValue, Task<TValue>> singleValueInitFunc,
+           Func<TValue, bool> forceRefresh,
+           bool refreshAfterInitialization)
         {
             if (this.values.TryGetValue(key, out AsyncLazyWithRefreshTask<TValue> initialLazyValue))
             {
                 try
                 {
+                    // An in-flight initialization can already satisfy a refresh request.
+                    bool canRefresh = refreshAfterInitialization || initialLazyValue.HasCompletedValue;
                     TValue cachedResult = await initialLazyValue.GetValueAsync(singleValueInitFunc);
-                    if (forceRefresh == null || !forceRefresh(cachedResult))
+                    if (!canRefresh || forceRefresh == null || !forceRefresh(cachedResult))
                     {
                         return cachedResult;
                     }
@@ -348,6 +359,8 @@ namespace Microsoft.Azure.Cosmos
             }
 
             public bool IsValueCreated => this.value != null;
+
+            public bool HasCompletedValue => this.value?.Status == TaskStatus.RanToCompletion;
 
             public Task<T> GetValueAsync(
                 Func<T, Task<T>> createValueFunc)
