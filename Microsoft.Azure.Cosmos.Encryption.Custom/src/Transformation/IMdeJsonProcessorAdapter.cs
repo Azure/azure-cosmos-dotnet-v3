@@ -54,12 +54,13 @@ internal interface IMdeJsonProcessorAdapter
     /// <param name="encryptor">Encryptor to use for decryption operations.</param>
     /// <param name="diagnosticsContext">Diagnostics context for telemetry.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="integrityPolicy">Integrity requirements to enforce; <c>null</c> applies the default.</param>
     /// <returns>
     /// Tuple containing:
     /// - Stream: New stream with decrypted JSON (or original input if no MDE encryption detected)
     /// - DecryptionContext: Metadata about decryption operation (null if document wasn't encrypted)
     /// </returns>
-    Task<(Stream, DecryptionContext)> DecryptAsync(Stream input, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken);
+    Task<(Stream, DecryptionContext)> DecryptAsync(Stream input, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken, EncryptionIntegrityPolicy integrityPolicy = null);
 
     /// <summary>
     /// Decrypts a JSON stream and writes the decrypted result to an output stream, returning decryption context.
@@ -69,9 +70,10 @@ internal interface IMdeJsonProcessorAdapter
     /// <param name="encryptor">Encryptor to use for decryption operations.</param>
     /// <param name="diagnosticsContext">Diagnostics context for telemetry.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="integrityPolicy">Integrity requirements to enforce; <c>null</c> applies the default.</param>
     /// <returns>
     /// DecryptionContext with metadata about decryption operation (null if document wasn't encrypted).
     /// If null is returned, input stream position is reset to 0 if seekable.
     /// </returns>
-    Task<DecryptionContext> DecryptAsync(Stream input, Stream output, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken);
+    Task<DecryptionContext> DecryptAsync(Stream input, Stream output, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken, EncryptionIntegrityPolicy integrityPolicy = null);
 }

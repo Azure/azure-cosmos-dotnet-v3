@@ -16,13 +16,16 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
     {
         private readonly Encryptor encryptor;
         private readonly CosmosSerializer cosmosSerializer;
+        private readonly EncryptionIntegrityPolicy integrityPolicy;
         private TransactionalBatch transactionalBatch;
 
         public EncryptionTransactionalBatch(
             TransactionalBatch transactionalBatch,
             Encryptor encryptor,
-            CosmosSerializer cosmosSerializer)
+            CosmosSerializer cosmosSerializer,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
+            this.integrityPolicy = integrityPolicy;
             this.transactionalBatch = transactionalBatch ?? throw new ArgumentNullException(nameof(transactionalBatch));
             this.encryptor = encryptor ?? throw new ArgumentNullException(nameof(encryptor));
             this.cosmosSerializer = cosmosSerializer ?? throw new ArgumentNullException(nameof(cosmosSerializer));
@@ -63,7 +66,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                         this.encryptor,
                         encryptionItemRequestOptions,
                         diagnosticsContext,
-                        cancellationToken: default).Result;
+                        cancellationToken: default,
+                        this.integrityPolicy).Result;
                 }
             }
 
@@ -135,7 +139,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                         this.encryptor,
                         encryptionItemRequestOptions,
                         diagnosticsContext,
-                        cancellationToken: default).Result;
+                        cancellationToken: default,
+                        this.integrityPolicy).Result;
                 }
             }
 
@@ -182,7 +187,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                         this.encryptor,
                         encryptionItemRequestOptions,
                         diagnosticsContext,
-                        cancellationToken: default).Result;
+                        cancellationToken: default,
+                        this.integrityPolicy).Result;
                 }
             }
 
@@ -238,7 +244,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                         this.encryptor,
                         diagnosticsContext,
                         requestOptions: null,
-                        cancellationToken);
+                        cancellationToken,
+                        this.integrityPolicy);
 
                     decryptedTransactionalBatchOperationResults.Add(new EncryptionTransactionalBatchOperationResult(result, decryptedStream));
                 }

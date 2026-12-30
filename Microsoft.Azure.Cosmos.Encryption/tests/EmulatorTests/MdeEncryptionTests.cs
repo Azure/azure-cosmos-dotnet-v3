@@ -675,6 +675,71 @@ namespace Microsoft.Azure.Cosmos.Encryption.EmulatorTests
                 expectedPropertiesDecryptedCount: 0);
         }
 
+#if SDKPROJECTREF
+        // Policy format version 3 requires a Microsoft.Azure.Cosmos build that accepts it, so this runs only against the project reference.
+        [TestMethod]
+        public async Task PolicyFormatVersion3_AuthenticatesTypeAndSupportsReadQueryAndChangeFeed()
+        {
+            Collection<ClientEncryptionIncludedPath> paths = new Collection<ClientEncryptionIncludedPath>();
+            foreach (string path in new[] { "/id", "/PK", "/Sensitive_StringFormat", "/Sensitive_IntFormat" })
+            {
+                paths.Add(new ClientEncryptionIncludedPath()
+                {
+                    Path = path,
+                    ClientEncryptionKeyId = "key1",
+                    EncryptionType = "Deterministic",
+                    EncryptionAlgorithm = "AEAD_AES_256_CBC_HMAC_SHA256",
+                });
+            }
+
+            ContainerProperties containerProperties = new ContainerProperties(Guid.NewGuid().ToString(), "/PK")
+            {
+                ClientEncryptionPolicy = new ClientEncryptionPolicy(paths, 3),
+            };
+
+            Container container = await database.CreateContainerAsync(containerProperties, 400);
+            try
+            {
+                await container.InitializeEncryptionAsync();
+                TestDoc testDoc = (await MdeCreateItemAsync(container)).Resource;
+
+                await VerifyItemByReadAsync(container, testDoc);
+
+                QueryDefinition query = container.CreateQueryDefinition("SELECT * FROM c WHERE c.id = @id AND c.Sensitive_StringFormat = @str");
+                await query.AddParameterAsync("@id", testDoc.Id, "/id");
+                await query.AddParameterAsync("@str", testDoc.Sensitive_StringFormat, "/Sensitive_StringFormat");
+                await ValidateQueryResultsAsync(container, queryDefinition: query, expectedDocList: new List<TestDoc> { testDoc }, expectedPropertiesDecryptedCount: 4);
+
+                using FeedIterator<TestDoc> changeFeed = container.GetChangeFeedIterator<TestDoc>(ChangeFeedStartFrom.Beginning(), ChangeFeedMode.Incremental);
+                List<TestDoc> changes = new List<TestDoc>();
+                while (changeFeed.HasMoreResults)
+                {
+                    FeedResponse<TestDoc> response = await changeFeed.ReadNextAsync();
+                    if (response.StatusCode == HttpStatusCode.NotModified)
+                    {
+                        break;
+                    }
+
+                    changes.AddRange(response);
+                }
+
+                Assert.AreEqual(1, changes.Count);
+                VerifyExpectedDocResponse(testDoc, changes[0]);
+
+                // Stored values carry the authenticated-type algorithm version (0x2) after the type marker.
+                using FeedIterator<JObject> rawIterator = client.GetContainer(database.Id, container.Id).GetItemQueryIterator<JObject>("SELECT * FROM c");
+                JObject raw = (await rawIterator.ReadNextAsync()).Single();
+                Assert.AreEqual(0x2, Convert.FromBase64String(raw.Value<string>("Sensitive_StringFormat"))[1]);
+                Assert.AreEqual(0x2, Convert.FromBase64String(raw.Value<string>("id").Replace('_', '/').Replace('-', '+'))[1]);
+            }
+            finally
+            {
+                using (await container.DeleteContainerStreamAsync())
+                { }
+            }
+        }
+#endif
+
         [TestMethod]
         public async Task QueryOnEncryptedProperties()
         {

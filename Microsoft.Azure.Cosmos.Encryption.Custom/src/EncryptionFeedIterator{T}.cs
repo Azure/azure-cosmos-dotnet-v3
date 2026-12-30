@@ -16,14 +16,17 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         private readonly Encryptor encryptor;
         private readonly CosmosSerializer cosmosSerializer;
         private readonly JsonProcessor jsonProcessor;
+        private readonly EncryptionIntegrityPolicy integrityPolicy;
 
         public EncryptionFeedIterator(
             EncryptionFeedIterator encryptionFeedIterator,
             CosmosResponseFactory responseFactory,
             Encryptor encryptor,
             CosmosSerializer cosmosSerializer,
-            JsonProcessor jsonProcessor)
+            JsonProcessor jsonProcessor,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
+            this.integrityPolicy = integrityPolicy;
             this.encryptionFeedIterator = encryptionFeedIterator ?? throw new ArgumentNullException(nameof(encryptionFeedIterator));
             this.responseFactory = responseFactory ?? throw new ArgumentNullException(nameof(responseFactory));
             this.encryptor = encryptor ?? throw new ArgumentNullException(nameof(encryptor));
@@ -36,8 +39,9 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             CosmosResponseFactory responseFactory,
             Encryptor encryptor,
             CosmosSerializer cosmosSerializer,
-            RequestOptions requestOptions)
-            : this(encryptionFeedIterator, responseFactory, encryptor, cosmosSerializer, requestOptions?.GetJsonProcessor() ?? JsonProcessor.Newtonsoft)
+            RequestOptions requestOptions,
+            EncryptionIntegrityPolicy integrityPolicy = null)
+            : this(encryptionFeedIterator, responseFactory, encryptor, cosmosSerializer, requestOptions?.GetJsonProcessor() ?? JsonProcessor.Newtonsoft, integrityPolicy)
         {
         }
 
@@ -112,7 +116,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                     this.encryptor,
                     this.cosmosSerializer,
                     this.jsonProcessor,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    this.integrityPolicy).ConfigureAwait(false);
 
                 decryptableContent = new List<T>(decryptableItems.Count);
 

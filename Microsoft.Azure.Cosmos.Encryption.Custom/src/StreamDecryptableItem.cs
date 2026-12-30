@@ -16,6 +16,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
     {
         private readonly Encryptor encryptor;
         private readonly CosmosSerializer cosmosSerializer;
+        private readonly EncryptionIntegrityPolicy integrityPolicy;
         private readonly SemaphoreSlim asyncLock = new (1, 1);
 
         private Stream contentStream;
@@ -27,7 +28,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         public StreamDecryptableItem(
             Stream decryptableContentStream,
             Encryptor encryptor,
-            CosmosSerializer cosmosSerializer)
+            CosmosSerializer cosmosSerializer,
+            EncryptionIntegrityPolicy integrityPolicy = null)
         {
             ArgumentNullException.ThrowIfNull(decryptableContentStream);
             ArgumentNullException.ThrowIfNull(encryptor);
@@ -36,6 +38,7 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
             this.contentStream = decryptableContentStream;
             this.encryptor = encryptor;
             this.cosmosSerializer = cosmosSerializer;
+            this.integrityPolicy = integrityPolicy;
         }
 
         public override async Task<(T, DecryptionContext)> GetItemAsync<T>()
@@ -145,7 +148,8 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
                 JsonProcessor.Stream,
                 legacyFallback: true,
                 diagnosticsContext,
-                cancellationToken: default).ConfigureAwait(false);
+                cancellationToken: default,
+                this.integrityPolicy).ConfigureAwait(false);
 
             return (
                 ReferenceEquals(decryptedStream, decryptionInput) ? this.contentStream : decryptedStream,

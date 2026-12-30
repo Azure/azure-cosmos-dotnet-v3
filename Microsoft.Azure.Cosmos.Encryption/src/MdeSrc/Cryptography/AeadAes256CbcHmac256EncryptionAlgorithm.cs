@@ -8,6 +8,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 
 using static Microsoft.Data.Encryption.Resources.Strings;
@@ -47,6 +48,17 @@ namespace Microsoft.Data.Encryption.Cryptography
         /// Byte array with algorithm version used for authentication tag computation.
         /// </summary>
         private static readonly byte[] version = { 1 };
+
+        /// <summary>
+        /// Algorithm version whose authentication tag also covers the value's type marker.
+        /// </summary>
+        /// <remarks>
+        /// Ciphertext layout (both versions): version (1 byte) || tag (32) || IV (16) || AES-256-CBC ciphertext (multiple of 16).
+        /// Version 1 tag: HMAC-SHA256(macKey, 0x01 || IV || C || 0x01).
+        /// Version 2 tag: HMAC-SHA256(macKey, 0x02 || typeMarker || IV || C || 0x01); the type marker is stored outside the ciphertext.
+        /// The layout matches the other Cosmos DB SDKs; see test Algorithm_TypeMarker_TagMatchesCrossSdkLayout.
+        /// </remarks>
+        private const byte AuthenticatedTypeVersion = 2;
 
 
         private static readonly LocalCache<Tuple<DataEncryptionKey, EncryptionType>, AeadAes256CbcHmac256EncryptionAlgorithm> algorithmCache
@@ -88,6 +100,22 @@ namespace Microsoft.Data.Encryption.Cryptography
         /// <returns>The ciphertext information.</returns>
         public override byte[] Encrypt(byte[] plaintext)
         {
+            return this.Encrypt(plaintext, typeMarker: null);
+        }
+
+        /// <summary>
+        /// Encrypts <paramref name="plaintext"/> with an authentication tag that also covers <paramref name="typeMarker"/>.
+        /// </summary>
+        /// <param name="plaintext">The information or data to encrypt.</param>
+        /// <param name="typeMarker">The type marker stored alongside the ciphertext.</param>
+        /// <returns>The ciphertext information.</returns>
+        public byte[] Encrypt(byte[] plaintext, byte typeMarker)
+        {
+            return this.Encrypt(plaintext, (byte?)typeMarker);
+        }
+
+        private byte[] Encrypt(byte[] plaintext, byte? typeMarker)
+        {
             if (plaintext.IsNull())
             {
                 return null;
@@ -111,9 +139,9 @@ namespace Microsoft.Data.Encryption.Cryptography
                 cryptoStream.Write(plaintext, 0, plaintext.Length);
                 cryptoStream.FlushFinalBlock();
                 byte[] ciphertext = memoryStream.ToArray();
-                byte[] hmac = GenerateAuthenticationTag(aes.IV, ciphertext);
+                byte[] hmac = GenerateAuthenticationTag(aes.IV, ciphertext, typeMarker);
 
-                return version.Concat(hmac).Concat(aes.IV).Concat(ciphertext).ToArray();
+                return GetVersion(typeMarker).Concat(hmac).Concat(aes.IV).Concat(ciphertext).ToArray();
             }
             catch (Exception ex)
             {
@@ -129,13 +157,29 @@ namespace Microsoft.Data.Encryption.Cryptography
         /// <returns>An intelligible message.</returns>
         public override byte[] Decrypt(byte[] ciphertext)
         {
+            return this.Decrypt(ciphertext, typeMarker: null);
+        }
+
+        /// <summary>
+        /// Decrypts <paramref name="ciphertext"/> produced by <see cref="Encrypt(byte[], byte)"/>, verifying that it was encrypted with <paramref name="typeMarker"/>.
+        /// </summary>
+        /// <param name="ciphertext">The coded information or data.</param>
+        /// <param name="typeMarker">The type marker stored alongside the ciphertext.</param>
+        /// <returns>An intelligible message.</returns>
+        public byte[] Decrypt(byte[] ciphertext, byte typeMarker)
+        {
+            return this.Decrypt(ciphertext, (byte?)typeMarker);
+        }
+
+        private byte[] Decrypt(byte[] ciphertext, byte? typeMarker)
+        {
             if (ciphertext.IsNull())
             {
                 return null;
             }
 
             ValidateCiphertextLength(ciphertext, dataEncryptionKey.EncryptionKeyBytes);
-            ValidateAlgorithmVersion(ciphertext, dataEncryptionKey.EncryptionKeyBytes);
+            ValidateAlgorithmVersion(ciphertext, dataEncryptionKey.EncryptionKeyBytes, GetVersion(typeMarker)[0]);
 
             const int authenticationTagIndex = 1;
             const int authenticationTagLength = KeySizeInBytes;
@@ -148,7 +192,7 @@ namespace Microsoft.Data.Encryption.Cryptography
             byte[] initializationVector = ciphertext.Skip(initializationVectorIndex).Take(initializationVectorLength).ToArray();
             byte[] encryptedData = ciphertext.Skip(encryptedDataIndex).Take(encryptedDataLength).ToArray();
 
-            ValidateAuthenticationTag(authenticationTag, initializationVector, encryptedData, ciphertext, dataEncryptionKey.EncryptionKeyBytes);
+            ValidateAuthenticationTag(authenticationTag, initializationVector, encryptedData, ciphertext, dataEncryptionKey.EncryptionKeyBytes, typeMarker);
 
             SymmetricAlgorithm symmetricAlgorithm = Aes.Create();
             symmetricAlgorithm.Key = dataEncryptionKey.EncryptionKeyBytes;
@@ -165,11 +209,17 @@ namespace Microsoft.Data.Encryption.Cryptography
             return memoryStream.ToArray();
         }
 
-        private byte[] GenerateAuthenticationTag(byte[] iv, byte[] ciphertext)
+        private static byte[] GetVersion(byte? typeMarker)
+        {
+            return typeMarker.HasValue ? new byte[] { AuthenticatedTypeVersion } : version;
+        }
+
+        private byte[] GenerateAuthenticationTag(byte[] iv, byte[] ciphertext, byte? typeMarker)
         {
             HMACSHA256 hmacSha256 = new HMACSHA256(dataEncryptionKey.MacKeyBytes);
             byte[] versionSize = { sizeof(byte) };
-            byte[] buffer = version.Concat(iv).Concat(ciphertext).Concat(versionSize).ToArray();
+            byte[] header = typeMarker.HasValue ? new byte[] { AuthenticatedTypeVersion, typeMarker.Value } : version;
+            byte[] buffer = header.Concat(iv).Concat(ciphertext).Concat(versionSize).ToArray();
             byte[] hmac = hmacSha256.ComputeHash(buffer);
             return hmac;
         }
@@ -178,28 +228,47 @@ namespace Microsoft.Data.Encryption.Cryptography
         {
             const int minimumCipherTextLength = sizeof(byte) + BlockSizeInBytes + BlockSizeInBytes + KeySizeInBytes;
 
-            if (ciphertext.Length < minimumCipherTextLength)
+            if (ciphertext.Length < minimumCipherTextLength
+                || (ciphertext.Length - sizeof(byte) - KeySizeInBytes - BlockSizeInBytes) % BlockSizeInBytes != 0)
             {
                 ThrowDecryptionFailedException(encryptionKey, ciphertext, InvalidCipherTextSize.Format(ciphertext.Length, minimumCipherTextLength));
             }
         }
 
-        private void ValidateAlgorithmVersion(byte[] ciphertext, byte[] encryptionKey)
+        private void ValidateAlgorithmVersion(byte[] ciphertext, byte[] encryptionKey, byte expectedVersion)
         {
-            if (ciphertext[0] != version[0])
+            if (ciphertext[0] != expectedVersion)
             {
-                ThrowDecryptionFailedException(encryptionKey, ciphertext, InvalidAlgorithmVersion.Format(ciphertext[0].ToString("X2"), version[0].ToString("X2")));
+                ThrowDecryptionFailedException(encryptionKey, ciphertext, InvalidAlgorithmVersion.Format(ciphertext[0].ToString("X2"), expectedVersion.ToString("X2")));
             }
         }
 
-        private void ValidateAuthenticationTag(byte[] authenticationTag, byte[] initializationVector, byte[] encryptedData, byte[] ciphertext, byte[] encryptionKey)
+        private void ValidateAuthenticationTag(byte[] authenticationTag, byte[] initializationVector, byte[] encryptedData, byte[] ciphertext, byte[] encryptionKey, byte? typeMarker)
         {
-            byte[] computedAuthenticationTag = GenerateAuthenticationTag(initializationVector, encryptedData);
+            byte[] computedAuthenticationTag = GenerateAuthenticationTag(initializationVector, encryptedData, typeMarker);
 
-            if (!authenticationTag.SequenceEqual(computedAuthenticationTag))
+            if (!FixedTimeEquals(authenticationTag, computedAuthenticationTag))
             {
                 ThrowDecryptionFailedException(encryptionKey, ciphertext, InvalidAuthenticationTag);
             }
+        }
+
+        // netstandard2.0 has no CryptographicOperations.FixedTimeEquals; prevent the JIT from short-circuiting the loop.
+        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+        private static bool FixedTimeEquals(byte[] left, byte[] right)
+        {
+            if (left.Length != right.Length)
+            {
+                return false;
+            }
+
+            int difference = 0;
+            for (int i = 0; i < left.Length; i++)
+            {
+                difference |= left[i] ^ right[i];
+            }
+
+            return difference == 0;
         }
 
         private void ValidateEncryptionKeySize(int size)

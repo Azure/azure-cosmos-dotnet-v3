@@ -46,18 +46,20 @@ internal sealed class SystemTextJsonStreamAdapter : IMdeJsonProcessorAdapter
         return this.streamProcessor.EncryptStreamAsync(input, output, encryptor, options, cancellationToken);
     }
 
-    public async Task<(Stream, DecryptionContext)> DecryptAsync(Stream input, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken)
+    public async Task<(Stream, DecryptionContext)> DecryptAsync(Stream input, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken, EncryptionIntegrityPolicy integrityPolicy = null)
     {
-        EncryptionProperties properties = await ReadMdeEncryptionPropertiesStreamingAsync(input, cancellationToken);
+        integrityPolicy = EncryptionIntegrityPolicy.OrDefault(integrityPolicy);
+        EncryptionProperties properties = await ReadMdeEncryptionPropertiesStreamingAsync(input, integrityPolicy, cancellationToken);
         if (properties == null)
         {
+            await ValidateUnencryptedDocumentAsync(input, integrityPolicy, cancellationToken);
             return (input, null);
         }
 
         RentArrayBufferWriter bufferWriter = new (PooledStreamConfiguration.Current.StreamInitialCapacity);
         try
         {
-            DecryptionContext context = await this.streamProcessor.DecryptStreamAsync(input, bufferWriter, encryptor, properties, diagnosticsContext, cancellationToken);
+            DecryptionContext context = await this.streamProcessor.DecryptStreamAsync(input, bufferWriter, encryptor, properties, diagnosticsContext, cancellationToken, integrityPolicy);
 
             // This adapter owns input-stream disposal on the success path (matching the Newtonsoft
             // adapter and the documented processor contract). EncryptionProcessor.DecryptAsync also
@@ -73,11 +75,13 @@ internal sealed class SystemTextJsonStreamAdapter : IMdeJsonProcessorAdapter
         }
     }
 
-    public async Task<DecryptionContext> DecryptAsync(Stream input, Stream output, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken)
+    public async Task<DecryptionContext> DecryptAsync(Stream input, Stream output, Encryptor encryptor, CosmosDiagnosticsContext diagnosticsContext, CancellationToken cancellationToken, EncryptionIntegrityPolicy integrityPolicy = null)
     {
-        EncryptionProperties properties = await ReadMdeEncryptionPropertiesStreamingAsync(input, cancellationToken);
+        integrityPolicy = EncryptionIntegrityPolicy.OrDefault(integrityPolicy);
+        EncryptionProperties properties = await ReadMdeEncryptionPropertiesStreamingAsync(input, integrityPolicy, cancellationToken);
         if (properties == null)
         {
+            await ValidateUnencryptedDocumentAsync(input, integrityPolicy, cancellationToken);
             if (input.CanSeek)
             {
                 input.Position = 0;
@@ -86,7 +90,7 @@ internal sealed class SystemTextJsonStreamAdapter : IMdeJsonProcessorAdapter
             return null;
         }
 
-        DecryptionContext context = await this.streamProcessor.DecryptStreamAsync(input, output, encryptor, properties, diagnosticsContext, cancellationToken);
+        DecryptionContext context = await this.streamProcessor.DecryptStreamAsync(input, output, encryptor, properties, diagnosticsContext, cancellationToken, integrityPolicy);
         await input.DisposeAsync();
         return context;
     }
@@ -96,7 +100,7 @@ internal sealed class SystemTextJsonStreamAdapter : IMdeJsonProcessorAdapter
     /// Returns null when no <c>_ei</c> property is present. Throws
     /// <see cref="NotSupportedException"/> if the document uses a non-MDE algorithm.
     /// </summary>
-    private static async Task<EncryptionProperties> ReadMdeEncryptionPropertiesStreamingAsync(Stream input, CancellationToken cancellationToken)
+    private static async Task<EncryptionProperties> ReadMdeEncryptionPropertiesStreamingAsync(Stream input, EncryptionIntegrityPolicy integrityPolicy, CancellationToken cancellationToken)
     {
         EncryptionProperties encryptionProperties = await EncryptionPropertiesStreamReader.ReadAsync(input, PooledJsonSerializer.SerializerOptions, cancellationToken).ConfigureAwait(false);
 
@@ -108,11 +112,27 @@ internal sealed class SystemTextJsonStreamAdapter : IMdeJsonProcessorAdapter
 #pragma warning disable CS0618
         if (encryptionProperties.EncryptionAlgorithm != CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized)
         {
+            integrityPolicy.ValidateAlgorithm(encryptionProperties.EncryptionAlgorithm);
             throw new NotSupportedException($"JsonProcessor.Stream is not supported for encryption algorithm '{encryptionProperties.EncryptionAlgorithm}'. Only '{CosmosEncryptionAlgorithm.MdeAeadAes256CbcHmac256Randomized}' is supported with the Stream processor.");
         }
 #pragma warning restore CS0618
 
         return encryptionProperties;
+    }
+
+    private static async Task ValidateUnencryptedDocumentAsync(Stream input, EncryptionIntegrityPolicy integrityPolicy, CancellationToken cancellationToken)
+    {
+        if (!integrityPolicy.HasRequiredEncryptedPaths)
+        {
+            return;
+        }
+
+        long position = input.Position;
+        input.Position = 0;
+        using PooledMemoryStream copy = new ();
+        await input.CopyToAsync(copy, cancellationToken).ConfigureAwait(false);
+        input.Position = position;
+        integrityPolicy.ValidateUnencryptedDocument(copy.GetBuffer().AsSpan(0, (int)copy.Length));
     }
 }
 #endif

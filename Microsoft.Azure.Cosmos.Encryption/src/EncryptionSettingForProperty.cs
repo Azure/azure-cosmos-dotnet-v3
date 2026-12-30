@@ -26,8 +26,10 @@ namespace Microsoft.Azure.Cosmos.Encryption
             string clientEncryptionKeyId,
             Data.Encryption.Cryptography.EncryptionType encryptionType,
             EncryptionContainer encryptionContainer,
-            string databaseRid)
+            string databaseRid,
+            bool authenticateType = false)
         {
+            this.AuthenticateType = authenticateType;
             this.ClientEncryptionKeyId = string.IsNullOrEmpty(clientEncryptionKeyId) ? throw new ArgumentNullException(nameof(clientEncryptionKeyId)) : clientEncryptionKeyId;
             this.EncryptionType = encryptionType;
             this.encryptionContainer = encryptionContainer ?? throw new ArgumentNullException(nameof(encryptionContainer));
@@ -42,8 +44,9 @@ namespace Microsoft.Azure.Cosmos.Encryption
             Data.Encryption.Cryptography.EncryptionType encryptionType,
             EncryptionContainer encryptionContainer,
             string databaseRid,
-            AeadAes256CbcHmac256EncryptionAlgorithm injectedAlgorithm)
-            : this(clientEncryptionKeyId, encryptionType, encryptionContainer, databaseRid)
+            AeadAes256CbcHmac256EncryptionAlgorithm injectedAlgorithm,
+            bool authenticateType = false)
+            : this(clientEncryptionKeyId, encryptionType, encryptionContainer, databaseRid, authenticateType)
         {
             this.injectedAlgorithm = injectedAlgorithm ?? throw new ArgumentNullException(nameof(injectedAlgorithm));
         }
@@ -51,6 +54,11 @@ namespace Microsoft.Azure.Cosmos.Encryption
         public string ClientEncryptionKeyId { get; }
 
         public Data.Encryption.Cryptography.EncryptionType EncryptionType { get; }
+
+        /// <summary>
+        /// Gets a value indicating whether the type marker of encrypted values is covered by the authentication tag (policy format version 3+).
+        /// </summary>
+        public bool AuthenticateType { get; }
 
         public async Task<AeadAes256CbcHmac256EncryptionAlgorithm> BuildEncryptionAlgorithmForSettingAsync(CancellationToken cancellationToken)
         {

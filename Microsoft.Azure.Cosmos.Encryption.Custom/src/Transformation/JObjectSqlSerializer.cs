@@ -93,18 +93,16 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                     jObject[key] = SqlVarCharSerializer.Deserialize(serializedBytes);
                     break;
                 case TypeMarker.Array:
-                    jObject[key] = Deserialize<JArray>(serializedBytes);
+                    jObject[key] = Deserialize(serializedBytes, JTokenType.Array);
                     break;
                 case TypeMarker.Object:
-                    jObject[key] = Deserialize<JObject>(serializedBytes);
+                    jObject[key] = Deserialize(serializedBytes, JTokenType.Object);
                     break;
                 default:
-                    Debug.Fail(string.Format("Unexpected type marker {0}", typeMarker));
-                    break;
+                    throw EncryptedValueGuard.InvalidValue("/" + key, "unsupported type marker");
             }
 
-            T Deserialize<T>(ReadOnlySpan<byte> serializedBytes)
-                where T : JToken
+            JToken Deserialize(ReadOnlySpan<byte> serializedBytes, JTokenType expectedType)
             {
                 char[] buffer = arrayPoolManager.Rent(SqlVarCharSerializer.GetDeserializedMaxLength(serializedBytes.Length));
                 int length = SqlVarCharSerializer.Deserialize(serializedBytes, buffer.AsSpan());
@@ -114,7 +112,26 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
                 using MemoryTextReader memoryTextReader = new (new Memory<char>(buffer, 0, length));
                 using JsonTextReader reader = new (memoryTextReader);
 
-                return serializer.Deserialize<T>(reader);
+                JToken token;
+                try
+                {
+                    token = serializer.Deserialize<JToken>(reader);
+                    if (token == null || token.Type != expectedType)
+                    {
+                        throw EncryptedValueGuard.InvalidValue("/" + key, "decrypted value does not match its type marker");
+                    }
+
+                    if (reader.Read())
+                    {
+                        throw EncryptedValueGuard.InvalidValue("/" + key, "decrypted value has unexpected trailing content");
+                    }
+                }
+                catch (JsonException ex)
+                {
+                    throw EncryptedValueGuard.InvalidValue("/" + key, "decrypted value is not valid JSON", ex);
+                }
+
+                return token;
             }
         }
 #pragma warning restore SA1101 // Prefix local calls with this

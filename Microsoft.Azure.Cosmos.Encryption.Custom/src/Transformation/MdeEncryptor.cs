@@ -108,6 +108,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom.Transformation
 
         internal virtual (byte[] plainText, int plainTextLength) Decrypt(DataEncryptionKey encryptionKey, byte[] cipherText, int cipherTextLength, ArrayPoolManager arrayPoolManager)
         {
+            if (cipherTextLength < 2)
+            {
+                throw new InvalidOperationException($"Invalid cipher text length: {cipherTextLength}.");
+            }
+
             if (encryptionKey is not IDataEncryptionKeyBuffer bufferEncryptionKey)
             {
                 return DecryptWithPublicArray(encryptionKey, cipherText, cipherTextLength);

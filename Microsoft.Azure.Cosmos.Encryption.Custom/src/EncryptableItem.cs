@@ -25,6 +25,11 @@ namespace Microsoft.Azure.Cosmos.Encryption.Custom
         protected internal abstract Stream ToStream(CosmosSerializer serializer);
 
         /// <summary>
+        /// Gets or sets the integrity policy applied when the item is decrypted.
+        /// </summary>
+        internal EncryptionIntegrityPolicy IntegrityPolicy { get; set; }
+
+        /// <summary>
         /// Populates the DecryptableItem that can be used getting the decryption result.
         /// </summary>
         /// <param name="decryptableContent">The encrypted content which is yet to be decrypted.</param>

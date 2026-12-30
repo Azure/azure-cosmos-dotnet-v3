@@ -65,10 +65,10 @@ namespace Microsoft.Azure.Cosmos
         /// Note: If you need to include partition key or id field paths as part of <see cref="ClientEncryptionPolicy"/>, please set <see cref="PolicyFormatVersion"/> to 2.
         /// </summary>
         /// <param name="includedPaths">List of paths to include in the policy definition.</param>
-        /// <param name="policyFormatVersion"> Version of the client encryption policy definition. Current supported versions are 1 and 2.</param>
+        /// <param name="policyFormatVersion"> Version of the client encryption policy definition. Current supported versions are 1, 2 and 3. Version 3 also authenticates the type of encrypted values and requires a client encryption SDK that supports it.</param>
         public ClientEncryptionPolicy(IEnumerable<ClientEncryptionIncludedPath> includedPaths, int policyFormatVersion)
         {
-            this.PolicyFormatVersion = (policyFormatVersion > 2 || policyFormatVersion < 1) ? throw new ArgumentException($"Supported versions of client encryption policy are 1 and 2. ") : policyFormatVersion;
+            this.PolicyFormatVersion = (policyFormatVersion > 3 || policyFormatVersion < 1) ? throw new ArgumentException($"Supported versions of client encryption policy are 1, 2 and 3. ") : policyFormatVersion;
             ClientEncryptionPolicy.ValidateIncludedPaths(includedPaths, policyFormatVersion);
             this.IncludedPaths = includedPaths;
         }

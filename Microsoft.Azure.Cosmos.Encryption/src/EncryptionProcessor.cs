@@ -373,7 +373,9 @@ namespace Microsoft.Azure.Cosmos.Encryption
             (TypeMarker typeMarker, byte[] plainText) = Serialize(propertyValueToEncrypt);
 
             AeadAes256CbcHmac256EncryptionAlgorithm aeadAes256CbcHmac256EncryptionAlgorithm = await encryptionSettingForProperty.BuildEncryptionAlgorithmForSettingAsync(cancellationToken: cancellationToken);
-            byte[] cipherText = aeadAes256CbcHmac256EncryptionAlgorithm.Encrypt(plainText);
+            byte[] cipherText = encryptionSettingForProperty.AuthenticateType
+                ? aeadAes256CbcHmac256EncryptionAlgorithm.Encrypt(plainText, (byte)typeMarker)
+                : aeadAes256CbcHmac256EncryptionAlgorithm.Encrypt(plainText);
 
             if (cipherText == null)
             {
@@ -420,11 +422,24 @@ namespace Microsoft.Azure.Cosmos.Encryption
                 return null;
             }
 
+            if (cipherTextWithTypeMarker.Length < 2)
+            {
+                throw new InvalidOperationException($"{nameof(DecryptAndDeserializeValueAsync)} received an encrypted value with invalid length {cipherTextWithTypeMarker.Length}.");
+            }
+
+            TypeMarker typeMarker = (TypeMarker)cipherTextWithTypeMarker[0];
+            if (typeMarker == TypeMarker.Null || !Enum.IsDefined(typeof(TypeMarker), typeMarker))
+            {
+                throw new InvalidOperationException($"{nameof(DecryptAndDeserializeValueAsync)} received an encrypted value with an unsupported type marker.");
+            }
+
             byte[] cipherText = new byte[cipherTextWithTypeMarker.Length - 1];
             Buffer.BlockCopy(cipherTextWithTypeMarker, 1, cipherText, 0, cipherTextWithTypeMarker.Length - 1);
 
             AeadAes256CbcHmac256EncryptionAlgorithm aeadAes256CbcHmac256EncryptionAlgorithm = await encryptionSettingForProperty.BuildEncryptionAlgorithmForSettingAsync(cancellationToken: cancellationToken);
-            byte[] plainText = aeadAes256CbcHmac256EncryptionAlgorithm.Decrypt(cipherText);
+            byte[] plainText = encryptionSettingForProperty.AuthenticateType
+                ? aeadAes256CbcHmac256EncryptionAlgorithm.Decrypt(cipherText, (byte)typeMarker)
+                : aeadAes256CbcHmac256EncryptionAlgorithm.Decrypt(cipherText);
 
             if (plainText == null)
             {
@@ -433,7 +448,7 @@ namespace Microsoft.Azure.Cosmos.Encryption
 
             return DeserializeAndAddProperty(
                 plainText,
-                (TypeMarker)cipherTextWithTypeMarker[0]);
+                typeMarker);
         }
 
         private static async Task<int> DecryptObjectAsync(
