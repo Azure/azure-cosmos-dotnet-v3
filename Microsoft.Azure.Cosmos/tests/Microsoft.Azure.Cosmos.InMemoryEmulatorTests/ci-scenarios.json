@@ -13,11 +13,40 @@
         "DuplicateAndStaleEtagReturnServiceErrors": 1,
         "PartitionScopedReadFeedPaginates": 1,
         "PatchPersistsUpdatedValue": 1,
+        "PatchWithStaleIfMatchReturns412": 1,
         "InvalidConfigurationReportsStartupFailure": 1,
         "HostsHaveIsolatedStateAndStopOnDisposal": 1
       },
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.PartitionTopologyTests": {
-        "ManualSplitMergePreservesPartitionScopedContinuation": 3
+        "ManualSplitMergePreservesPartitionScopedContinuation": 3,
+        "IncrementalRefresh_AfterMerge_ProducesMergedRange": 1,
+        "IncrementalRefresh_AfterMerge_CachedRangeKeepsBothChildParents": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ThrottlingRetryTests": {
+        "RateLimitedWriteSurfacesWhenRetriesAreDisabled": 2,
+        "RateLimitedWriteRetriesAndSucceedsAfterCapacityIncreases": 1,
+        "RateLimitedExceptionCarriesDiagnosticFields": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.DiagnosticsTests": {
+        "GatewayCreateDiagnosticsJsonContainsGatewayStatistics": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.SplitLockGatewayRetryTests": {
+        "RequestsInFlightDuringSplitSwappingSucceed": 1,
+        "RequestsInFlightDuringMergeSwappingSucceed": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedSplitTests": {
+        "SplitDuringPullDrainFansOutWithParentContinuation": 1,
+        "TokenTakenBeforeSplitResumesAfterSplitWithoutLossOrDuplicates": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedContinuationTests": {
+        "NotModifiedCarriesResumableContinuation": 1,
+        "BeginningDrainOverSplitContainerEndsInNotModifiedCoveringEveryRange": 1,
+        "ResumeFromNotModifiedOverSplitContainerReturnsExactlyNewIds": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ChangeFeedProcessorTests": {
+        "ProcessorHandlesRealSplitWithChildLeases": 1,
+        "ExpiredLeaseIsTakenOverBySecondInstance": 1,
+        "ExpiredLeasesOnBothRangesAreAllTakenOverBySecondInstance": 1
       }
     },
     "shared": {
@@ -76,7 +105,21 @@
     "host": {
       "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ReplicationRoutingTests": {
         "PausedReplicaHonorsEventualReadRouting": 3,
+        "SessionReadRetryRecordsBothContactedRegions": 1,
         "ExplicitSessionTokenRecoversFromReplicaLagAndResume": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ConsistencyOverrideTests": {
+        "ConsistencyOverrideIsValidatedAgainstAccount": 7
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.RegionalWriteRoutingTests": {
+        "SingleMasterWriteIgnoresExcludeRegions": 1,
+        "SingleMasterWritesAreNotHedged": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.ReadConsistencyStrategyWireTests": {
+        "RequestReadConsistencyStrategyOverridesClientOnGatewayWire": 1
+      },
+      "Microsoft.Azure.Cosmos.InMemoryEmulatorTests.SessionIsolationTests": {
+        "TokenFromContainerANotSentToContainerB": 1
       }
     },
     "shared": {

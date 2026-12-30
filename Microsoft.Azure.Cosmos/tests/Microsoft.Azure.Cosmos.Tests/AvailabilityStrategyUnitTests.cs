@@ -82,6 +82,163 @@
             Assert.IsFalse(strategy.ShouldHedge(transaction, client));
         }
 
+        private static CosmosClient CreateMockClientWithWriteRegions(bool multiWriteAccount)
+        {
+            Collection<AccountRegion> regions = new Collection<AccountRegion>();
+            for (int i = 0; i < 2; i++)
+            {
+                regions.Add(new AccountRegion()
+                {
+                    Name = $"Region{i}",
+                    Endpoint = new Uri($"https://location{i}.documents.azure.com").ToString()
+                });
+            }
+
+            AccountProperties databaseAccount = new AccountProperties()
+            {
+                EnableMultipleWriteLocations = multiWriteAccount,
+                ReadLocationsInternal = regions,
+                WriteLocationsInternal = regions
+            };
+
+            // CosmosClientOptions defaults UseMultipleWriteLocations to true; the bare ConnectionPolicy does not.
+            ConnectionPolicy policy = new ConnectionPolicy
+            {
+                UseMultipleWriteLocations = true,
+                CosmosClientTelemetryOptions = new CosmosClientTelemetryOptions { DisableSendingMetricsToService = true }
+            };
+            CosmosClient mockCosmosClient = new Microsoft.Azure.Cosmos.Fluent.CosmosClientBuilder("http://localhost", MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey)
+                .Build(new MockDocumentClient(policy));
+            mockCosmosClient.DocumentClient.GlobalEndpointManager
+                .InitializeAccountPropertiesAndStartBackgroundRefresh(databaseAccount);
+            Assert.AreEqual(
+                multiWriteAccount,
+                mockCosmosClient.DocumentClient.GlobalEndpointManager.CanSupportMultipleWriteLocations(ResourceType.Document, OperationType.Create),
+                "Precondition: account multi-write capability must match the scenario.");
+            return mockCosmosClient;
+        }
+
+        [DataTestMethod]
+        [DataRow((int)OperationType.Create, false, true, false, DisplayName = "SM Create, flag on")]
+        [DataRow((int)OperationType.Upsert, false, true, false, DisplayName = "SM Upsert, flag on")]
+        [DataRow((int)OperationType.Replace, false, true, false, DisplayName = "SM Replace, flag on")]
+        [DataRow((int)OperationType.Delete, false, true, false, DisplayName = "SM Delete, flag on")]
+        [DataRow((int)OperationType.Patch, false, true, false, DisplayName = "SM Patch, flag on")]
+        [DataRow((int)OperationType.Create, true, false, false, DisplayName = "MM Create, flag off")]
+        [DataRow((int)OperationType.Upsert, true, false, false, DisplayName = "MM Upsert, flag off")]
+        [DataRow((int)OperationType.Replace, true, false, false, DisplayName = "MM Replace, flag off")]
+        [DataRow((int)OperationType.Delete, true, false, false, DisplayName = "MM Delete, flag off")]
+        [DataRow((int)OperationType.Patch, true, false, false, DisplayName = "MM Patch, flag off")]
+        [DataRow((int)OperationType.Create, true, true, true, DisplayName = "MM Create, flag on (control)")]
+        [DataRow((int)OperationType.Upsert, true, true, true, DisplayName = "MM Upsert, flag on (control)")]
+        [DataRow((int)OperationType.Replace, true, true, true, DisplayName = "MM Replace, flag on (control)")]
+        [DataRow((int)OperationType.Delete, true, true, true, DisplayName = "MM Delete, flag on (control)")]
+        [DataRow((int)OperationType.Patch, true, true, true, DisplayName = "MM Patch, flag on (control)")]
+        public void ShouldHedge_DocumentWrites_RequireMultiWriteAccountAndFlag(
+            int operationTypeValue,
+            bool multiWriteAccount,
+            bool enableMultiWriteRegionHedge,
+            bool expectedHedge)
+        {
+            using CosmosClient client = CreateMockClientWithWriteRegions(multiWriteAccount);
+            CrossRegionHedgingAvailabilityStrategy strategy = new(
+                threshold: TimeSpan.FromMilliseconds(100),
+                thresholdStep: TimeSpan.FromMilliseconds(50),
+                enableMultiWriteRegionHedge: enableMultiWriteRegionHedge);
+            using RequestMessage write = new RequestMessage(
+                HttpMethod.Post,
+                new Uri("/dbs/testdb/colls/testcontainer/docs", UriKind.Relative))
+            {
+                ResourceType = ResourceType.Document,
+                OperationType = (OperationType)operationTypeValue
+            };
+
+            Assert.AreEqual(expectedHedge, strategy.ShouldHedge(write, client));
+        }
+
+        [DataTestMethod]
+        [DataRow((int)ResourceType.StoredProcedure, (int)OperationType.Execute, DisplayName = "Sproc execute (multi-write capable)")]
+        [DataRow((int)ResourceType.Collection, (int)OperationType.Read, DisplayName = "Collection read")]
+        [DataRow((int)ResourceType.Database, (int)OperationType.Read, DisplayName = "Database read")]
+        [DataRow((int)ResourceType.PartitionKeyRange, (int)OperationType.ReadFeed, DisplayName = "PKRange read feed")]
+        [DataRow((int)ResourceType.Collection, (int)OperationType.Create, DisplayName = "Collection create")]
+        public void ShouldHedge_NonDocumentResourceTypes_NeverHedge(int resourceTypeValue, int operationTypeValue)
+        {
+            using CosmosClient client = CreateMockClientWithWriteRegions(multiWriteAccount: true);
+            CrossRegionHedgingAvailabilityStrategy strategy = new(
+                threshold: TimeSpan.FromMilliseconds(100),
+                thresholdStep: TimeSpan.FromMilliseconds(50),
+                enableMultiWriteRegionHedge: true);
+            using RequestMessage documentRead = CreateReadRequest();
+            using RequestMessage nonDocument = new RequestMessage(
+                HttpMethod.Get,
+                new Uri("/dbs/testdb/colls/testcontainer", UriKind.Relative))
+            {
+                ResourceType = (ResourceType)resourceTypeValue,
+                OperationType = (OperationType)operationTypeValue
+            };
+
+            Assert.IsTrue(strategy.ShouldHedge(documentRead, client), "Control: document reads hedge on this client.");
+            if (nonDocument.ResourceType == ResourceType.StoredProcedure)
+            {
+                Assert.IsTrue(
+                    client.DocumentClient.GlobalEndpointManager.CanSupportMultipleWriteLocations(nonDocument.ResourceType, nonDocument.OperationType),
+                    "Precondition: sproc execute is multi-write capable, so only the resource-type gate can exclude it.");
+            }
+
+            Assert.IsFalse(strategy.ShouldHedge(nonDocument, client));
+        }
+
+        [DataTestMethod]
+        [DataRow(false, true, (int)ResourceType.Document, 1, DisplayName = "SM write, flag on: single send")]
+        [DataRow(true, false, (int)ResourceType.Document, 1, DisplayName = "MM write, flag off: single send")]
+        [DataRow(true, true, (int)ResourceType.StoredProcedure, 1, DisplayName = "MM sproc execute, flag on: single send")]
+        [DataRow(true, true, (int)ResourceType.Document, 2, DisplayName = "MM write, flag on: hedged (control)")]
+        public async Task ExecuteAvailabilityStrategy_NonHedgedWrites_InvokeSenderExactlyOnce(
+            bool multiWriteAccount,
+            bool enableMultiWriteRegionHedge,
+            int resourceTypeValue,
+            int expectedSends)
+        {
+            using CosmosClient client = CreateMockClientWithWriteRegions(multiWriteAccount);
+            CrossRegionHedgingAvailabilityStrategy strategy = new(
+                threshold: TimeSpan.FromMilliseconds(20),
+                thresholdStep: TimeSpan.FromMilliseconds(20),
+                enableMultiWriteRegionHedge: enableMultiWriteRegionHedge);
+            ResourceType resourceType = (ResourceType)resourceTypeValue;
+            using RequestMessage request = new RequestMessage(
+                HttpMethod.Post,
+                new Uri("/dbs/testdb/colls/testcontainer/docs", UriKind.Relative))
+            {
+                ResourceType = resourceType,
+                OperationType = resourceType == ResourceType.Document ? OperationType.Create : OperationType.Execute
+            };
+
+            int sends = 0;
+            async Task<ResponseMessage> Sender(RequestMessage req, CancellationToken ct)
+            {
+                int call = Interlocked.Increment(ref sends);
+                if (call == 1)
+                {
+                    // Outlasts the hedge threshold so a hedge would fire if one were allowed.
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                }
+
+                return new ResponseMessage(HttpStatusCode.Created);
+            }
+
+            using ResponseMessage response = await strategy.ExecuteAvailabilityStrategyAsync(Sender, client, request, CancellationToken.None);
+
+            Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+            Assert.AreEqual(expectedSends, Volatile.Read(ref sends));
+        }
+
         [DataTestMethod]
         [DataRow(429, 3200, false)]
         [DataRow(404, 1002, false)]

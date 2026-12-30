@@ -13,12 +13,40 @@ namespace Microsoft.Azure.Cosmos.Tests
     using global::Azure;
     using global::Azure.Core;
     using Microsoft.Azure.Cosmos;
+    using Microsoft.Azure.Cosmos.Query.Core.Monads;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
+    using Newtonsoft.Json.Linq;
 
     [TestClass]
     public class PatchOperationTests
     {
         private const string path = "/random";
+
+        [DataTestMethod]
+        [DataRow(null, false)]
+        [DataRow("", false)]
+        [DataRow(" \t", false)]
+        [DataRow("from c where c.a = 0", false)]
+        [DataRow(null, true)]
+        [DataRow(" \t", true)]
+        [DataRow("from c where c.a = 0", true)]
+        public void PatchSpecSerializesConditionAndOperations(string predicate, bool batch)
+        {
+            Either<PatchItemRequestOptions, TransactionalBatchPatchItemRequestOptions> options = batch
+                ? (Either<PatchItemRequestOptions, TransactionalBatchPatchItemRequestOptions>)new TransactionalBatchPatchItemRequestOptions { FilterPredicate = predicate }
+                : new PatchItemRequestOptions { FilterPredicate = predicate };
+            PatchSpec spec = new PatchSpec(new[] { PatchOperation.Set("/a", 1), PatchOperation.Move("/b", "/c") }, options);
+            using Stream stream = MockCosmosUtil.Serializer.ToStream(spec);
+            using StreamReader reader = new StreamReader(stream);
+            JObject actual = JObject.Parse(reader.ReadToEnd());
+            JObject expected = JObject.Parse("{\"operations\":[{\"op\":\"set\",\"path\":\"/a\",\"value\":1},{\"op\":\"move\",\"from\":\"/b\",\"path\":\"/c\"}]}");
+            if (!string.IsNullOrWhiteSpace(predicate))
+            {
+                expected["condition"] = predicate;
+            }
+
+            Assert.IsTrue(JToken.DeepEquals(expected, actual), actual.ToString());
+        }
 
         [TestMethod]
         public void ThrowsOnNullArguement()

@@ -128,6 +128,77 @@ namespace Microsoft.Azure.Documents
         }
 
         [TestMethod]
+        public void RetryWith449_BackoffDoublesFrom10msAndCapsAt1s()
+        {
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> retryPolicy =
+                new GoneAndRetryWithRequestRetryPolicy<StoreResponse>(disableRetryWithPolicy: false, waitTimeInSecondsOverride: 60);
+            DocumentServiceRequest request = DocumentServiceRequest.Create(OperationType.Create, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+
+            // First retry is not penalised; then 10, 20, 40, ... ms (+1..4 ms salt), capped at 1000 ms.
+            int[] expectedBase = new[] { 0, 10, 20, 40, 80, 160, 320, 640, 1000, 1000, 1000 };
+            for (int i = 0; i < expectedBase.Length; i++)
+            {
+                Assert.IsTrue(retryPolicy.TryHandleResponseSynchronously(request, null, new RetryWithException("449"), out ShouldRetryResult result));
+                Assert.IsTrue(result.ShouldRetry, $"attempt {i}");
+                double backoffMs = result.BackoffTime.TotalMilliseconds;
+                if (expectedBase[i] == 0 || expectedBase[i] == 1000)
+                {
+                    Assert.AreEqual(expectedBase[i], backoffMs, $"attempt {i}");
+                }
+                else
+                {
+                    Assert.IsTrue(backoffMs > expectedBase[i] && backoffMs < expectedBase[i] + 5, $"attempt {i}: backoff {backoffMs} ms, expected {expectedBase[i]}+salt(1..4)");
+                }
+            }
+
+            // Negative control: a 410 Gone on the same policy shape uses the 1 s Gone schedule, not the 10 ms RetryWith schedule.
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> gonePolicy =
+                new GoneAndRetryWithRequestRetryPolicy<StoreResponse>(disableRetryWithPolicy: false, waitTimeInSecondsOverride: 60);
+            Assert.IsTrue(gonePolicy.TryHandleResponseSynchronously(request, null, new GoneException("410", SubStatusCodes.Unknown), out ShouldRetryResult goneFirst));
+            Assert.AreEqual(TimeSpan.Zero, goneFirst.BackoffTime);
+            Assert.IsTrue(gonePolicy.TryHandleResponseSynchronously(request, null, new GoneException("410", SubStatusCodes.Unknown), out ShouldRetryResult goneSecond));
+            Assert.AreEqual(1000, goneSecond.BackoffTime.TotalMilliseconds);
+        }
+
+        [TestMethod]
+        public async Task RetryWith449_BudgetExhausted_SurfacesRetryWithException()
+        {
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> retryPolicy =
+                new GoneAndRetryWithRequestRetryPolicy<StoreResponse>(disableRetryWithPolicy: false, waitTimeInSecondsOverride: 1);
+            DocumentServiceRequest request = DocumentServiceRequest.Create(OperationType.Create, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+
+            for (int i = 0; i < 2; i++)
+            {
+                Assert.IsTrue(retryPolicy.TryHandleResponseSynchronously(request, null, new RetryWithException("449"), out ShouldRetryResult early));
+                Assert.IsTrue(early.ShouldRetry, "Within budget, 449 is retried");
+            }
+
+            await Task.Delay(RetryWaitTimeMilliseconds);
+
+            RetryWithException last = new RetryWithException("last 449");
+            Assert.IsTrue(retryPolicy.TryHandleResponseSynchronously(request, null, last, out ShouldRetryResult exhausted));
+            Assert.IsFalse(exhausted.ShouldRetry, "449 must stop being retried once the wait budget is exhausted");
+            Assert.AreSame(last, exhausted.ExceptionToThrow);
+            Assert.AreEqual((System.Net.HttpStatusCode)StatusCodes.RetryWith, ((DocumentClientException)exhausted.ExceptionToThrow).StatusCode);
+        }
+
+        [TestMethod]
+        public void RetryWith449_DisabledPolicy_DoesNotRetry()
+        {
+            GoneAndRetryWithRequestRetryPolicy<StoreResponse> retryPolicy =
+                new GoneAndRetryWithRequestRetryPolicy<StoreResponse>(disableRetryWithPolicy: true, waitTimeInSecondsOverride: 60);
+            DocumentServiceRequest request = DocumentServiceRequest.Create(OperationType.Create, ResourceType.Document, AuthorizationTokenType.PrimaryMasterKey);
+            RetryWithException retryWith = new RetryWithException("449");
+
+            Assert.IsTrue(retryPolicy.TryHandleResponseSynchronously(request, null, retryWith, out ShouldRetryResult result));
+            Assert.IsFalse(result.ShouldRetry);
+            Assert.AreEqual(TimeSpan.Zero, result.BackoffTime);
+
+            // No replacement exception: the caller propagates the original 449 to the user.
+            Assert.IsNull(result.ExceptionToThrow);
+        }
+
+        [TestMethod]
         [Owner("askagarw")]
         public async Task ServiceUnavailableExceptionHasSubStatus()
         {

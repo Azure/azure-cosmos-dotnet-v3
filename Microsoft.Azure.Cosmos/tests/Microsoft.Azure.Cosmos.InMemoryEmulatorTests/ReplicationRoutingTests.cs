@@ -5,6 +5,7 @@
 namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
 {
     using System;
+    using System.Collections.Generic;
     using System.Diagnostics;
     using System.Linq;
     using System.Net;
@@ -69,6 +70,51 @@ namespace Microsoft.Azure.Cosmos.InMemoryEmulatorTests
             await this.fixture.ResumeWestAsync();
             this.TestContext.WriteLine($"West replication paused; strategy={strategy}; " +
                 $"actual item endpoint={read.Endpoint}; status={(int)read.Status}; Eventual read.");
+        }
+
+        // G-DIAG-002-1
+        [TestMethod]
+        [Timeout(60000)]
+        public async Task SessionReadRetryRecordsBothContactedRegions()
+        {
+            await this.fixture.PauseWestAsync();
+            (CosmosClient writer, _) = this.fixture.CreateClient();
+            ItemResponse<JObject> created = await writer.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId)
+                .CreateItemAsync(new JObject { ["id"] = "contacted", ["pk"] = "contacted", ["value"] = 7 },
+                    new PartitionKey("contacted"), cancellationToken: this.fixture.CancellationToken);
+            ItemRequestOptions session = new ItemRequestOptions
+            {
+                SessionToken = created.Headers.Session,
+                ConsistencyLevel = ConsistencyLevel.Session,
+            };
+
+            // Like a real account, the reader's default endpoint is the global endpoint, whose host differs
+            // from both regional hosts. See the README for the regional-default mislabel this avoids.
+            (CosmosClient reader, ObservingHttpHandler observer) = this.fixture.CreateClient(
+                endpoint: this.fixture.GlobalEndpoint,
+                options: new CosmosClientOptions { ApplicationPreferredRegions = new[] { "West US", "East US" } },
+                limitToEndpoint: false);
+            ItemResponse<JObject> read = await reader.GetContainer(EmulatorControlFixture.DatabaseId, EmulatorControlFixture.ContainerId)
+                .ReadItemAsync<JObject>("contacted", new PartitionKey("contacted"), session, this.fixture.CancellationToken);
+            await this.fixture.ResumeWestAsync();
+
+            Assert.AreEqual(HttpStatusCode.OK, read.StatusCode);
+            Assert.AreEqual(7, (int)read.Resource["value"]);
+            ObservedRequest[] attempts = observer.ItemReads("contacted").ToArray();
+            Assert.AreEqual(2, attempts.Length);
+            Assert.AreEqual(this.fixture.Regions["West US"].Authority, attempts[0].Endpoint.Authority);
+            Assert.AreEqual(HttpStatusCode.NotFound, attempts[0].Status);
+            Assert.AreEqual(1002, attempts[0].SubStatus);
+            Assert.AreEqual(this.fixture.Regions["East US"].Authority, attempts[1].Endpoint.Authority);
+            Assert.AreEqual(HttpStatusCode.OK, attempts[1].Status);
+
+            IReadOnlyList<(string regionName, Uri uri)> contacted = read.Diagnostics.GetContactedRegions();
+            string[] expected = new[] { "West US", "East US" }
+                .Select(name => $"{name}={this.fixture.Regions[name].Authority}").ToArray();
+            string[] actual = contacted.Select(region => $"{region.regionName}={region.uri?.Authority}").ToArray();
+            CollectionAssert.AreEquivalent(expected, actual,
+                $"expected [{string.Join(", ", expected)}]; actual [{string.Join(", ", actual)}]");
+            this.TestContext.WriteLine($"Contacted regions: {string.Join(", ", contacted)}; wire: West 404/1002 -> East 200.");
         }
 
         [TestMethod]

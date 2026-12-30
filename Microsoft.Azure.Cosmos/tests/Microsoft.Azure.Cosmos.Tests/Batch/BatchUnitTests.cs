@@ -9,10 +9,14 @@ namespace Microsoft.Azure.Cosmos.Tests
     using System.IO;
     using System.Linq;
     using System.Net;
+    using System.Net.Http;
     using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Azure.Documents;
+    using Microsoft.Azure.Cosmos.Handlers;
+    using Microsoft.Azure.Cosmos.Fluent;
+    using Microsoft.Azure.Cosmos.Routing;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Moq;
     using Newtonsoft.Json;
@@ -25,6 +29,141 @@ namespace Microsoft.Azure.Cosmos.Tests
         private const string ContainerId = "mockContainer";
 
         private const string PartitionKey1 = "somePartKey";
+
+        [TestMethod]
+        public async Task BatchUsesPostAndPatchUsesPatchVerbWithJsonPatchContentType()
+        {
+            int calls = 0;
+            TestHandler handler = new TestHandler((request, token) =>
+            {
+                calls++;
+                if (request.OperationType == OperationType.Batch)
+                {
+                    Assert.AreEqual(HttpMethod.Post, request.Method);
+                }
+                else
+                {
+                    Assert.AreEqual(OperationType.Patch, request.OperationType);
+                    Assert.AreEqual("PATCH", request.Method.Method);
+                    Assert.AreEqual("application/json-patch+json", request.Headers.ContentType);
+                }
+
+                return Task.FromResult(new ResponseMessage(HttpStatusCode.OK));
+            });
+            Container container = GetContainer(handler);
+            using TransactionalBatchResponse batch = await container.CreateTransactionalBatch(new Cosmos.PartitionKey("pk"))
+                .ReadItem("id").ExecuteAsync();
+            await container.PatchItemAsync<object>(
+                "id", new Cosmos.PartitionKey("pk"), new[] { PatchOperation.Set("/a", 1) });
+            Assert.AreEqual(2, calls);
+        }
+
+        [TestMethod]
+        public async Task BatchResponseWithFewerResultsThanOperationsIsInvalidServerResponseAsync()
+        {
+            TestHandler handler = new TestHandler(async (request, token) => new ResponseMessage(HttpStatusCode.OK)
+            {
+                Content = await new BatchResponsePayloadWriter(new List<TransactionalBatchOperationResult>
+                {
+                    new TransactionalBatchOperationResult(HttpStatusCode.Created)
+                }).GeneratePayloadAsync()
+            });
+            using TransactionalBatchResponse response = await GetContainer(handler)
+                .CreateTransactionalBatch(new Cosmos.PartitionKey("pk"))
+                .CreateItem(new TestItem("one")).CreateItem(new TestItem("two")).ExecuteAsync();
+            Assert.AreEqual(HttpStatusCode.InternalServerError, response.StatusCode);
+            StringAssert.Contains(response.ErrorMessage, ClientResources.InvalidServerResponse);
+            Assert.AreEqual(2, response.Count);
+            Assert.IsTrue(response.All(result => result.StatusCode == HttpStatusCode.InternalServerError));
+        }
+
+        [TestMethod]
+        public async Task BatchCorruptHybridRowResponseReturns500Async()
+        {
+            TestHandler handler = new TestHandler(async (request, token) =>
+            {
+                using MemoryStream payload = await new BatchResponsePayloadWriter(new List<TransactionalBatchOperationResult>
+                {
+                    new TransactionalBatchOperationResult(HttpStatusCode.OK),
+                    new TransactionalBatchOperationResult(HttpStatusCode.OK)
+                }).GeneratePayloadAsync();
+                byte[] corrupt = payload.ToArray();
+                // Invalidate the record checksum without changing the schema header.
+                corrupt[corrupt.Length - 1] ^= 0xFF;
+                ResponseMessage message = new ResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new MemoryStream(corrupt)
+                };
+                return message;
+            });
+            using TransactionalBatchResponse response = await GetContainer(handler)
+                .CreateTransactionalBatch(new Cosmos.PartitionKey("pk"))
+                .ReadItem("one").ReadItem("two").ExecuteAsync();
+            Assert.AreEqual(HttpStatusCode.InternalServerError, response.StatusCode);
+            Assert.AreEqual(2, response.Count);
+            Assert.IsTrue(response.All(result => result.StatusCode == HttpStatusCode.InternalServerError));
+        }
+
+        [DataTestMethod]
+        [DataRow(0, 1, HttpStatusCode.TooManyRequests)]
+        [DataRow(2, 3, HttpStatusCode.OK)]
+        public async Task BatchThrottledIsRetriedAndPropagatesRetryAfterAsync(
+            int maxRetries, int expectedSends, HttpStatusCode expectedStatus)
+        {
+            using CosmosClient client = new CosmosClientBuilder("http://localhost", MockCosmosUtil.RandomInvalidCorrectlyFormatedAuthKey)
+                .WithThrottlingRetryOptions(TimeSpan.FromSeconds(5), maxRetries)
+                .Build(new ThrottlingDocumentClient(maxRetries));
+            int sends = 0;
+            RetryHandler retry = new RetryHandler(client);
+            retry.InnerHandler = new TestHandler(async (request, token) =>
+            {
+                sends++;
+                if (sends <= 2)
+                {
+                    ResponseMessage throttled = new ResponseMessage(HttpStatusCode.TooManyRequests);
+                    throttled.Headers[HttpConstants.HttpHeaders.RetryAfterInMilliseconds] = "50";
+                    return throttled;
+                }
+
+                return new ResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = await new BatchResponsePayloadWriter(new List<TransactionalBatchOperationResult>
+                    {
+                        new TransactionalBatchOperationResult(HttpStatusCode.OK),
+                        new TransactionalBatchOperationResult(HttpStatusCode.OK)
+                    }).GeneratePayloadAsync()
+                };
+            });
+            client.RequestHandler.InnerHandler = retry;
+            using TransactionalBatchResponse response = await client.GetContainer("db", "c")
+                .CreateTransactionalBatch(new Cosmos.PartitionKey("pk")).ReadItem("one").ReadItem("two").ExecuteAsync();
+            Assert.AreEqual(expectedSends, sends);
+            Assert.AreEqual(expectedStatus, response.StatusCode);
+            Assert.AreEqual(2, response.Count);
+            if (maxRetries == 0)
+            {
+                Assert.IsTrue(response.All(result => result.RetryAfter == TimeSpan.FromMilliseconds(50)));
+            }
+        }
+
+        private sealed class ThrottlingDocumentClient : MockDocumentClient
+        {
+            private readonly int maxRetries;
+
+            public ThrottlingDocumentClient(int maxRetries)
+            {
+                this.maxRetries = maxRetries;
+            }
+
+            internal override IRetryPolicyFactory ResetSessionTokenRetryPolicy => new RetryPolicy(
+                this.MockGlobalEndpointManager.Object,
+                new ConnectionPolicy
+                {
+                    RetryOptions = new RetryOptions { MaxRetryAttemptsOnThrottledRequests = this.maxRetries }
+                },
+                new GlobalPartitionEndpointManagerCore(this.MockGlobalEndpointManager.Object),
+                false);
+        }
 
         [TestMethod]
         [Owner("abpai")]

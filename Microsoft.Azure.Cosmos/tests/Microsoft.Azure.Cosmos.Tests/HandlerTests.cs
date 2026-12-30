@@ -415,6 +415,82 @@ namespace Microsoft.Azure.Cosmos.Tests
             }
         }
 
+        [DataTestMethod]
+        [DataRow(null, false, "[]")]
+        [DataRow("/_partitionKey", true, "[]")]
+        [DataRow("/pk", false, "[{}]")]
+        public async Task PartitionKeyNone_SerializesHeaderPerContainerShape(string path, bool systemKey, string expected)
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient();
+            ContainerProperties properties = ContainerProperties.CreateWithResourceId("testRid");
+            properties.Id = "c";
+            properties.PartitionKey = new PartitionKeyDefinition { IsSystemKey = systemKey };
+            if (path != null)
+            {
+                properties.PartitionKey.Paths.Add(path);
+            }
+
+            Mock.Get(await client.DocumentClient.GetCollectionCacheAsync(NoOpTrace.Singleton))
+                .Setup(cache => cache.ResolveByNameAsync(
+                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<ITrace>(),
+                    It.IsAny<IClientSideRequestStatistics>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(properties);
+            bool sent = false;
+            client.RequestHandler.InnerHandler = new TestHandler((request, token) =>
+            {
+                sent = true;
+                Assert.AreEqual(expected, request.Headers.PartitionKey);
+                return TestHandler.ReturnSuccess();
+            });
+            using Stream payload = new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"id\"}"));
+            using ResponseMessage response = await client.GetContainer("db", "c")
+                .CreateItemStreamAsync(payload, Cosmos.PartitionKey.None);
+            Assert.IsTrue(sent);
+            Assert.IsTrue(response.IsSuccessStatusCode);
+        }
+
+        [DataTestMethod]
+        [DataRow(Cosmos.ConsistencyLevel.Strong, false, false)]
+        [DataRow(Cosmos.ConsistencyLevel.BoundedStaleness, false, false)]
+        [DataRow(Cosmos.ConsistencyLevel.Strong, true, false)]
+        [DataRow(Cosmos.ConsistencyLevel.BoundedStaleness, true, false)]
+        [DataRow(Cosmos.ConsistencyLevel.Strong, false, true)]
+        [DataRow(Cosmos.ConsistencyLevel.Strong, true, true)]
+        public async Task StrongerThanAccountConsistency_IsValidatedBeforeTransport(
+            Cosmos.ConsistencyLevel requested, bool clientLevel, bool localQuorum)
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(accountConsistencyLevel: Cosmos.ConsistencyLevel.Session);
+            client.ClientOptions.EnableUpgradeConsistencyToLocalQuorum = localQuorum;
+            int calls = 0;
+            RequestInvokerHandler invoker = new RequestInvokerHandler(client, clientLevel ? requested : null, null, null, null)
+            {
+                InnerHandler = new TestHandler((request, token) =>
+                {
+                    calls++;
+                    Assert.AreEqual("Strong", request.Headers.ConsistencyLevel);
+                    return TestHandler.ReturnSuccess();
+                })
+            };
+            using RequestMessage message = new RequestMessage(HttpMethod.Get, new Uri("dbs/db/colls/c/docs/id", UriKind.Relative))
+            {
+                ResourceType = ResourceType.Document,
+                OperationType = OperationType.Read,
+                RequestOptions = clientLevel ? null : new ItemRequestOptions { ConsistencyLevel = requested }
+            };
+            message.Headers.PartitionKey = "[\"pk\"]";
+            if (localQuorum)
+            {
+                using ResponseMessage response = await invoker.SendAsync(message, CancellationToken.None);
+                Assert.IsTrue(response.IsSuccessStatusCode);
+                Assert.AreEqual(1, calls);
+            }
+            else
+            {
+                await Assert.ThrowsExceptionAsync<ArgumentException>(() => invoker.SendAsync(message, CancellationToken.None));
+                Assert.AreEqual(0, calls);
+            }
+        }
+
         [TestMethod]
         public async Task QueryRequestOptionsDedicatedGatewayRequestOptions()
         {
@@ -777,6 +853,165 @@ namespace Microsoft.Azure.Cosmos.Tests
             requestMessage.RequestOptions = new ItemRequestOptions() { ConsistencyLevel = requestOptionLevel };
 
             await invoker.SendAsync(requestMessage, new CancellationToken());
+        }
+
+        // G-OPTIONS-006: request-level consistency must beat a non-null client-level consistency;
+        // the client-level value applies only when the request does not set one.
+        [TestMethod]
+        public async Task RequestConsistencyLevelOverridesNonNullClientConsistencyLevel()
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(
+                accountConsistencyLevel: Cosmos.ConsistencyLevel.Strong,
+                customizeClientBuilder: builder => builder.WithConsistencyLevel(Cosmos.ConsistencyLevel.Eventual));
+            Assert.AreEqual(Cosmos.ConsistencyLevel.Eventual, client.ClientOptions.ConsistencyLevel);
+
+            List<string> sentHeaders = new List<string>();
+            TestHandler testHandler = new TestHandler((request, cancellationToken) =>
+            {
+                sentHeaders.Add(request.Headers[HttpConstants.HttpHeaders.ConsistencyLevel]);
+                return TestHandler.ReturnSuccess();
+            });
+
+            RequestInvokerHandler invoker = new RequestInvokerHandler(
+                client,
+                requestedClientConsistencyLevel: client.ClientOptions.ConsistencyLevel,
+                requestedClientReadConsistencyStrategy: null,
+                requestedClientPriorityLevel: null,
+                requestedClientThroughputBucket: null)
+            {
+                InnerHandler = testHandler
+            };
+
+            static RequestMessage CreateRead(RequestOptions options)
+            {
+                RequestMessage requestMessage = new RequestMessage(HttpMethod.Get, new System.Uri("https://dummy.documents.azure.com:443/dbs"))
+                {
+                    ResourceType = ResourceType.Document,
+                    OperationType = OperationType.Read,
+                    RequestOptions = options,
+                };
+                requestMessage.Headers.Add(HttpConstants.HttpHeaders.PartitionKey, "[]");
+                return requestMessage;
+            }
+
+            await invoker.SendAsync(CreateRead(new ItemRequestOptions { ConsistencyLevel = Cosmos.ConsistencyLevel.Session }), CancellationToken.None);
+            await invoker.SendAsync(CreateRead(new ItemRequestOptions()), CancellationToken.None);
+            await invoker.SendAsync(CreateRead(null), CancellationToken.None);
+
+            CollectionAssert.AreEqual(
+                new[] { Cosmos.ConsistencyLevel.Session.ToString(), Cosmos.ConsistencyLevel.Eventual.ToString(), Cosmos.ConsistencyLevel.Eventual.ToString() },
+                sentHeaders,
+                "Inner handler must be invoked exactly once per send, with request > client precedence.");
+        }
+
+        [TestMethod]
+        [DataRow((int)Cosmos.ConsistencyLevel.Session, (int)Cosmos.ConsistencyLevel.BoundedStaleness, false, DisplayName = "Session account, client BoundedStaleness -> rejected")]
+        [DataRow((int)Cosmos.ConsistencyLevel.Session, (int)Cosmos.ConsistencyLevel.Strong, false, DisplayName = "Session account, client Strong -> rejected")]
+        [DataRow((int)Cosmos.ConsistencyLevel.Eventual, (int)Cosmos.ConsistencyLevel.Session, true, DisplayName = "Eventual account, client Session -> allowed")]
+        [DataRow((int)Cosmos.ConsistencyLevel.BoundedStaleness, (int)Cosmos.ConsistencyLevel.ConsistentPrefix, true, DisplayName = "Bounded account, client Prefix -> allowed")]
+        [DataRow((int)Cosmos.ConsistencyLevel.Strong, (int)Cosmos.ConsistencyLevel.BoundedStaleness, true, DisplayName = "Strong account, client Bounded -> allowed")]
+        public async Task ClientConsistencyLevel_ValidatedAgainstAccountBeforeTransport(int accountLevel, int clientLevel, bool allowed)
+        {
+            (int innerCalls, string header, ArgumentException error) = await SendDocumentReadWithClientConsistencyAsync(
+                (Cosmos.ConsistencyLevel)accountLevel,
+                (Cosmos.ConsistencyLevel)clientLevel,
+                allowLocalQuorum: false,
+                OperationType.Read);
+
+            if (allowed)
+            {
+                Assert.IsNull(error, error?.ToString());
+                Assert.AreEqual(1, innerCalls);
+                Assert.AreEqual(((Cosmos.ConsistencyLevel)clientLevel).ToString(), header);
+            }
+            else
+            {
+                Assert.IsNotNull(error, "Stronger-than-account client consistency must be rejected");
+                Assert.AreEqual(0, innerCalls, "Rejected consistency must fail before any transport call");
+            }
+        }
+
+        [TestMethod]
+        public async Task ClientStrongConsistency_LocalQuorumUpgrade_AllowsDocumentReadsOnly()
+        {
+            (int readCalls, string readHeader, ArgumentException readError) = await SendDocumentReadWithClientConsistencyAsync(
+                Cosmos.ConsistencyLevel.Eventual, Cosmos.ConsistencyLevel.Strong, allowLocalQuorum: true, OperationType.Read);
+            Assert.IsNull(readError, readError?.ToString());
+            Assert.AreEqual(1, readCalls);
+            Assert.AreEqual(Cosmos.ConsistencyLevel.Strong.ToString(), readHeader);
+
+            // Negative control 1: same read without the upgrade flag is rejected before transport.
+            (int noFlagCalls, _, ArgumentException noFlagError) = await SendDocumentReadWithClientConsistencyAsync(
+                Cosmos.ConsistencyLevel.Eventual, Cosmos.ConsistencyLevel.Strong, allowLocalQuorum: false, OperationType.Read);
+            Assert.IsNotNull(noFlagError);
+            Assert.AreEqual(0, noFlagCalls);
+
+            // Negative control 2: the flag does not upgrade writes.
+            (int writeCalls, _, ArgumentException writeError) = await SendDocumentReadWithClientConsistencyAsync(
+                Cosmos.ConsistencyLevel.Eventual, Cosmos.ConsistencyLevel.Strong, allowLocalQuorum: true, OperationType.Create);
+            Assert.IsNotNull(writeError);
+            Assert.AreEqual(0, writeCalls);
+        }
+
+        private static async Task<(int innerCalls, string header, ArgumentException error)> SendDocumentReadWithClientConsistencyAsync(
+            Cosmos.ConsistencyLevel accountLevel,
+            Cosmos.ConsistencyLevel clientLevel,
+            bool allowLocalQuorum,
+            OperationType operationType)
+        {
+            using CosmosClient client = MockCosmosUtil.CreateMockCosmosClient(
+                accountConsistencyLevel: accountLevel,
+                customizeClientBuilder: builder =>
+                {
+                    builder.WithConsistencyLevel(clientLevel);
+                    if (allowLocalQuorum)
+                    {
+                        builder.AllowUpgradeConsistencyToLocalQuorum();
+                    }
+                });
+            Assert.AreEqual(allowLocalQuorum, client.ClientOptions.EnableUpgradeConsistencyToLocalQuorum);
+
+            int innerCalls = 0;
+            string header = null;
+            TestHandler testHandler = new TestHandler((request, cancellationToken) =>
+            {
+                innerCalls++;
+                header = request.Headers[HttpConstants.HttpHeaders.ConsistencyLevel];
+                return TestHandler.ReturnSuccess();
+            });
+
+            RequestInvokerHandler invoker = new RequestInvokerHandler(
+                client,
+                requestedClientConsistencyLevel: client.ClientOptions.ConsistencyLevel,
+                requestedClientReadConsistencyStrategy: null,
+                requestedClientPriorityLevel: null,
+                requestedClientThroughputBucket: null)
+            {
+                InnerHandler = testHandler
+            };
+
+            RequestMessage requestMessage = new RequestMessage(
+                operationType == OperationType.Create ? HttpMethod.Post : HttpMethod.Get,
+                new System.Uri("https://dummy.documents.azure.com:443/dbs"))
+            {
+                ResourceType = ResourceType.Document,
+                OperationType = operationType,
+            };
+            requestMessage.Headers.Add(HttpConstants.HttpHeaders.PartitionKey, "[]");
+            if (operationType == OperationType.Create)
+            {
+                requestMessage.Content = new System.IO.MemoryStream(System.Text.Encoding.UTF8.GetBytes("{\"id\":\"1\"}"));
+            }
+
+            try
+            {
+                await invoker.SendAsync(requestMessage, CancellationToken.None);
+                return (innerCalls, header, null);
+            }
+            catch (ArgumentException ex)
+            {
+                return (innerCalls, header, ex);
+            }
         }
 
         [TestMethod]
