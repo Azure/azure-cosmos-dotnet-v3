@@ -5,6 +5,8 @@ VisualStudioVersion = 16.0.29123.88
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Microsoft.Azure.Cosmos", "Microsoft.Azure.Cosmos\src\Microsoft.Azure.Cosmos.csproj", "{36F6F6A8-CEC8-4261-9948-903495BC3C25}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Microsoft.Azure.Cosmos.Direct", "Microsoft.Azure.Cosmos\Direct\src\Microsoft.Azure.Cosmos.Direct.csproj", "{193F13B9-87F9-45AA-8AF2-5C08BA234608}"
+EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Microsoft.Azure.Cosmos.Tests", "Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.Tests\Microsoft.Azure.Cosmos.Tests.csproj", "{A57B7B0C-CD92-4D98-8F1E-F284901363AF}"
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Microsoft.Azure.Cosmos.EmulatorTests", "Microsoft.Azure.Cosmos\tests\Microsoft.Azure.Cosmos.EmulatorTests\Microsoft.Azure.Cosmos.EmulatorTests.csproj", "{F16D0FDA-36A1-420C-BA6B-BB30FA62B28D}"
@@ -63,6 +65,18 @@ Global
 		{36F6F6A8-CEC8-4261-9948-903495BC3C25}.Release|Any CPU.Build.0 = Release|Any CPU
 		{36F6F6A8-CEC8-4261-9948-903495BC3C25}.Release|x64.ActiveCfg = Release|Any CPU
 		{36F6F6A8-CEC8-4261-9948-903495BC3C25}.Release|x64.Build.0 = Release|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Cover|Any CPU.ActiveCfg = Release|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Cover|Any CPU.Build.0 = Release|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Cover|x64.ActiveCfg = Release|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Cover|x64.Build.0 = Release|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Debug|x64.Build.0 = Debug|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Release|Any CPU.Build.0 = Release|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Release|x64.ActiveCfg = Release|Any CPU
+		{193F13B9-87F9-45AA-8AF2-5C08BA234608}.Release|x64.Build.0 = Release|Any CPU
 		{A57B7B0C-CD92-4D98-8F1E-F284901363AF}.Cover|Any CPU.ActiveCfg = Release|Any CPU
 		{A57B7B0C-CD92-4D98-8F1E-F284901363AF}.Cover|Any CPU.Build.0 = Release|Any CPU
 		{A57B7B0C-CD92-4D98-8F1E-F284901363AF}.Cover|x64.ActiveCfg = Release|Any CPU
