@@ -252,6 +252,12 @@ namespace Microsoft.Azure.Cosmos.ChangeFeed
                             $"Expected array: {cosmosElement}"));
                 }
 
+                if (cosmosArray.Count == 0)
+                {
+                    return TryCatch<ChangeFeedCrossFeedRangeState>.FromException(
+                        new FormatException("Expected a non-empty feed range state array."));
+                }
+
                 List<FeedRangeState<ChangeFeedState>> changeFeedFeedRangeStates = new List<FeedRangeState<ChangeFeedState>>(capacity: cosmosArray.Count);
                 foreach (CosmosElement arrayItem in cosmosArray)
                 {

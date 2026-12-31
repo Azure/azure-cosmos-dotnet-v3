@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Bugs Fixed
 
 - Direct: Prevents failures while serializing dictionary-backed request headers that are updated concurrently during retries.
+- Feed Range: Parsing an empty cross-feed range state JSON array now returns a format error instead of throwing an argument exception; see [PR 6325](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6325).
 - [6326](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6326) Direct mode: Ordinary reads stop retrying locally when the primary or enough secondary replicas return HTTP 410 with substatus 1022 (`LeaseNotFound`). This reduces redundant Gateway address lookups and lets the SDK retry sooner in another eligible region or return HTTP 503 with substatus 1022. Read and write barriers retain their existing primary confirmation behavior.
 - [6355](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6355) ReadMany: After the configured retries are exhausted, `ReadManyItemsAsync` throws a `CosmosException` with HTTP 429 and `ReadManyItemsStreamAsync` returns the 429 response instead of retrying the same query page indefinitely. A terminal failure also cancels outstanding reads in the same call.
 - [6355](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6355) Thin Client: Avoids blocking the calling thread while buffering a request body for an asynchronous proxy request.

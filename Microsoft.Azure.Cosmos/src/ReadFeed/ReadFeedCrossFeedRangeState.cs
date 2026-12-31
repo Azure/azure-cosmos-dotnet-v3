@@ -245,6 +245,12 @@ namespace Microsoft.Azure.Cosmos.ReadFeed
                             $"Expected array: {cosmosElement}"));
                 }
 
+                if (cosmosArray.Count == 0)
+                {
+                    return TryCatch<ReadFeedCrossFeedRangeState>.FromException(
+                        new FormatException("Expected a non-empty feed range state array."));
+                }
+
                 FeedRangeState<ReadFeedState>[] feedRangeStates = new FeedRangeState<ReadFeedState>[cosmosArray.Count];
                 int i = 0;
                 foreach (CosmosElement arrayItem in cosmosArray)
