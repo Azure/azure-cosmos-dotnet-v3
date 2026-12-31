@@ -1544,6 +1544,14 @@
                     "SELECT TOP 10 * FROM c ORDER BY RANK RRF(FullTextScore(c.title, 'energy'), FullTextScore(c.text, 'swim', 'run'))",
                     "/id"),
                 Hash(
+                    "CombinedScore repeated path with different terms",
+                    "SELECT TOP 10 * FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.text, 'swim'), FullTextScore(c.text, 'run'))",
+                    "/id"),
+                Hash(
+                    "CombinedScore multiple paths and components",
+                    "SELECT TOP 10 * FROM c ORDER BY RANK COMBINEDSCORE(FullTextScore(c.title, 'energy'), FullTextScore(c.text, 'swim', 'run'))",
+                    "/id"),
+                Hash(
                     "Fuzzy term distance",
                     "SELECT TOP 10 * FROM c ORDER BY RANK FullTextScore(c.text, {'term': 'swim', 'distance': 2}, 'run')",
                     "/id"),
@@ -2041,6 +2049,11 @@
         private static void WriteHybridQueryInfoAsXML(HybridSearchQueryInfo hybridsearchQueryInfo, XmlWriter writer)
         {
             writer.WriteStartElement(nameof(HybridSearchQueryInfo));
+
+            if (hybridsearchQueryInfo.ScoreCombinationKind.HasValue)
+            {
+                writer.WriteElementString(nameof(hybridsearchQueryInfo.ScoreCombinationKind), hybridsearchQueryInfo.ScoreCombinationKind.ToString());
+            }
 
             if (hybridsearchQueryInfo.GlobalStatisticsQuery != null)
             {
