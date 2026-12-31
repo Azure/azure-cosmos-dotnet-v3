@@ -159,7 +159,7 @@ namespace Microsoft.Azure.Documents
 
                 // Reset per-attempt state for scale-up detection
                 request.RequestContext.MaxCurrentReplicaSetSizeFromResponse = -1;
-                request.RequestContext.PerformedBackgroundAddressRefresh = false;
+                request.RequestContext.ResetBackgroundAddressRefresh();
 
                 try
                 {
