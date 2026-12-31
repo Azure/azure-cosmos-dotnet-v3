@@ -283,9 +283,18 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 new StatisticsCacheScenario { Name = "Global hit across small pages", PageSize = 7, ExpectedTraceDatum = "Hit" },
                 new StatisticsCacheScenario { Name = "Global hit without order-by rewrite", SkipOrderByRewrite = true, ExpectedTraceDatum = "Hit" },
                 new StatisticsCacheScenario { Name = "Global hit with a single component", SingleComponent = true, ExpectedTraceDatum = "Hit" },
-                new StatisticsCacheScenario { Name = "Global hit with narrower target ranges", MeasuredTargetRangeCount = 1, ExpectedTraceDatum = "Hit" },
-                new StatisticsCacheScenario { Name = "Local after Global warm-up", MeasuredScope = FullTextScoreScope.Local },
-                new StatisticsCacheScenario { Name = "Local with narrower target ranges", MeasuredScope = FullTextScoreScope.Local, MeasuredTargetRangeCount = 1 },
+                new StatisticsCacheScenario { Name = "Global hit with narrower target ranges", MeasuredTargetRanges = new[] { 0 }, ExpectedTraceDatum = "Hit" },
+                new StatisticsCacheScenario { Name = "Local after Global warm-up", MeasuredScope = FullTextScoreScope.Local, ExpectedTraceDatum = "Miss" },
+                new StatisticsCacheScenario { Name = "Local with narrower target ranges after Global warm-up", MeasuredScope = FullTextScoreScope.Local, MeasuredTargetRanges = new[] { 0 }, ExpectedTraceDatum = "Miss" },
+                new StatisticsCacheScenario { Name = "Global after Local warm-up", WarmUpScope = FullTextScoreScope.Local, ExpectedTraceDatum = "Miss" },
+                new StatisticsCacheScenario { Name = "Local hit", WarmUpScope = FullTextScoreScope.Local, MeasuredScope = FullTextScoreScope.Local, ExpectedTraceDatum = "Hit" },
+                new StatisticsCacheScenario { Name = "Local hit with reordered target ranges", WarmUpScope = FullTextScoreScope.Local, MeasuredScope = FullTextScoreScope.Local, MeasuredTargetRanges = new[] { 2, 0, 1 }, ExpectedTraceDatum = "Hit" },
+                new StatisticsCacheScenario { Name = "Local hit with one target range", WarmUpScope = FullTextScoreScope.Local, WarmUpTargetRanges = new[] { 1 }, MeasuredScope = FullTextScoreScope.Local, MeasuredTargetRanges = new[] { 1 }, ExpectedTraceDatum = "Hit" },
+                new StatisticsCacheScenario { Name = "Local with a different target range", WarmUpScope = FullTextScoreScope.Local, WarmUpTargetRanges = new[] { 0 }, MeasuredScope = FullTextScoreScope.Local, MeasuredTargetRanges = new[] { 1 }, ExpectedTraceDatum = "Miss" },
+                new StatisticsCacheScenario { Name = "Local with wider target ranges", WarmUpScope = FullTextScoreScope.Local, WarmUpTargetRanges = new[] { 0, 1 }, MeasuredScope = FullTextScoreScope.Local, ExpectedTraceDatum = "Miss" },
+                new StatisticsCacheScenario { Name = "Local expired counts", WarmUpScope = FullTextScoreScope.Local, MeasuredScope = FullTextScoreScope.Local, AdvanceToExpiry = true, ExpectedTraceDatum = "Miss" },
+                new StatisticsCacheScenario { Name = "Local with a different container revision", WarmUpScope = FullTextScoreScope.Local, MeasuredScope = FullTextScoreScope.Local, MeasuredETag = "other-etag", ExpectedTraceDatum = "Miss" },
+                new StatisticsCacheScenario { Name = "Local with cache disabled", WarmUpScope = FullTextScoreScope.Local, MeasuredScope = FullTextScoreScope.Local, CacheEnabled = false },
                 new StatisticsCacheScenario { Name = "Cache disabled", CacheEnabled = false },
                 new StatisticsCacheScenario { Name = "Missing metadata", MetadataPresent = false },
                 new StatisticsCacheScenario { Name = "Expired counts", AdvanceToExpiry = true, ExpectedTraceDatum = "Miss" },
@@ -300,8 +309,10 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             }
         }
 
-        [TestMethod]
-        public async Task HybridSearchStatisticsCacheFailuresAreNotCachedOrRecovered()
+        [DataTestMethod]
+        [DataRow(FullTextScoreScope.Global)]
+        [DataRow(FullTextScoreScope.Local)]
+        public async Task HybridSearchStatisticsCacheFailuresAreNotCachedOrRecovered(FullTextScoreScope scope)
         {
             TimeSpan maxAge = TimeSpan.FromMinutes(1);
             HybridSearchStatisticsCacheFactory cacheFactory = HybridSearchStatisticsCacheFactory.Create(maxAge, 256);
@@ -309,26 +320,28 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
 
             // A failed statistics collection fails the query and caches nothing.
             CachedHybridSearchRun failedStatistics = await RunCachedHybridSearchAsync(
-                scenario, CreateInterceptingContainer(scenario, spec => Task.FromResult(IsGlobalStatisticsQuery(spec))), cacheFactory, StatisticsCacheRanges, FullTextScoreScope.Global, "etag", CancellationToken.None);
+                scenario, CreateInterceptingContainer(scenario, spec => Task.FromResult(IsGlobalStatisticsQuery(spec))), cacheFactory, StatisticsCacheRanges, scope, "etag", CancellationToken.None);
             Assert.IsNotNull(failedStatistics.Failure, "A statistics failure must fail the query.");
             Assert.AreEqual("Miss", failedStatistics.TraceDatum);
 
-            CachedHybridSearchRun cold = await RunCachedHybridSearchAsync(scenario, cacheFactory, StatisticsCacheRanges, FullTextScoreScope.Global, "etag");
+            CachedHybridSearchRun cold = await RunCachedHybridSearchAsync(scenario, cacheFactory, StatisticsCacheRanges, scope, "etag");
             Assert.AreEqual(StatisticsCacheRanges.Count, cold.StatisticsRequestCount, "A failed collection must not populate the cache.");
 
             // A component failure after a hit propagates and does not evict or bypass the cached statistics.
             CachedHybridSearchRun failedComponents = await RunCachedHybridSearchAsync(
-                scenario, CreateInterceptingContainer(scenario, spec => Task.FromResult(!IsGlobalStatisticsQuery(spec))), cacheFactory, StatisticsCacheRanges, FullTextScoreScope.Global, "etag", CancellationToken.None);
+                scenario, CreateInterceptingContainer(scenario, spec => Task.FromResult(!IsGlobalStatisticsQuery(spec))), cacheFactory, StatisticsCacheRanges, scope, "etag", CancellationToken.None);
             Assert.IsNotNull(failedComponents.Failure, "A component failure must propagate on a hit.");
             Assert.AreEqual("Hit", failedComponents.TraceDatum);
 
-            CachedHybridSearchRun warm = await RunCachedHybridSearchAsync(scenario, cacheFactory, StatisticsCacheRanges, FullTextScoreScope.Global, "etag");
+            CachedHybridSearchRun warm = await RunCachedHybridSearchAsync(scenario, cacheFactory, StatisticsCacheRanges, scope, "etag");
             Assert.AreEqual(0, warm.StatisticsRequestCount);
             CollectionAssert.AreEqual(cold.Documents.ToList(), warm.Documents.ToList());
         }
 
-        [TestMethod]
-        public async Task HybridSearchStatisticsCacheCancelledCollectionIsNotCached()
+        [DataTestMethod]
+        [DataRow(FullTextScoreScope.Global)]
+        [DataRow(FullTextScoreScope.Local)]
+        public async Task HybridSearchStatisticsCacheCancelledCollectionIsNotCached(FullTextScoreScope scope)
         {
             HybridSearchStatisticsCacheFactory cacheFactory = HybridSearchStatisticsCacheFactory.Create(TimeSpan.FromMinutes(1), 256);
             StatisticsCacheScenario scenario = new StatisticsCacheScenario { Name = "Cancellation" };
@@ -336,9 +349,9 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             cancellationTokenSource.Cancel();
 
             CachedHybridSearchRun cancelled = await RunCachedHybridSearchAsync(
-                scenario, CreateStatisticsCacheContainer(scenario), cacheFactory, StatisticsCacheRanges, FullTextScoreScope.Global, "etag", cancellationTokenSource.Token);
+                scenario, CreateStatisticsCacheContainer(scenario), cacheFactory, StatisticsCacheRanges, scope, "etag", cancellationTokenSource.Token);
             Assert.IsInstanceOfType(cancelled.Failure, typeof(OperationCanceledException), "A cancelled query must not complete.");
-            CachedHybridSearchRun next = await RunCachedHybridSearchAsync(scenario, cacheFactory, StatisticsCacheRanges, FullTextScoreScope.Global, "etag");
+            CachedHybridSearchRun next = await RunCachedHybridSearchAsync(scenario, cacheFactory, StatisticsCacheRanges, scope, "etag");
             Assert.AreEqual(StatisticsCacheRanges.Count, next.StatisticsRequestCount, "A cancelled collection must not populate the cache.");
         }
 
@@ -398,16 +411,20 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             TimeSpan now = TimeSpan.Zero;
             HybridSearchStatisticsCacheFactory cacheFactory = HybridSearchStatisticsCacheFactory.Create(scenario.CacheEnabled ? maxAge : null, 256, () => now);
 
-            // Every scenario first runs a Global query over all ranges to warm the cache.
-            CachedHybridSearchRun warmUp = await RunCachedHybridSearchAsync(scenario, cacheFactory, StatisticsCacheRanges, FullTextScoreScope.Global, "etag");
-            Assert.AreEqual(StatisticsCacheRanges.Count, warmUp.StatisticsRequestCount, scenario.ToString());
+            // Every scenario first runs a query to warm the cache.
+            IReadOnlyList<FeedRangeEpk> warmUpRanges = scenario.WarmUpTargetRanges.Select(index => StatisticsCacheRanges[index]).ToList();
+            CachedHybridSearchRun warmUp = await RunCachedHybridSearchAsync(scenario, cacheFactory, warmUpRanges, scenario.WarmUpScope, "etag");
+            Assert.AreEqual(
+                scenario.WarmUpScope == FullTextScoreScope.Global ? StatisticsCacheRanges.Count : warmUpRanges.Count,
+                warmUp.StatisticsRequestCount,
+                scenario.ToString());
 
             if (scenario.AdvanceToExpiry)
             {
                 now = maxAge;
             }
 
-            IReadOnlyList<FeedRangeEpk> targetRanges = StatisticsCacheRanges.Take(scenario.MeasuredTargetRangeCount ?? StatisticsCacheRanges.Count).ToList();
+            IReadOnlyList<FeedRangeEpk> targetRanges = scenario.MeasuredTargetRanges.Select(index => StatisticsCacheRanges[index]).ToList();
             CachedHybridSearchRun uncached = await RunCachedHybridSearchAsync(scenario, HybridSearchStatisticsCacheFactory.Create(null, 0), targetRanges, scenario.MeasuredScope, scenario.MeasuredETag);
             CachedHybridSearchRun measured = await RunCachedHybridSearchAsync(scenario, cacheFactory, targetRanges, scenario.MeasuredScope, scenario.MeasuredETag);
 
@@ -571,9 +588,14 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
 
             public int PageSize { get; set; } = 1000;
 
+            public FullTextScoreScope WarmUpScope { get; set; } = FullTextScoreScope.Global;
+
+            // Target ranges are indexes into StatisticsCacheRanges.
+            public int[] WarmUpTargetRanges { get; set; } = { 0, 1, 2 };
+
             public FullTextScoreScope MeasuredScope { get; set; } = FullTextScoreScope.Global;
 
-            public int? MeasuredTargetRangeCount { get; set; }
+            public int[] MeasuredTargetRanges { get; set; } = { 0, 1, 2 };
 
             public string MeasuredETag { get; set; } = "etag";
 
@@ -585,7 +607,8 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 $"{this.Name}: Enabled={this.CacheEnabled}, Metadata={this.MetadataPresent}, SkipOrderByRewrite={this.SkipOrderByRewrite}, " +
                 $"SingleComponent={this.SingleComponent}, Weights={(this.Weights == null ? "<null>" : string.Join(",", this.Weights))}, " +
                 $"Skip={this.Skip?.ToString() ?? "<null>"}, Take={this.Take?.ToString() ?? "<null>"}, PageSize={this.PageSize}, " +
-                $"Scope={this.MeasuredScope}, TargetRanges={this.MeasuredTargetRangeCount?.ToString() ?? "all"}, ETag={this.MeasuredETag}, " +
+                $"WarmUp={this.WarmUpScope}[{string.Join(",", this.WarmUpTargetRanges)}], " +
+                $"Measured={this.MeasuredScope}[{string.Join(",", this.MeasuredTargetRanges)}], ETag={this.MeasuredETag}, " +
                 $"Expired={this.AdvanceToExpiry}, ExpectedTraceDatum={this.ExpectedTraceDatum ?? "<none>"}";
         }
 

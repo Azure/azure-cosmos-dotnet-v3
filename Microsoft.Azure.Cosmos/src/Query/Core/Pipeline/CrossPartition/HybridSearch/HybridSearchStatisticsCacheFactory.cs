@@ -28,7 +28,8 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
         public HybridSearchStatisticsCache GetCache(FullTextScoreScope scope, HybridSearchQueryInfo queryInfo)
         {
-            return scope == FullTextScoreScope.Global && HybridSearchStatisticsCache.IsQuerySupported(queryInfo) ? this.cache : HybridSearchStatisticsCache.GetNoOpImpl();
+            bool isSupportedScope = scope == FullTextScoreScope.Global || scope == FullTextScoreScope.Local;
+            return isSupportedScope && HybridSearchStatisticsCache.IsQuerySupported(queryInfo) ? this.cache : HybridSearchStatisticsCache.GetNoOpImpl();
         }
     }
 }

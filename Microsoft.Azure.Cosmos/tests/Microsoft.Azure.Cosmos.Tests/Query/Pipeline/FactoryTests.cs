@@ -6,6 +6,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
 {
     using System;
     using System.Collections;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
     using System.Collections.ObjectModel;
     using System.Linq;
@@ -405,14 +406,20 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
         }
 
         [TestMethod]
-        public async Task PipelineFactoryBindsOnlyEligibleGlobalStatistics()
+        public async Task PipelineFactoryBindsOnlyEligibleStatistics()
         {
             string[] hierarchicalPaths = { "/tenant", "/user", "/session" };
             List<CacheBindingTestCase> testCases = new List<CacheBindingTestCase>
             {
                 new CacheBindingTestCase { Name = "Global", ExpectedCache = true },
                 new CacheBindingTestCase { Name = "Global with a narrow target", NarrowTargetRange = true, ExpectedCache = true },
-                new CacheBindingTestCase { Name = "Local", Scope = FullTextScoreScope.Local },
+                new CacheBindingTestCase { Name = "Local", Scope = FullTextScoreScope.Local, ExpectedCache = true },
+                new CacheBindingTestCase { Name = "Local with a narrow target", Scope = FullTextScoreScope.Local, NarrowTargetRange = true, ExpectedCache = true },
+                new CacheBindingTestCase { Name = "Local with a prefix", Scope = FullTextScoreScope.Local, PartitionKeyPaths = hierarchicalPaths, PartitionKey = new PartitionKeyBuilder().Add("tenant").Build(), ExpectedCache = true },
+                new CacheBindingTestCase { Name = "Local disabled", Scope = FullTextScoreScope.Local, CacheEnabled = false },
+                new CacheBindingTestCase { Name = "Local statistics not required", Scope = FullTextScoreScope.Local, RequiresStatistics = false },
+                new CacheBindingTestCase { Name = "Local missing metadata", Scope = FullTextScoreScope.Local, MetadataPresent = false },
+                new CacheBindingTestCase { Name = "Unrecognized scope", Scope = (FullTextScoreScope)42 },
                 new CacheBindingTestCase { Name = "Disabled", CacheEnabled = false },
                 new CacheBindingTestCase { Name = "Statistics not required", RequiresStatistics = false },
                 new CacheBindingTestCase { Name = "Missing metadata", MetadataPresent = false },
@@ -472,11 +479,154 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             await using IQueryPipelineStage pipeline = created.Result;
             HybridSearchCrossPartitionQueryPipelineStage stage = (HybridSearchCrossPartitionQueryPipelineStage)pipeline;
             Assert.AreSame(testCase.ExpectedCache ? cache : HybridSearchStatisticsCache.GetNoOpImpl(), GetPrivateField<HybridSearchStatisticsCache>(stage, "statisticsCache"));
+            Assert.AreEqual(
+                testCase.ExpectedCache && testCase.Scope == FullTextScoreScope.Local,
+                GetPrivateField<object>(stage, "cachedStatisticsRanges") != null,
+                "Only cached Local statistics need a range identity.");
             Assert.AreEqual(properties.ResourceId, GetPrivateField<string>(stage, "containerResourceId"));
             Assert.AreEqual(properties.ETag, GetPrivateField<string>(stage, "containerETag"));
             Assert.AreSame(plan, GetPrivateField<HybridSearchQueryInfo>(stage, "hybridSearchQueryInfo"));
             Assert.AreEqual(0, StoredCount(cache));
             container.VerifyNoOtherCalls();
+        }
+
+        [TestMethod]
+        public async Task CachedStatisticsMatchTheDocumentsEachQueryCounts()
+        {
+            string[] paths = { "/tenant", "/user", "/session" };
+            Cosmos.PartitionKey contoso = new PartitionKeyBuilder().Add("contoso").Build();
+            Cosmos.PartitionKey contosoUser = new PartitionKeyBuilder().Add("contoso").Add("user").Build();
+            Cosmos.PartitionKey fabrikam = new PartitionKeyBuilder().Add("fabrikam").Build();
+            Cosmos.PartitionKey contosoSession = new PartitionKeyBuilder().Add("contoso").Add("user").Add("session").Build();
+            Cosmos.PartitionKey fabrikamSession = new PartitionKeyBuilder().Add("fabrikam").Add("user").Add("session").Build();
+
+            // The split point falls inside the contoso prefix, so its documents span both child partitions.
+            string splitPoint = CreateContainerProperties("rid", "etag", paths, contoso).EffectiveRangesForPartitionKey[0].Min + "80";
+            FeedRangeEpk[] onePartition = { FeedRangeEpk.FullRange };
+            FeedRangeEpk[] splitPartitions =
+            {
+                new FeedRangeEpk(new Range<string>("", splitPoint, isMinInclusive: true, isMaxInclusive: false)),
+                new FeedRangeEpk(new Range<string>(splitPoint, "FF", isMinInclusive: true, isMaxInclusive: false)),
+            };
+
+            // Queries run in order against one cache. BackendCount is what a statistics request would return at that point,
+            // and ScoredCount is what the query must be scored with.
+            List<CachedCountTestCase> testCases = new List<CachedCountTestCase>
+            {
+                new CachedCountTestCase { Name = "Local prefix, cold", PartitionKey = contoso, BackendCount = 1000, ScoredCount = 1000, Trace = "Miss" },
+                new CachedCountTestCase { Name = "Local, other prefix on the same partition", PartitionKey = fabrikam, BackendCount = 2000, ScoredCount = 2000, Trace = "Miss" },
+                new CachedCountTestCase { Name = "Local, longer prefix", PartitionKey = contosoUser, BackendCount = 50, ScoredCount = 50, Trace = "Miss" },
+                new CachedCountTestCase { Name = "Local prefix, warm", PartitionKey = contoso, BackendCount = 1, ScoredCount = 1000, Trace = "Hit" },
+                new CachedCountTestCase { Name = "Local prefix, warm after a split", PartitionKey = contoso, TargetRanges = splitPartitions, BackendCount = 1, ScoredCount = 1000, Trace = "Hit" },
+
+                // A full key does not narrow statistics requests, so its counts cover the whole partition.
+                new CachedCountTestCase { Name = "Local full key, cold", PartitionKey = contosoSession, BackendCount = 9000, ScoredCount = 9000, Trace = "Miss" },
+                new CachedCountTestCase { Name = "Local, other full key on the same partition", PartitionKey = fabrikamSession, BackendCount = 1, ScoredCount = 9000, Trace = "Hit" },
+
+                new CachedCountTestCase { Name = "Global prefix, cold", Scope = FullTextScoreScope.Global, PartitionKey = contoso, BackendCount = 1001, ScoredCount = 1001 },
+                new CachedCountTestCase { Name = "Global, cold", Scope = FullTextScoreScope.Global, BackendCount = 9001, ScoredCount = 9001, Trace = "Miss" },
+                new CachedCountTestCase { Name = "Global prefix, warm", Scope = FullTextScoreScope.Global, PartitionKey = contoso, BackendCount = 1002, ScoredCount = 1002 },
+                new CachedCountTestCase { Name = "Global, warm", Scope = FullTextScoreScope.Global, BackendCount = 1, ScoredCount = 9001, Trace = "Hit" },
+            };
+
+            HybridSearchStatisticsCacheFactory cacheFactory = HybridSearchStatisticsCacheFactory.Create(TimeSpan.FromMinutes(1), 256);
+            foreach (CachedCountTestCase testCase in testCases)
+            {
+                this.TestContext.WriteLine(testCase.Name);
+                await VerifyScoredCountAsync(testCase, cacheFactory, paths, testCase.TargetRanges ?? onePartition);
+            }
+        }
+
+        private static async Task VerifyScoredCountAsync(
+            CachedCountTestCase testCase,
+            HybridSearchStatisticsCacheFactory cacheFactory,
+            string[] partitionKeyPaths,
+            IReadOnlyList<FeedRangeEpk> targetRanges)
+        {
+            HybridSearchQueryInfo plan = CreateHybridPlan();
+            plan.ComponentQueryInfos.Add(new QueryInfo { RewrittenQuery = "SELECT {documentdb-formattablehybridsearchquery-totaldocumentcount} FROM c" });
+
+            int statisticsRequestCount = 0;
+            ConcurrentBag<string> componentQueries = new ConcurrentBag<string>();
+            CosmosElement statistics = CosmosElement.Parse(
+                $"{{\"documentCount\":{testCase.BackendCount},\"fullTextStatistics\":[{{\"totalWordCount\":10,\"hitCounts\":[1]}}]}}");
+            Mock<IDocumentContainer> container = new Mock<IDocumentContainer>(MockBehavior.Strict);
+            container
+                .Setup(value => value.MonadicQueryAsync(
+                    It.IsAny<SqlQuerySpec>(), It.IsAny<FeedRangeState<QueryState>>(), It.IsAny<QueryExecutionOptions>(), It.IsAny<ITrace>(), It.IsAny<CancellationToken>()))
+                .Returns((SqlQuerySpec query, FeedRangeState<QueryState> _, QueryExecutionOptions _, ITrace _, CancellationToken _) =>
+                {
+                    bool isStatisticsQuery = query.QueryText == plan.GlobalStatisticsQuery;
+                    if (isStatisticsQuery)
+                    {
+                        Interlocked.Increment(ref statisticsRequestCount);
+                    }
+                    else
+                    {
+                        componentQueries.Add(query.QueryText);
+                    }
+
+                    return Task.FromResult(TryCatch<QueryPage>.FromResult(new QueryPage(
+                        documents: isStatisticsQuery ? new List<CosmosElement> { statistics } : new List<CosmosElement>(),
+                        requestCharge: 1,
+                        activityId: "activity",
+                        cosmosQueryExecutionInfo: null,
+                        distributionPlanSpec: null,
+                        disallowContinuationTokenMessage: null,
+                        additionalHeaders: null,
+                        state: null,
+                        streaming: true)));
+                });
+
+            TryCatch<IQueryPipelineStage> created = PipelineFactory.MonadicCreate(
+                documentContainer: container.Object,
+                sqlQuerySpec: new SqlQuerySpec("SELECT * FROM c"),
+                targetRanges: targetRanges,
+                partitionKey: testCase.PartitionKey,
+                queryInfo: null,
+                hybridSearchQueryInfo: plan,
+                maxItemCount: 10,
+                containerQueryProperties: CreateContainerProperties("rid", "etag", partitionKeyPaths, testCase.PartitionKey),
+                allRanges: targetRanges,
+                isContinuationExpected: false,
+                maxConcurrency: 1,
+                fullTextScoreScope: testCase.Scope,
+                requestContinuationToken: null,
+                statisticsCacheFactory: cacheFactory);
+            created.ThrowIfFailed();
+
+            using Cosmos.Tracing.Trace trace = Cosmos.Tracing.Trace.GetRootTrace(testCase.Name);
+            await using (IQueryPipelineStage pipeline = created.Result)
+            {
+                while (await pipeline.MoveNextAsync(trace, CancellationToken.None))
+                {
+                    pipeline.Current.ThrowIfFailed();
+                }
+            }
+
+            trace.SetWalkingStateRecursively();
+            trace.Data.TryGetValue("Hybrid Search Statistics Cache", out object traceDatum);
+            string[] scoredQueries = componentQueries.Distinct().ToArray();
+            CollectionAssert.AreEqual(new[] { $"SELECT {testCase.ScoredCount} FROM c" }, scoredQueries, $"{testCase.Name}: {string.Join("; ", scoredQueries)}");
+            Assert.AreEqual(testCase.Trace, traceDatum, testCase.Name);
+            Assert.AreEqual(testCase.Trace == "Hit" ? 0 : targetRanges.Count, statisticsRequestCount, testCase.Name);
+        }
+
+        private sealed class CachedCountTestCase
+        {
+            public string Name { get; set; }
+
+            public FullTextScoreScope Scope { get; set; } = FullTextScoreScope.Local;
+
+            public Cosmos.PartitionKey? PartitionKey { get; set; }
+
+            public IReadOnlyList<FeedRangeEpk> TargetRanges { get; set; }
+
+            public long BackendCount { get; set; }
+
+            public long ScoredCount { get; set; }
+
+            public string Trace { get; set; }
         }
 
         private readonly struct ScopeTestCase
@@ -555,7 +705,11 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             };
         }
 
-        private static ContainerQueryProperties CreateContainerProperties(string resourceId, string etag, string[] partitionKeyPaths)
+        private static ContainerQueryProperties CreateContainerProperties(
+            string resourceId,
+            string etag,
+            string[] partitionKeyPaths,
+            Cosmos.PartitionKey? partitionKey = null)
         {
             PartitionKeyDefinition partitionKeyDefinition = new PartitionKeyDefinition
             {
@@ -564,8 +718,18 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 Version = Documents.PartitionKeyDefinitionVersion.V2,
             };
 
+            // Mirrors CosmosQueryClientCore.GetCachedContainerQueryPropertiesAsync.
+            List<Range<string>> effectiveRanges = partitionKey.HasValue && !partitionKey.Value.IsNone
+                ? new List<Range<string>>
+                {
+                    PartitionKeyInternal.GetEffectivePartitionKeyRange(
+                        partitionKeyDefinition,
+                        new Range<PartitionKeyInternal>(partitionKey.Value.InternalKey, partitionKey.Value.InternalKey, true, true)),
+                }
+                : null;
+
             return new ContainerQueryProperties(
-                resourceId, etag, null, partitionKeyDefinition,
+                resourceId, etag, effectiveRanges, partitionKeyDefinition,
                 null, Cosmos.GeospatialType.Geography, useLengthAwareRangeComparer: false, Array.Empty<ISecondaryIndexMetadata>());
         }
 

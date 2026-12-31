@@ -21,6 +21,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
     using Microsoft.Azure.Cosmos.Query.Core.QueryPlan;
     using Microsoft.Azure.Cosmos.Tracing;
     using Microsoft.Azure.Documents;
+    using StatisticsTargetRanges = Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch.HybridSearchStatisticsCacheKey.StatisticsTargetRanges;
 
     internal class HybridSearchCrossPartitionQueryPipelineStage : IQueryPipelineStage
     {
@@ -39,6 +40,9 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
         private readonly string containerETag;
 
         private readonly HybridSearchStatisticsCache statisticsCache;
+
+        // Null for Global statistics.
+        private readonly StatisticsTargetRanges cachedStatisticsRanges;
 
         private readonly HybridSearchQueryInfo hybridSearchQueryInfo;
 
@@ -74,6 +78,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             string containerResourceId,
             string containerETag,
             HybridSearchStatisticsCache statisticsCache,
+            StatisticsTargetRanges cachedStatisticsRanges,
             HybridSearchQueryInfo hybridSearchQueryInfo,
             HybridSearchComponentPipelineFactory pipelineFactory,
             int pageSize,
@@ -85,6 +90,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             this.containerResourceId = containerResourceId;
             this.containerETag = containerETag;
             this.statisticsCache = statisticsCache ?? throw new ArgumentNullException(nameof(statisticsCache));
+            this.cachedStatisticsRanges = cachedStatisticsRanges;
             this.hybridSearchQueryInfo = hybridSearchQueryInfo ?? throw new ArgumentNullException(nameof(hybridSearchQueryInfo));
             this.pipelineFactory = pipelineFactory ?? throw new ArgumentNullException(nameof(pipelineFactory));
             this.pageSize = pageSize;
@@ -184,11 +190,20 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                     Math.Min(MaximumPageSize, maxItemCount) :
                     MaximumPageSize;
 
+            (HybridSearchStatisticsCache statisticsCache, StatisticsTargetRanges cachedStatisticsRanges) = BindStatisticsCache(
+                statisticsCacheFactory,
+                fullTextScoreScope,
+                queryInfo,
+                targetRanges,
+                partitionKey,
+                containerQueryProperties);
+
             return TryCatch<IQueryPipelineStage>.FromResult(
                 new HybridSearchCrossPartitionQueryPipelineStage(
                     containerQueryProperties.ResourceId,
                     containerQueryProperties.ETag,
-                    GetStatisticsCache(statisticsCacheFactory, fullTextScoreScope, queryInfo, partitionKey, containerQueryProperties),
+                    statisticsCache,
+                    cachedStatisticsRanges,
                     queryInfo,
                     ComponentPipelineFactory,
                     pageSize,
@@ -198,27 +213,36 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                     queryPipelineStages));
         }
 
-        private static HybridSearchStatisticsCache GetStatisticsCache(
+        private static (HybridSearchStatisticsCache cache, StatisticsTargetRanges cachedRanges) BindStatisticsCache(
             HybridSearchStatisticsCacheFactory statisticsCacheFactory,
             Cosmos.FullTextScoreScope fullTextScoreScope,
             HybridSearchQueryInfo queryInfo,
+            IReadOnlyList<FeedRangeEpk> targetRanges,
             Cosmos.PartitionKey? partitionKey,
             ContainerQueryProperties containerQueryProperties)
         {
             HybridSearchStatisticsCache noOpCache = HybridSearchStatisticsCache.GetNoOpImpl();
             HybridSearchStatisticsCache statisticsCache = statisticsCacheFactory.GetCache(fullTextScoreScope, queryInfo);
-            if (statisticsCache == noOpCache || !partitionKey.HasValue)
+            if (statisticsCache == noOpCache)
             {
-                return statisticsCache;
+                return (noOpCache, null);
             }
 
-            // Statistics requests carry a partial hierarchical partition key even when they target every partition,
-            // so the counts cover only that prefix and must not be shared as container-wide statistics.
-            bool isPartialPartitionKey = FeedRangeEpk.TryCreateFromPartialPartitionKey(
+            // Statistics requests carry a partial hierarchical partition key even when they target whole partitions,
+            // so the counts cover only that prefix.
+            FeedRangeEpk prefixRange = null;
+            bool isPartialPartitionKey = partitionKey.HasValue && FeedRangeEpk.TryCreateFromPartialPartitionKey(
                 new FeedRangePartitionKey(partitionKey.Value),
                 containerQueryProperties.PartitionKeyDefinition,
-                out _);
-            return isPartialPartitionKey ? noOpCache : statisticsCache;
+                out prefixRange);
+
+            if (fullTextScoreScope == Cosmos.FullTextScoreScope.Local)
+            {
+                return (statisticsCache, new StatisticsTargetRanges(isPartialPartitionKey ? new[] { prefixRange } : targetRanges));
+            }
+
+            // Counts for one prefix must not be shared as container-wide statistics.
+            return (isPartialPartitionKey ? noOpCache : statisticsCache, null);
         }
 
         public ValueTask DisposeAsync()
@@ -255,7 +279,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
         private async ValueTask<bool> MoveNextAsync_GatherGlobalStatisticsAsync(ITrace trace, CancellationToken cancellationToken)
         {
-            if (this.statisticsCache.TryGet(this.containerResourceId, this.containerETag, this.hybridSearchQueryInfo, trace, out GlobalFullTextSearchStatistics cachedStatistics))
+            if (this.statisticsCache.TryGet(this.containerResourceId, this.containerETag, this.hybridSearchQueryInfo, this.cachedStatisticsRanges, trace, out GlobalFullTextSearchStatistics cachedStatistics))
             {
                 // The statistics pipeline is never moved on a hit, so no statistics request is issued.
                 if (!this.TryCreateComponentPipelines(cachedStatistics))
@@ -281,7 +305,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
             }
 
             (GlobalFullTextSearchStatistics statistics, QueryPage queryPage) = tryGatherStatistics.Result;
-            this.statisticsCache.TryAdd(this.containerResourceId, this.containerETag, this.hybridSearchQueryInfo, statistics, collectionStartedAt);
+            this.statisticsCache.TryAdd(this.containerResourceId, this.containerETag, this.hybridSearchQueryInfo, this.cachedStatisticsRanges, statistics, collectionStartedAt);
 
             if (!this.TryCreateComponentPipelines(statistics))
             {
