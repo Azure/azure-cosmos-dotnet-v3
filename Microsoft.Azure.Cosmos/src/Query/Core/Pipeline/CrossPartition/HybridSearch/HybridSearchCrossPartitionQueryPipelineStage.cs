@@ -188,7 +188,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 new HybridSearchCrossPartitionQueryPipelineStage(
                     containerQueryProperties.ResourceId,
                     containerQueryProperties.ETag,
-                    statisticsCacheFactory.GetCache(fullTextScoreScope, queryInfo),
+                    GetStatisticsCache(statisticsCacheFactory, fullTextScoreScope, queryInfo, partitionKey, containerQueryProperties),
                     queryInfo,
                     ComponentPipelineFactory,
                     pageSize,
@@ -196,6 +196,29 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                     state,
                     globalStatisticsPipeline,
                     queryPipelineStages));
+        }
+
+        private static HybridSearchStatisticsCache GetStatisticsCache(
+            HybridSearchStatisticsCacheFactory statisticsCacheFactory,
+            Cosmos.FullTextScoreScope fullTextScoreScope,
+            HybridSearchQueryInfo queryInfo,
+            Cosmos.PartitionKey? partitionKey,
+            ContainerQueryProperties containerQueryProperties)
+        {
+            HybridSearchStatisticsCache noOpCache = HybridSearchStatisticsCache.GetNoOpImpl();
+            HybridSearchStatisticsCache statisticsCache = statisticsCacheFactory.GetCache(fullTextScoreScope, queryInfo);
+            if (statisticsCache == noOpCache || !partitionKey.HasValue)
+            {
+                return statisticsCache;
+            }
+
+            // Statistics requests carry a partial hierarchical partition key even when they target every partition,
+            // so the counts cover only that prefix and must not be shared as container-wide statistics.
+            bool isPartialPartitionKey = FeedRangeEpk.TryCreateFromPartialPartitionKey(
+                new FeedRangePartitionKey(partitionKey.Value),
+                containerQueryProperties.PartitionKeyDefinition,
+                out _);
+            return isPartialPartitionKey ? noOpCache : statisticsCache;
         }
 
         public ValueTask DisposeAsync()

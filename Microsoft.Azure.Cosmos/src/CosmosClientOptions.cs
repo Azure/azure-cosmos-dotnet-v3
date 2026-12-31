@@ -651,7 +651,8 @@ namespace Microsoft.Azure.Cosmos
         /// <para>
         /// Age is measured from the start of statistics collection and applies independently to each cached document,
         /// word, and term-hit count. The cache applies only to
-        /// <see cref="FullTextScoreScope.Global"/>. Changes after the client is created have no effect.
+        /// <see cref="FullTextScoreScope.Global"/>, and is not used by queries that specify a partial hierarchical
+        /// partition key. Changes after the client is created have no effect.
         /// </para>
         /// <para>
         /// Reused statistics may not reflect recent writes, regardless of the consistency level or session token,

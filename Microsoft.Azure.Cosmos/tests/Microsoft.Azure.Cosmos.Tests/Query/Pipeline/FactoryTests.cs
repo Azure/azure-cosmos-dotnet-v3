@@ -407,6 +407,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
         [TestMethod]
         public async Task PipelineFactoryBindsOnlyEligibleGlobalStatistics()
         {
+            string[] hierarchicalPaths = { "/tenant", "/user", "/session" };
             List<CacheBindingTestCase> testCases = new List<CacheBindingTestCase>
             {
                 new CacheBindingTestCase { Name = "Global", ExpectedCache = true },
@@ -417,6 +418,14 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 new CacheBindingTestCase { Name = "Missing metadata", MetadataPresent = false },
                 new CacheBindingTestCase { Name = "Missing RID", ResourceId = null, ExpectedCache = true },
                 new CacheBindingTestCase { Name = "Missing ETag", ETag = null, ExpectedCache = true },
+                new CacheBindingTestCase { Name = "Global with a partition key", PartitionKey = new Cosmos.PartitionKey("tenant"), ExpectedCache = true },
+
+                // Statistics requests for a partial key count only that prefix, so they cannot be shared as Global statistics.
+                new CacheBindingTestCase { Name = "Global with a one-level prefix", PartitionKeyPaths = hierarchicalPaths, PartitionKey = new PartitionKeyBuilder().Add("tenant").Build() },
+                new CacheBindingTestCase { Name = "Global with a two-level prefix", PartitionKeyPaths = hierarchicalPaths, PartitionKey = new PartitionKeyBuilder().Add("tenant").Add("user").Build() },
+                new CacheBindingTestCase { Name = "Global with a full hierarchical key", PartitionKeyPaths = hierarchicalPaths, PartitionKey = new PartitionKeyBuilder().Add("tenant").Add("user").Add("session").Build(), ExpectedCache = true },
+                new CacheBindingTestCase { Name = "Global over a hierarchical container", PartitionKeyPaths = hierarchicalPaths, ExpectedCache = true },
+                new CacheBindingTestCase { Name = "Global with a none key", PartitionKeyPaths = hierarchicalPaths, PartitionKey = Cosmos.PartitionKey.None, ExpectedCache = true },
             };
 
             for (int index = 0; index < testCases.Count; index++)
@@ -439,7 +448,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 plan.FullTextSearchTerms = null;
             }
 
-            ContainerQueryProperties properties = CreateContainerProperties(testCase.ResourceId, testCase.ETag);
+            ContainerQueryProperties properties = CreateContainerProperties(testCase.ResourceId, testCase.ETag, testCase.PartitionKeyPaths);
             IReadOnlyList<FeedRangeEpk> targetRanges = testCase.NarrowTargetRange
                 ? new[] { new FeedRangeEpk(new Range<string>("10", "20", isMinInclusive: true, isMaxInclusive: false)) }
                 : new[] { FeedRangeEpk.FullRange };
@@ -448,7 +457,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 documentContainer: container.Object,
                 sqlQuerySpec: new SqlQuerySpec("SELECT * FROM c"),
                 targetRanges: targetRanges,
-                partitionKey: null,
+                partitionKey: testCase.PartitionKey,
                 queryInfo: null,
                 hybridSearchQueryInfo: plan,
                 maxItemCount: 10,
@@ -515,12 +524,17 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
 
             public bool NarrowTargetRange { get; set; }
 
+            public string[] PartitionKeyPaths { get; set; } = { "/pk" };
+
+            public Cosmos.PartitionKey? PartitionKey { get; set; }
+
             public bool ExpectedCache { get; set; }
 
             public override string ToString() =>
                 $"{this.Name}: Scope={this.Scope}, RID={this.ResourceId ?? "<null>"}, ETag={this.ETag ?? "<null>"}, " +
                 $"Enabled={this.CacheEnabled}, Required={this.RequiresStatistics}, Metadata={this.MetadataPresent}, " +
-                $"NarrowRange={this.NarrowTargetRange}, ExpectedCache={this.ExpectedCache}";
+                $"NarrowRange={this.NarrowTargetRange}, Paths={string.Join(",", this.PartitionKeyPaths)}, " +
+                $"PartitionKey={this.PartitionKey?.ToString() ?? "<null>"}, ExpectedCache={this.ExpectedCache}";
         }
 
         private static HybridSearchQueryInfo CreateHybridPlan()
@@ -541,10 +555,17 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
             };
         }
 
-        private static ContainerQueryProperties CreateContainerProperties(string resourceId, string etag)
+        private static ContainerQueryProperties CreateContainerProperties(string resourceId, string etag, string[] partitionKeyPaths)
         {
+            PartitionKeyDefinition partitionKeyDefinition = new PartitionKeyDefinition
+            {
+                Paths = new Collection<string>(partitionKeyPaths),
+                Kind = partitionKeyPaths.Length > 1 ? PartitionKind.MultiHash : PartitionKind.Hash,
+                Version = Documents.PartitionKeyDefinitionVersion.V2,
+            };
+
             return new ContainerQueryProperties(
-                resourceId, etag, null, new PartitionKeyDefinition { Paths = new Collection<string> { "/pk" }, Kind = PartitionKind.Hash },
+                resourceId, etag, null, partitionKeyDefinition,
                 null, Cosmos.GeospatialType.Geography, useLengthAwareRangeComparer: false, Array.Empty<ISecondaryIndexMetadata>());
         }
 
