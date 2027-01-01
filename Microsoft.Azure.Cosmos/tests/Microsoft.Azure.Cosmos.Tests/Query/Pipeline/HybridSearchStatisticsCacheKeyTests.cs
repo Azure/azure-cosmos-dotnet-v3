@@ -6,6 +6,7 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
 {
     using System;
     using System.Collections.Generic;
+    using System.Reflection;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Key = Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch.HybridSearchStatisticsCacheKey;
 
@@ -138,6 +139,170 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
                 Key.CreateDocumentPathTermHitCount("rid", "etag", path, "run", null),
                 Key.CreateDocumentPathTermHitCount("rid", "etag", path, "run", null),
                 "A null distance is optional.");
+        }
+
+        [DataTestMethod]
+        [DataRow(0)]
+        [DataRow(1)]
+        [DataRow(2)]
+        public void EveryKindIncludesNormalizedStatisticsTargetRanges(int kind)
+        {
+            Key.StatisticsTargetRanges split = new (new[]
+            {
+                CreateRange("BB", "FF"),
+                CreateRange("", "AA"),
+                CreateRange("AA", "BB"),
+            });
+            Key merged = CreateRangeScopedKey(kind, new Key.StatisticsTargetRanges(new[] { FeedRangeEpk.FullRange }));
+            Key equivalent = CreateRangeScopedKey(kind, split);
+            Assert.AreEqual(merged, equivalent);
+            Assert.AreEqual(merged.GetHashCode(), equivalent.GetHashCode());
+
+            Key[] globalKeys =
+            {
+                Key.CreateTotalDocumentCount("rid", "etag"),
+                Key.CreateDocumentPathWordCount("rid", "etag", new[] { "text" }),
+                Key.CreateDocumentPathTermHitCount("rid", "etag", new[] { "text" }, "run", null),
+            };
+            Assert.AreEqual(globalKeys[kind], CreateRangeScopedKey(kind, null));
+            Assert.AreEqual(globalKeys[kind].GetHashCode(), CreateRangeScopedKey(kind, null).GetHashCode());
+            Assert.AreNotEqual(globalKeys[kind], merged);
+            Assert.AreNotEqual(merged, CreateRangeScopedKey(kind, new Key.StatisticsTargetRanges(new[] { CreateRange("0", "FF") })));
+            Assert.AreNotEqual(merged, CreateRangeScopedKey(kind, new Key.StatisticsTargetRanges(new[] { CreateRange("", "AA") })));
+            Assert.AreNotEqual(merged, CreateRangeScopedKey(kind, new Key.StatisticsTargetRanges(new[] { CreateRange("", "FF", isMaxInclusive: true) })));
+
+            Key gapped = CreateRangeScopedKey(kind, new Key.StatisticsTargetRanges(new[] { CreateRange("", "AA"), CreateRange("BB", "FF") }));
+            Assert.AreNotEqual(merged, gapped);
+            Dictionary<Key, int> values = new (new CollidingComparer())
+            {
+                [globalKeys[kind]] = 1,
+                [merged] = 2,
+                [gapped] = 3,
+            };
+            Assert.AreEqual(3, values.Count);
+            Assert.AreEqual(1, values[CreateRangeScopedKey(kind, null)]);
+            Assert.AreEqual(2, values[equivalent]);
+            Assert.AreEqual(3, values[CreateRangeScopedKey(kind, new Key.StatisticsTargetRanges(new[] { CreateRange("BB", "FF"), CreateRange("", "AA") }))]);
+        }
+
+        [TestMethod]
+        public void NormalizationPreservesGapsAndExactBoundaries()
+        {
+            Key.StatisticsTargetRanges split = new (new[]
+            {
+                CreateRange("DD", "FF"),
+                CreateRange("AA", "BB"),
+                CreateRange("CC", "DD"),
+                CreateRange("0", "AA"),
+            });
+            Key.StatisticsTargetRanges merged = new (new[] { CreateRange("0", "BB"), CreateRange("CC", "FF") });
+            Assert.AreEqual(merged, split);
+            Assert.AreEqual(merged.GetHashCode(), split.GetHashCode());
+            Assert.AreNotEqual(merged, new Key.StatisticsTargetRanges(new[] { CreateRange("0", "FF") }));
+            Assert.AreNotEqual(merged, new Key.StatisticsTargetRanges(new[] { CreateRange("00", "BB"), CreateRange("CC", "FF") }));
+            Assert.AreNotEqual(merged, new Key.StatisticsTargetRanges(new[] { CreateRange("0", "BB"), CreateRange("cc", "ff") }));
+        }
+
+        [DataTestMethod]
+        [DataRow(0)]
+        [DataRow(1)]
+        [DataRow(2)]
+        public void RangeHashCollisionsCompareFullIdentity(int kind)
+        {
+            Key.StatisticsTargetRanges first = new (new[] { CreateRange("0", "AA"), CreateRange("BB", "FF") });
+            Key.StatisticsTargetRanges second = new (new[] { CreateRange("0", "AA"), CreateRange("CC", "FF") });
+            FieldInfo hashCodeField = typeof(Key.StatisticsTargetRanges).GetField("hashCode", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.IsNotNull(hashCodeField);
+            hashCodeField.SetValue(second, first.GetHashCode());
+
+            Key firstKey = CreateRangeScopedKey(kind, first);
+            Key secondKey = CreateRangeScopedKey(kind, second);
+            Assert.AreEqual(firstKey.GetHashCode(), secondKey.GetHashCode());
+            Assert.AreNotEqual(first, second);
+            Assert.AreNotEqual(firstKey, secondKey);
+            Dictionary<Key, int> values = new () { [firstKey] = 1, [secondKey] = 2 };
+            Assert.AreEqual(2, values.Count);
+            Assert.AreEqual(1, values[firstKey]);
+            Assert.AreEqual(2, values[secondKey]);
+        }
+
+        [TestMethod]
+        public void NonCoalescibleRangesRetainExactIdentity()
+        {
+            (string Name, FeedRangeEpk Range)[] cases =
+            {
+                ("Duplicate", CreateRange("10", "20")),
+                ("Overlap", CreateRange("18", "FF")),
+                ("Inclusive upper bound", CreateRange("20", "FF", isMaxInclusive: true)),
+                ("Empty interval", CreateRange("30", "30")),
+                ("Reversed interval", CreateRange("40", "30")),
+            };
+
+            foreach ((string name, FeedRangeEpk range) in cases)
+            {
+                this.TestContext.WriteLine(name);
+                FeedRangeEpk[] input = { CreateRange("0", "10"), CreateRange("10", "20"), range };
+                Key.StatisticsTargetRanges identity = new (input);
+                Array.Reverse(input);
+                Key.StatisticsTargetRanges reordered = new (input);
+                Assert.AreEqual(identity, reordered, name);
+                Assert.AreEqual(identity.GetHashCode(), reordered.GetHashCode(), name);
+                Assert.AreNotEqual(identity, new Key.StatisticsTargetRanges(new[] { CreateRange("0", "20"), range }), name);
+                Assert.AreNotEqual(identity, new Key.StatisticsTargetRanges(new[] { CreateRange("0", "FF") }), name);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(0)]
+        [DataRow(1)]
+        [DataRow(2)]
+        public void RangeIdentitySnapshotsTheInputWithoutMutatingIt(int kind)
+        {
+            FeedRangeEpk[] original = { CreateRange("AA", "FF"), CreateRange("", "AA") };
+            List<FeedRangeEpk> input = new (original);
+            Key key = CreateRangeScopedKey(kind, new Key.StatisticsTargetRanges(input));
+            int hashCode = key.GetHashCode();
+            Dictionary<Key, int> values = new () { [key] = 42 };
+            CollectionAssert.AreEqual(original, input);
+
+            input.Clear();
+            input.Add(CreateRange("", "AA"));
+
+            Assert.AreEqual(hashCode, key.GetHashCode());
+            Assert.AreEqual(42, values[CreateRangeScopedKey(kind, new Key.StatisticsTargetRanges(new[] { FeedRangeEpk.FullRange }))]);
+            Assert.AreNotEqual(key, CreateRangeScopedKey(kind, new Key.StatisticsTargetRanges(input)));
+        }
+
+        [TestMethod]
+        public void RangeIdentityRejectsNullInputsAndKeepsEmptyLocalDistinctFromGlobal()
+        {
+            ArgumentNullException nullList = Assert.ThrowsException<ArgumentNullException>(() => new Key.StatisticsTargetRanges(null));
+            Assert.AreEqual("ranges", nullList.ParamName);
+            ArgumentException nullElement = Assert.ThrowsException<ArgumentException>(() => new Key.StatisticsTargetRanges(new FeedRangeEpk[] { null }));
+            Assert.AreEqual("ranges", nullElement.ParamName);
+
+            Key.StatisticsTargetRanges empty = new (Array.Empty<FeedRangeEpk>());
+            Assert.AreEqual(empty, new Key.StatisticsTargetRanges(new List<FeedRangeEpk>()));
+            Assert.AreEqual(empty.GetHashCode(), new Key.StatisticsTargetRanges(Array.Empty<FeedRangeEpk>()).GetHashCode());
+            Assert.IsFalse(empty.Equals(null));
+            Assert.IsFalse(empty.Equals(new object()));
+            Assert.AreNotEqual(Key.CreateTotalDocumentCount("rid", "etag"), Key.CreateTotalDocumentCount("rid", "etag", empty));
+        }
+
+        private static FeedRangeEpk CreateRange(string min, string max, bool isMaxInclusive = false)
+        {
+            return new FeedRangeEpk(new Documents.Routing.Range<string>(min, max, isMinInclusive: true, isMaxInclusive: isMaxInclusive));
+        }
+
+        private static Key CreateRangeScopedKey(int kind, Key.StatisticsTargetRanges ranges)
+        {
+            return kind switch
+            {
+                0 => Key.CreateTotalDocumentCount("rid", "etag", ranges),
+                1 => Key.CreateDocumentPathWordCount("rid", "etag", new[] { "text" }, ranges),
+                2 => Key.CreateDocumentPathTermHitCount("rid", "etag", new[] { "text" }, "run", null, ranges),
+                _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+            };
         }
 
         private readonly struct NullArgumentTestCase

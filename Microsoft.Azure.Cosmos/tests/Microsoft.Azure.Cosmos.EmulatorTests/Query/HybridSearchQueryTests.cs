@@ -676,26 +676,11 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 new StatisticsCacheCase("Regrouped components", cached, regroupedQuery, FullTextScoreScope.Global, expectHit: true),
                 new StatisticsCacheCase("Subset of paths and terms", cached, subsetQuery, FullTextScoreScope.Global, expectHit: true),
                 new StatisticsCacheCase("Local after Global warm-up", cached, rankQuery, FullTextScoreScope.Local, expectHit: false),
+                new StatisticsCacheCase("Repeated Local query", cached, rankQuery, FullTextScoreScope.Local, expectHit: true),
                 new StatisticsCacheCase("Separate client", otherCached, rankQuery, FullTextScoreScope.Global, expectHit: false),
             };
 
-            for (int index = 0; index < cases.Count; index++)
-            {
-                StatisticsCacheCase testCase = cases[index];
-                Trace.WriteLine($"Case: {testCase.Name}");
-
-                StatisticsCacheRun expected = await uncached.RunAsync(container, testCase.Query, testCase.Scope);
-                StatisticsCacheRun actual = await testCase.Client.RunAsync(container, testCase.Query, testCase.Scope);
-
-                Assert.IsTrue(expected.StatisticsRequestCount > 0, testCase.Name);
-                Assert.AreEqual(testCase.ExpectHit ? 0 : expected.StatisticsRequestCount, actual.StatisticsRequestCount, testCase.Name);
-                CollectionAssert.AreEqual(expected.Indices, actual.Indices, testCase.Name);
-                Assert.AreEqual(
-                    testCase.ExpectHit ? expected.RequestCharge - expected.StatisticsRequestCharge : expected.RequestCharge,
-                    actual.RequestCharge,
-                    0.01,
-                    testCase.Name);
-            }
+            await VerifyStatisticsCacheCasesAsync(container, uncached, cases);
 
             // Writes do not invalidate cached counts; reusing them within the configured age is accepted staleness.
             await container.CreateItemAsync(
@@ -704,6 +689,97 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
             StatisticsCacheRun afterWrite = await cached.RunAsync(container, rankQuery, FullTextScoreScope.Global);
             Assert.AreEqual(0, afterWrite.StatisticsRequestCount, "After write");
         }
+
+        [TestMethod]
+        public async Task StatisticsCacheSeparatesHierarchicalPartitionKeyPrefixesTests()
+        {
+            // Each tenant has one document with its rare word, which must rank first. The words are reversed between tenants,
+            // so scoring a tenant with the other tenant's statistics, or with both tenants' statistics, ranks a different document first.
+            const int documentsPerTenant = 20;
+            List<string> documents = new List<string>();
+            foreach ((string tenant, int firstIndex, string rareWord, string commonWord) in new[]
+            {
+                ("contoso", 0, "refund", "invoice"),
+                ("fabrikam", 100, "invoice", "refund"),
+            })
+            {
+                for (int offset = 0; offset < documentsPerTenant; offset++)
+                {
+                    string word = offset == 0 ? rareWord : commonWord;
+                    documents.Add($@"{{""tenant"":""{tenant}"",""user"":""user{offset % 2}"",""session"":""{offset}"",""index"":{firstIndex + offset},""text"":""{word} report""}}");
+                }
+            }
+
+            // A single partition gives every prefix the same physical target range.
+            await this.CreateIngestQueryDeleteAsync(
+                connectionModes: ConnectionModes.Direct,
+                collectionTypes: CollectionTypes.SinglePartition,
+                documents: documents,
+                query: (container, _) => RunHierarchicalStatisticsCacheTestsAsync(container),
+                partitionKeyDefinition: new Documents.PartitionKeyDefinition
+                {
+                    Paths = new Collection<string> { "/tenant", "/user", "/session" },
+                    Kind = Documents.PartitionKind.MultiHash,
+                    Version = Documents.PartitionKeyDefinitionVersion.V2,
+                },
+                indexingPolicy: CompositeIndexPolicy);
+        }
+
+        private static async Task RunHierarchicalStatisticsCacheTestsAsync(Container container)
+        {
+            const string query = @"
+                SELECT TOP 1 c.index AS Index, c.text AS Text
+                FROM c
+                ORDER BY RANK FullTextScore(c.text, 'invoice', 'refund')";
+            PartitionKey contoso = new PartitionKeyBuilder().Add("contoso").Build();
+            PartitionKey contosoUser = new PartitionKeyBuilder().Add("contoso").Add("user0").Build();
+            PartitionKey fabrikam = new PartitionKeyBuilder().Add("fabrikam").Build();
+
+            using StatisticsCacheClient uncached = new StatisticsCacheClient(null);
+            using StatisticsCacheClient cached = new StatisticsCacheClient(TimeSpan.FromMinutes(10));
+
+            await VerifyStatisticsCacheCasesAsync(container, uncached, new List<StatisticsCacheCase>
+            {
+                new StatisticsCacheCase("Local prefix", cached, query, FullTextScoreScope.Local, expectHit: false, contoso, expectedFirstIndex: 0),
+                new StatisticsCacheCase("Local, other prefix", cached, query, FullTextScoreScope.Local, expectHit: false, fabrikam, expectedFirstIndex: 100),
+                new StatisticsCacheCase("Local, longer prefix", cached, query, FullTextScoreScope.Local, expectHit: false, contosoUser, expectedFirstIndex: 0),
+                new StatisticsCacheCase("Repeated Local prefix", cached, query, FullTextScoreScope.Local, expectHit: true, contoso, expectedFirstIndex: 0),
+                new StatisticsCacheCase("Repeated Local, other prefix", cached, query, FullTextScoreScope.Local, expectHit: true, fabrikam, expectedFirstIndex: 100),
+                new StatisticsCacheCase("Global prefix", cached, query, FullTextScoreScope.Global, expectHit: false, contoso),
+                new StatisticsCacheCase("Global after Global prefix", cached, query, FullTextScoreScope.Global, expectHit: false),
+                new StatisticsCacheCase("Repeated Global prefix", cached, query, FullTextScoreScope.Global, expectHit: false, contoso),
+                new StatisticsCacheCase("Repeated Global", cached, query, FullTextScoreScope.Global, expectHit: true),
+            });
+        }
+
+        private static async Task VerifyStatisticsCacheCasesAsync(
+            Container container,
+            StatisticsCacheClient uncached,
+            IReadOnlyList<StatisticsCacheCase> cases)
+        {
+            foreach (StatisticsCacheCase testCase in cases)
+            {
+                Trace.WriteLine($"Case: {testCase.Name}");
+
+                StatisticsCacheRun expected = await uncached.RunAsync(container, testCase.Query, testCase.Scope, testCase.PartitionKey);
+                StatisticsCacheRun actual = await testCase.Client.RunAsync(container, testCase.Query, testCase.Scope, testCase.PartitionKey);
+
+                Assert.IsTrue(expected.StatisticsRequestCount > 0, testCase.Name);
+                if (testCase.ExpectedFirstIndex.HasValue)
+                {
+                    Assert.AreEqual(testCase.ExpectedFirstIndex.Value, expected.Indices.First(), $"{testCase.Name}: uncached");
+                }
+
+                CollectionAssert.AreEqual(expected.Indices, actual.Indices, $"{testCase.Name}: expected [{string.Join(",", expected.Indices)}], actual [{string.Join(",", actual.Indices)}]");
+                Assert.AreEqual(testCase.ExpectHit ? 0 : expected.StatisticsRequestCount, actual.StatisticsRequestCount, testCase.Name);
+                Assert.AreEqual(
+                    testCase.ExpectHit ? expected.RequestCharge - expected.StatisticsRequestCharge : expected.RequestCharge,
+                    actual.RequestCharge,
+                    0.01,
+                    testCase.Name);
+            }
+        }
+
         private async Task RunTests(
             IEnumerable<SanityTestCase> testCases,
             bool enableFullTextPreviewFeatures = false,
@@ -1117,13 +1193,22 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
 
         private sealed class StatisticsCacheCase
         {
-            public StatisticsCacheCase(string name, StatisticsCacheClient client, string query, FullTextScoreScope scope, bool expectHit)
+            public StatisticsCacheCase(
+                string name,
+                StatisticsCacheClient client,
+                string query,
+                FullTextScoreScope scope,
+                bool expectHit,
+                PartitionKey? partitionKey = null,
+                int? expectedFirstIndex = null)
             {
                 this.Name = name;
                 this.Client = client;
                 this.Query = query;
                 this.Scope = scope;
                 this.ExpectHit = expectHit;
+                this.PartitionKey = partitionKey;
+                this.ExpectedFirstIndex = expectedFirstIndex;
             }
 
             public string Name { get; }
@@ -1135,6 +1220,10 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
             public FullTextScoreScope Scope { get; }
 
             public bool ExpectHit { get; }
+
+            public PartitionKey? PartitionKey { get; }
+
+            public int? ExpectedFirstIndex { get; }
         }
 
         private sealed class StatisticsCacheRun
@@ -1172,11 +1261,11 @@ namespace Microsoft.Azure.Cosmos.EmulatorTests.Query
                 this.client = SDK.EmulatorTests.TestCommon.CreateCosmosClient(options);
             }
 
-            public async Task<StatisticsCacheRun> RunAsync(Container container, string query, FullTextScoreScope scope)
+            public async Task<StatisticsCacheRun> RunAsync(Container container, string query, FullTextScoreScope scope, PartitionKey? partitionKey = null)
             {
                 this.counter.Reset();
                 Container handle = this.client.GetContainer(container.Database.Id, container.Id);
-                QueryRequestOptions requestOptions = new QueryRequestOptions { FullTextScoreScope = scope };
+                QueryRequestOptions requestOptions = new QueryRequestOptions { FullTextScoreScope = scope, PartitionKey = partitionKey };
 
                 List<int> indices = new List<int>();
                 double requestCharge = 0;

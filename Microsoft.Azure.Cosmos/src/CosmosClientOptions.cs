@@ -650,8 +650,13 @@ namespace Microsoft.Azure.Cosmos
         /// </para>
         /// <para>
         /// Age is measured from the start of statistics collection and applies independently to each cached document,
-        /// word, and term-hit count. The cache applies only to
-        /// <see cref="FullTextScoreScope.Global"/>. Changes after the client is created have no effect.
+        /// word, and term-hit count. Changes after the client is created have no effect.
+        /// </para>
+        /// <para>
+        /// The cache applies to both <see cref="FullTextScoreScope.Global"/> and <see cref="FullTextScoreScope.Local"/>, which never
+        /// share statistics. <see cref="FullTextScoreScope.Local"/> statistics are reused only by queries that target the same
+        /// partitions or the same partial hierarchical partition key. <see cref="FullTextScoreScope.Global"/> queries that specify a
+        /// partial hierarchical partition key do not use the cache.
         /// </para>
         /// <para>
         /// Reused statistics may not reflect recent writes, regardless of the consistency level or session token,
@@ -681,7 +686,13 @@ namespace Microsoft.Azure.Cosmos
         /// and each container revision uses one entry for its document count.
         /// </value>
         /// <remarks>
+        /// <para>
         /// When the limit is exceeded, the oldest statistics are evicted first. Concurrent queries can briefly exceed the limit.
+        /// </para>
+        /// <para>
+        /// <see cref="FullTextScoreScope.Local"/> statistics use separate entries for each distinct set of target partitions or partial
+        /// hierarchical partition key. Consider a higher limit for workloads that search many of them.
+        /// </para>
         /// </remarks>
         /// <exception cref="ArgumentOutOfRangeException">The value is not positive.</exception>
         public int FullTextStatisticsCacheMaxEntries

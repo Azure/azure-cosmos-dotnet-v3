@@ -223,6 +223,74 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
         }
 
         [TestMethod]
+        public void ScopesAndTargetRangesIsolateCounts()
+        {
+            Cache cache = Cache.Create(TimeSpan.FromMinutes(1), 9, () => TimeSpan.Zero);
+            HybridSearchQueryInfo plan = CreatePlan();
+            Assert.IsTrue(cache.TryAdd("rid", "etag", plan, Statistics(10, 100, 1), TimeSpan.Zero));
+            Assert.IsTrue(cache.TryAdd("rid", "etag", plan, Ranges(("", "FF")), Statistics(20, 200, 2), TimeSpan.Zero));
+            Assert.IsTrue(cache.TryAdd("rid", "etag", plan, Ranges(("", "AA"), ("BB", "FF")), Statistics(30, 300, 3), TimeSpan.Zero));
+            Assert.AreEqual(9, StoredCount(cache));
+
+            AssertCounts(cache, plan, null, 10, 100, 1);
+            AssertCounts(cache, plan, Ranges(("", "FF")), 20, 200, 2);
+            AssertCounts(cache, plan, Ranges(("BB", "FF"), ("", "AA")), 30, 300, 3);
+            Assert.IsFalse(cache.TryGet("rid", "other-etag", plan, Ranges(("", "FF")), NoOpTrace.Singleton, out _));
+            Assert.IsFalse(cache.TryGet("other-rid", "etag", plan, Ranges(("", "FF")), NoOpTrace.Singleton, out _));
+        }
+
+        [TestMethod]
+        public void EquivalentTargetRangesShareCountsAcrossSplitsAndMerges()
+        {
+            HybridSearchQueryInfo plan = CreatePlan("swim", "run");
+            HybridSearchStatisticsCacheKey.StatisticsTargetRanges merged = Ranges(("", "BB"), ("CC", "FF"));
+            HybridSearchStatisticsCacheKey.StatisticsTargetRanges split = Ranges(("AA", "BB"), ("DD", "FF"), ("", "AA"), ("CC", "DD"));
+
+            Cache beforeSplit = Cache.Create(TimeSpan.FromMinutes(1), 8, () => TimeSpan.Zero);
+            beforeSplit.TryAdd("rid", "etag", plan, merged, Statistics(10, 100, 2, 3), TimeSpan.Zero);
+            AssertCounts(beforeSplit, plan, split, 10, 100, 2, 3);
+            AssertCounts(beforeSplit, CreatePlan("run"), split, 10, 100, 3);
+
+            Cache beforeMerge = Cache.Create(TimeSpan.FromMinutes(1), 8, () => TimeSpan.Zero);
+            beforeMerge.TryAdd("rid", "etag", plan, split, Statistics(20, 200, 4, 5), TimeSpan.Zero);
+            AssertCounts(beforeMerge, plan, merged, 20, 200, 4, 5);
+            beforeMerge.TryAdd("rid", "etag", plan, merged, Statistics(30, 300, 6, 7), TimeSpan.Zero);
+            Assert.AreEqual(4, StoredCount(beforeMerge), "Equivalent ranges must reuse the same entries.");
+        }
+
+        [TestMethod]
+        public void PartialTargetRangeCoverageIsNotCombined()
+        {
+            Cache cache = Cache.Create(TimeSpan.FromMinutes(1), 9, () => TimeSpan.Zero);
+            HybridSearchQueryInfo plan = CreatePlan();
+            cache.TryAdd("rid", "etag", plan, Ranges(("", "AA")), Statistics(10, 100, 1), TimeSpan.Zero);
+            cache.TryAdd("rid", "etag", plan, Ranges(("AA", "FF")), Statistics(20, 200, 2), TimeSpan.Zero);
+            Assert.IsFalse(cache.TryGet("rid", "etag", plan, Ranges(("", "FF")), NoOpTrace.Singleton, out _), "Child counts must not be summed for a parent.");
+            Assert.IsFalse(cache.TryGet("rid", "etag", plan, Ranges(("", "80")), NoOpTrace.Singleton, out _), "A wider range must not answer for a narrower one.");
+        }
+
+        [TestMethod]
+        public void ScopesShareExpiryAndCapacityPolicies()
+        {
+            TestClock clock = new TestClock();
+            Cache cache = Cache.Create(TimeSpan.FromSeconds(10), 6, clock.Read);
+            HybridSearchQueryInfo plan = CreatePlan();
+            cache.TryAdd("rid", "etag", plan, Statistics(10, 100, 1), clock.Now);
+            clock.Now = TimeSpan.FromSeconds(1);
+            cache.TryAdd("rid", "etag", plan, Ranges(("", "AA")), Statistics(20, 200, 2), clock.Now);
+            clock.Now = TimeSpan.FromSeconds(2);
+            cache.TryAdd("rid", "etag", plan, Ranges(("AA", "FF")), Statistics(30, 300, 3), clock.Now);
+
+            Assert.AreEqual(6, StoredCount(cache));
+            Assert.IsFalse(cache.TryGet("rid", "etag", plan, NoOpTrace.Singleton, out _), "The oldest counts are evicted regardless of scope.");
+            AssertCounts(cache, plan, Ranges(("", "AA")), 20, 200, 2);
+
+            clock.Now = TimeSpan.FromSeconds(11);
+            Assert.IsFalse(cache.TryGet("rid", "etag", plan, Ranges(("", "AA")), NoOpTrace.Singleton, out _));
+            AssertCounts(cache, plan, Ranges(("AA", "FF")), 30, 300, 3);
+        }
+
+        [TestMethod]
         public void ReusesSubsetsReorderedTermsDuplicatesAndRepeatedPaths()
         {
             Cache cache = Cache.Create(TimeSpan.FromMinutes(1), 4, () => TimeSpan.Zero);
@@ -830,6 +898,27 @@ namespace Microsoft.Azure.Cosmos.Tests.Query.Pipeline
         private static GlobalFullTextSearchStatistics Statistics(long documents, long words, params long[] hits)
         {
             return new GlobalFullTextSearchStatistics(documents, new[] { new FullTextStatistics(words, hits) });
+        }
+
+        private static HybridSearchStatisticsCacheKey.StatisticsTargetRanges Ranges(params (string Min, string Max)[] ranges)
+        {
+            return new HybridSearchStatisticsCacheKey.StatisticsTargetRanges(ranges
+                .Select(range => new FeedRangeEpk(new Documents.Routing.Range<string>(range.Min, range.Max, isMinInclusive: true, isMaxInclusive: false)))
+                .ToList());
+        }
+
+        private static void AssertCounts(
+            Cache cache,
+            HybridSearchQueryInfo plan,
+            HybridSearchStatisticsCacheKey.StatisticsTargetRanges ranges,
+            long documents,
+            long words,
+            params long[] hits)
+        {
+            Assert.IsTrue(cache.TryGet("rid", "etag", plan, ranges, NoOpTrace.Singleton, out GlobalFullTextSearchStatistics result));
+            Assert.AreEqual(documents, result.DocumentCount);
+            Assert.AreEqual(words, result.FullTextStatistics[0].TotalWordCount);
+            CollectionAssert.AreEqual(hits, result.FullTextStatistics[0].HitCounts.ToArray());
         }
 
         private static int StoredCount(Cache cache)

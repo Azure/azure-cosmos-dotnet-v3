@@ -11,6 +11,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
     using Microsoft.Azure.Cosmos.Query.Core.QueryPlan;
     using Microsoft.Azure.Cosmos.Tracing;
     using CacheKey = Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch.HybridSearchStatisticsCacheKey;
+    using StatisticsTargetRanges = Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch.HybridSearchStatisticsCacheKey.StatisticsTargetRanges;
 
     internal abstract class HybridSearchStatisticsCache
     {
@@ -47,18 +48,41 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
 
         public abstract TimeSpan GetElapsedTime();
 
-        public abstract bool TryGet(
+        public bool TryGet(
             string containerResourceId,
             string containerETag,
             HybridSearchQueryInfo queryInfo,
             ITrace trace,
+            out GlobalFullTextSearchStatistics statistics)
+        {
+            return this.TryGet(containerResourceId, containerETag, queryInfo, null, trace, out statistics);
+        }
+
+        // Null statisticsTargetRanges identify Global statistics. Otherwise the ranges identify the documents that were counted.
+        public abstract bool TryGet(
+            string containerResourceId,
+            string containerETag,
+            HybridSearchQueryInfo queryInfo,
+            StatisticsTargetRanges statisticsTargetRanges,
+            ITrace trace,
             out GlobalFullTextSearchStatistics statistics);
+
+        public bool TryAdd(
+            string containerResourceId,
+            string containerETag,
+            HybridSearchQueryInfo queryInfo,
+            GlobalFullTextSearchStatistics statistics,
+            TimeSpan collectionStartedAt)
+        {
+            return this.TryAdd(containerResourceId, containerETag, queryInfo, null, statistics, collectionStartedAt);
+        }
 
         // Returns true if the statistics were stored.
         public abstract bool TryAdd(
             string containerResourceId,
             string containerETag,
             HybridSearchQueryInfo queryInfo,
+            StatisticsTargetRanges statisticsTargetRanges,
             GlobalFullTextSearchStatistics statistics,
             TimeSpan collectionStartedAt);
 
@@ -99,10 +123,11 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 string containerResourceId,
                 string containerETag,
                 HybridSearchQueryInfo queryInfo,
+                StatisticsTargetRanges statisticsTargetRanges,
                 ITrace trace,
                 out GlobalFullTextSearchStatistics statistics)
             {
-                bool found = this.TryGetCore(containerResourceId, containerETag, queryInfo, out statistics);
+                bool found = this.TryGetCore(containerResourceId, containerETag, queryInfo, statisticsTargetRanges, out statistics);
                 trace.AddOrUpdateDatum(TraceDatumKey, found ? TraceDatumHit : TraceDatumMiss);
                 return found;
             }
@@ -111,6 +136,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 string containerResourceId,
                 string containerETag,
                 HybridSearchQueryInfo queryInfo,
+                StatisticsTargetRanges statisticsTargetRanges,
                 out GlobalFullTextSearchStatistics statistics)
             {
                 statistics = null;
@@ -130,7 +156,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 }
 
                 TimeSpan now = this.getElapsedTime();
-                if (!this.TryGetLiveCount(CacheKey.CreateTotalDocumentCount(containerResourceId, containerETag), now, out long documentCount))
+                if (!this.TryGetLiveCount(CacheKey.CreateTotalDocumentCount(containerResourceId, containerETag, statisticsTargetRanges), now, out long documentCount))
                 {
                     return false;
                 }
@@ -141,7 +167,8 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 {
                     FullTextSearchTerms pathSearchTerms = fullTextSearchTerms[pathIndex];
 
-                    if (!this.TryGetLiveCount(CacheKey.CreateDocumentPathWordCount(containerResourceId, containerETag, pathSearchTerms.Path), now, out long wordCount))
+                    CacheKey wordCountKey = CacheKey.CreateDocumentPathWordCount(containerResourceId, containerETag, pathSearchTerms.Path, statisticsTargetRanges);
+                    if (!this.TryGetLiveCount(wordCountKey, now, out long wordCount))
                     {
                         return false;
                     }
@@ -150,7 +177,13 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                     for (int termIndex = 0; termIndex < hitCounts.Length; termIndex++)
                     {
                         FullTextSearchTerm term = pathSearchTerms.Terms[termIndex];
-                        CacheKey hitCountKey = CacheKey.CreateDocumentPathTermHitCount(containerResourceId, containerETag, pathSearchTerms.Path, term.Term, term.Distance);
+                        CacheKey hitCountKey = CacheKey.CreateDocumentPathTermHitCount(
+                            containerResourceId,
+                            containerETag,
+                            pathSearchTerms.Path,
+                            term.Term,
+                            term.Distance,
+                            statisticsTargetRanges);
                         if (!this.TryGetLiveCount(hitCountKey, now, out hitCounts[termIndex]))
                         {
                             return false;
@@ -168,6 +201,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 string containerResourceId,
                 string containerETag,
                 HybridSearchQueryInfo queryInfo,
+                StatisticsTargetRanges statisticsTargetRanges,
                 GlobalFullTextSearchStatistics statistics,
                 TimeSpan collectionStartedAt)
             {
@@ -208,14 +242,14 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                     return false;
                 }
 
-                this.Set(CacheKey.CreateTotalDocumentCount(containerResourceId, containerETag), statistics.DocumentCount, collectionStartedAt);
+                this.Set(CacheKey.CreateTotalDocumentCount(containerResourceId, containerETag, statisticsTargetRanges), statistics.DocumentCount, collectionStartedAt);
 
                 for (int pathIndex = 0; pathIndex < fullTextSearchTerms.Count; pathIndex++)
                 {
                     FullTextSearchTerms pathSearchTerms = fullTextSearchTerms[pathIndex];
                     FullTextStatistics pathStatistics = statistics.FullTextStatistics[pathIndex];
                     this.Set(
-                        CacheKey.CreateDocumentPathWordCount(containerResourceId, containerETag, pathSearchTerms.Path),
+                        CacheKey.CreateDocumentPathWordCount(containerResourceId, containerETag, pathSearchTerms.Path, statisticsTargetRanges),
                         pathStatistics.TotalWordCount,
                         collectionStartedAt);
 
@@ -225,7 +259,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                     {
                         FullTextSearchTerm term = pathSearchTerms.Terms[termIndex];
                         this.Set(
-                            CacheKey.CreateDocumentPathTermHitCount(containerResourceId, containerETag, pathSearchTerms.Path, term.Term, term.Distance),
+                            CacheKey.CreateDocumentPathTermHitCount(containerResourceId, containerETag, pathSearchTerms.Path, term.Term, term.Distance, statisticsTargetRanges),
                             hitCounts[termIndex],
                             collectionStartedAt);
                     }
@@ -318,6 +352,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 string containerResourceId,
                 string containerETag,
                 HybridSearchQueryInfo queryInfo,
+                StatisticsTargetRanges statisticsTargetRanges,
                 ITrace trace,
                 out GlobalFullTextSearchStatistics statistics)
             {
@@ -329,6 +364,7 @@ namespace Microsoft.Azure.Cosmos.Query.Core.Pipeline.CrossPartition.HybridSearch
                 string containerResourceId,
                 string containerETag,
                 HybridSearchQueryInfo queryInfo,
+                StatisticsTargetRanges statisticsTargetRanges,
                 GlobalFullTextSearchStatistics statistics,
                 TimeSpan collectionStartedAt)
             {
