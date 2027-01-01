@@ -1348,6 +1348,97 @@ namespace Microsoft.Azure.Documents
             CollectionAssert.AreEqual(new[] { "1s", "2s", "3s", "0p" }, headReplicas);
         }
 
+        [DataTestMethod]
+        [DataRow(false, false, false)]
+        [DataRow(true, false, false)]
+        [DataRow(true, true, false, DisplayName = "Sequential and primary 410/1022 propagate as 503/1022 without local retry")]
+        [DataRow(false, false, true, DisplayName = "Database HEADFEED: a returned 410/1022 triggers primary confirmation")]
+        [DataRow(true, false, true, DisplayName = "Database HEADFEED: secondary lease loss recovers on the refreshed primary")]
+        [DataRow(true, true, true, DisplayName = "Database HEADFEED: confirmed primary lease loss propagates as 503/1022")]
+        public async Task ReadBarrier_AfterLsnConvergence_LeaseLossChecksPrimary(bool throwLeaseException, bool failPrimary, bool databaseRead)
+        {
+            if (BarrierRequestHelper.IsOldBarrierRequestHandlingEnabled)
+            {
+                Assert.Inconclusive("The legacy barrier does not use sequential GCLSN probes.");
+            }
+
+            using DocumentServiceRequest request = GetRequestEntity(resourceType: databaseRead ? ResourceType.Database : ResourceType.Document);
+            request.RequestContext.OriginalRequestConsistencyLevel = ConsistencyLevel.Strong;
+            int secondaryHeads = 0;
+            int primaryHeads = 0;
+            bool forcedPrimary = false;
+            QuorumReader reader = GetQuorumReader((uri, probe) =>
+            {
+                bool primary = uri.AbsolutePath.EndsWith("/0p/", StringComparison.Ordinal);
+                if (probe.OperationType == (databaseRead ? OperationType.HeadFeed : OperationType.Head) &&
+                    probe.ResourceType == (databaseRead ? ResourceType.Database : ResourceType.Collection))
+                {
+                    if (primary)
+                    {
+                        primaryHeads++;
+                        forcedPrimary = probe.RequestContext.ForceRefreshAddressCache;
+                        if (failPrimary)
+                        {
+                            throw new Routing.LeaseNotFoundException();
+                        }
+                    }
+                    else if (++secondaryHeads > 3)
+                    {
+                        // All secondaries reached LSN 100 in the first round. Only GCLSN is outstanding.
+                        if (throwLeaseException)
+                        {
+                            throw new Routing.LeaseNotFoundException();
+                        }
+
+                        return Task.FromResult(new StoreResponse
+                        {
+                            Status = (int)StatusCodes.Gone,
+                            Headers = new DictionaryNameValueCollection
+                            {
+                                { WFConstants.BackendHeaders.SubStatus, ((int)SubStatusCodes.LeaseNotFound).ToString(CultureInfo.InvariantCulture) }
+                            }
+                        });
+                    }
+                }
+
+                return Task.FromResult(new StoreResponse
+                {
+                    Status = (int)HttpStatusCode.OK,
+                    Headers = new DictionaryNameValueCollection
+                    {
+                        { WFConstants.BackendHeaders.LSN, "100" },
+                        { WFConstants.BackendHeaders.LocalLSN, "100" },
+                        { WFConstants.BackendHeaders.ItemLSN, "100" },
+                        { WFConstants.BackendHeaders.GlobalCommittedLSN, primary ? "100" : "95" },
+                        { WFConstants.BackendHeaders.NumberOfReadRegions, "2" }
+                    }
+                });
+            });
+
+            if (failPrimary)
+            {
+                GoneException error = await Assert.ThrowsExceptionAsync<GoneException>(() => reader.ReadStrongAsync(request, 2, ReadMode.Strong));
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, error.GetSubStatus());
+
+                var policy = new GoneAndRetryWithRequestRetryPolicy<StoreResponse>(disableRetryWithPolicy: false);
+                Assert.IsTrue(policy.TryHandleResponseSynchronously(request, null, error, out ShouldRetryResult result));
+                Assert.IsFalse(result.ShouldRetry, "A confirmed lease failure must not enter local Gone backoff.");
+                Assert.IsInstanceOfType(result.ExceptionToThrow, typeof(ServiceUnavailableException));
+                ServiceUnavailableException failure = (ServiceUnavailableException)result.ExceptionToThrow;
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, failure.StatusCode);
+                Assert.AreEqual(SubStatusCodes.LeaseNotFound, failure.GetSubStatus());
+            }
+            else
+            {
+                StoreResponse response = await reader.ReadStrongAsync(request, 2, ReadMode.Strong);
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            }
+
+            Assert.AreEqual(4, secondaryHeads, "Expected three parallel probes and only one sequential probe.");
+            Assert.AreEqual(1, primaryHeads);
+            Assert.IsTrue(forcedPrimary, "Confirm global commitment using a freshly resolved primary.");
+        }
+
         [TestMethod]
         [Owner("cosmosdbcomputeteam")]
         [DataRow("GlobalStrong", "Strong", DisplayName = "GlobalStrong strategy uses Strong read mode")]
@@ -2131,19 +2222,23 @@ namespace Microsoft.Azure.Documents
         /// Get a dummy request entity.
         /// </summary>
         /// <param name="cancellationToken">Cancellation token.</param>
+        /// <param name="resourceType">The original read resource, which determines the generated barrier probe.</param>
         /// <returns>Dummy request entity.</returns>
-        private static DocumentServiceRequest GetRequestEntity(CancellationToken cancellationToken = default)
+        private static DocumentServiceRequest GetRequestEntity(
+            CancellationToken cancellationToken = default,
+            ResourceType resourceType = ResourceType.Document)
         {
+            bool databaseRead = resourceType == ResourceType.Database;
             DocumentServiceRequest entity = DocumentServiceRequest.Create(
                 OperationType.Read,
-                ResourceType.Document,
+                resourceType,
                 AuthorizationTokenType.SystemAll);
-            entity.ResourceId = "1-MxAPlgMgA=";
-            entity.Headers[HttpConstants.HttpHeaders.ConsistencyLevel] = ConsistencyLevel.BoundedStaleness.ToString();
+            entity.ResourceId = databaseRead ? "1-MxAA==" : "1-MxAPlgMgA=";
+            entity.Headers[HttpConstants.HttpHeaders.ConsistencyLevel] = (databaseRead ? ConsistencyLevel.Strong : ConsistencyLevel.BoundedStaleness).ToString();
             entity.RequestContext = new DocumentServiceRequestContext
             {
                 RequestChargeTracker = new RequestChargeTracker(),
-                TargetIdentity = new ServiceIdentity("dummyTargetIdentity1", new Uri("http://dummyTargetIdentity1"), false),
+                TargetIdentity = new ServiceIdentity("dummyTargetIdentity1", new Uri("http://dummyTargetIdentity1"), databaseRead),
                 ResolvedPartitionKeyRange = new PartitionKeyRange(),
                 ClientRequestStatistics = new ClientSideRequestStatistics(),
                 TimeoutHelper = new TimeoutHelper(TimeSpan.FromMinutes(5), cancellationToken)

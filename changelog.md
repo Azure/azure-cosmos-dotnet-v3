@@ -25,6 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Other Changes
 
+### <a name="3.66.0-preview.1"/> [3.66.0-preview.1](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.1) - 2027-01-01
+
+#### Bugs Fixed
+
+- [6326](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6326) Direct mode: Ordinary reads stop retrying locally on qualifying `LeaseNotFound` responses, reducing redundant address lookups and allowing earlier retries in another eligible region. Read and write barriers retain their existing primary confirmation behavior.
+- [6355](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6355) ReadMany: Returns or throws HTTP 429 after the configured retries are exhausted, rather than retrying indefinitely, and cancels outstanding reads on terminal failure. Thin-client requests also avoid blocking the calling thread while buffering request bodies.
+
+### <a name="3.65.1"/> [3.65.1](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.65.1) - 2027-01-01
+
+#### Bugs Fixed
+
+- [6326](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6326) Direct mode: Ordinary reads stop retrying locally on qualifying `LeaseNotFound` responses, reducing redundant address lookups and allowing earlier retries in another eligible region. Read and write barriers retain their existing primary confirmation behavior.
+- [6355](https://github.com/Azure/azure-cosmos-dotnet-v3/pull/6355) ReadMany: Returns or throws HTTP 429 after the configured retries are exhausted, rather than retrying indefinitely, and cancels outstanding reads on terminal failure. Thin-client requests also avoid blocking the calling thread while buffering request bodies.
+
 ### <a name="3.66.0-preview.0"/> [3.66.0-preview.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.66.0-preview.0) - 2026-12-07
 
 ### <a name="3.65.0"/> [3.65.0](https://www.nuget.org/packages/Microsoft.Azure.Cosmos/3.65.0) - 2026-12-07

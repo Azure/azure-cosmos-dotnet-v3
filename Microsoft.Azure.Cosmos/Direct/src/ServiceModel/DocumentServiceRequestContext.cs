@@ -8,11 +8,13 @@ namespace Microsoft.Azure.Documents
     using System.Collections.Concurrent;
     using System.Collections.Generic;
     using System.Net;
+    using System.Threading;
     using Microsoft.Azure.Documents.Routing;
 
     internal sealed class DocumentServiceRequestContext
     {
         private ReferenceCountedDisposable<StoreResult> quorumSelectedStoreResponse;
+        private int backgroundAddressRefreshClaimed;
 
         public TimeoutHelper TimeoutHelper { get; set; }
 
@@ -119,10 +121,9 @@ namespace Microsoft.Azure.Documents
         public ISessionToken SessionToken { get; set; }
 
         /// <summary>
-        /// If the background refresh has been performed for this request to eliminate the 
-        /// extra replica that is not participating in quorum but causes Gone
+        /// Whether a background address refresh has been claimed for this attempt, not whether it completed.
         /// </summary>
-        public bool PerformedBackgroundAddressRefresh { get; set; }
+        public bool PerformedBackgroundAddressRefresh => Volatile.Read(ref this.backgroundAddressRefreshClaimed) != 0;
 
         public IClientSideRequestStatistics ClientRequestStatistics
         {
@@ -169,6 +170,22 @@ namespace Microsoft.Azure.Documents
         public DocumentServiceRequestContext()
         {
             this.FailedEndpoints = new Lazy<ConcurrentDictionary<TransportAddressUri, bool>>();
+        }
+
+        /// <summary>
+        /// Only one caller may schedule a Gone or replica scale-up refresh per context per attempt.
+        /// </summary>
+        public bool TryBeginBackgroundAddressRefresh()
+        {
+            return Interlocked.CompareExchange(ref this.backgroundAddressRefreshClaimed, 1, 0) == 0;
+        }
+
+        /// <summary>
+        /// Reset only at the start of a new attempt, never on background refresh completion.
+        /// </summary>
+        public void ResetBackgroundAddressRefresh()
+        {
+            Interlocked.Exchange(ref this.backgroundAddressRefreshClaimed, 0);
         }
 
         /// <summary>
@@ -273,7 +290,7 @@ namespace Microsoft.Azure.Documents
             requestContext.PerformLocalRefreshOnGoneException = this.PerformLocalRefreshOnGoneException;
             requestContext.SessionToken = this.SessionToken;
             requestContext.ResolvedPartitionKeyRange = this.ResolvedPartitionKeyRange;
-            requestContext.PerformedBackgroundAddressRefresh = this.PerformedBackgroundAddressRefresh;
+            requestContext.backgroundAddressRefreshClaimed = Volatile.Read(ref this.backgroundAddressRefreshClaimed);
             requestContext.ResolvedCollectionRid = this.ResolvedCollectionRid;
             requestContext.EffectivePartitionKey = this.EffectivePartitionKey;
             requestContext.ClientRequestStatistics = this.ClientRequestStatistics;
